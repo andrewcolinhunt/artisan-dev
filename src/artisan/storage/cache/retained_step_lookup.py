@@ -1,232 +1,155 @@
-"""Whole-step cache identity includes every ordered unit, including failures."""
+"""Whole-step cache lookup over orchestration/steps and orchestration/units."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+import json
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from functools import partial
-from typing import TYPE_CHECKING
 
 import polars as pl
 
-from artisan.errors import StoreIntegrityError
-from artisan.schemas.enums import CachePolicy
-from artisan.schemas.execution.admission import AdmissionReference
-from artisan.schemas.execution.cache_reuse import CACHE_REUSE_KEY
-from artisan.schemas.execution.step_admission import StepAdmission
+from artisan.schemas.enums import CachePolicy, TablePath
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
-from artisan.storage.cache.retained_identity import match_inputs
-from artisan.storage.io.admission import capture_admission, read_admission_record
-from artisan.storage.io.logical_control import control_for
-from artisan.storage.io.step_result_plan import (
-    CurrentStepUnits,
-    StepResultPlan,
-    WholeStepReuse,
-    read_step_result_plan,
-)
+from artisan.schemas.orchestration.step_state import StepState
+from artisan.storage.core.step_history import read_step_history
+from artisan.storage.io.retained_commit import RetainedCommitter
 
-if TYPE_CHECKING:
-    from artisan.storage.core.retained_reader import RetainedReader
-    from artisan.storage.io.retained_commit import RetainedCommitter
-    from artisan.storage.io.retained_read import RetainedReadSnapshot
+
+@dataclass(frozen=True)
+class SourceStepUnit:
+    """One ordered historical unit from a matched whole-step cache candidate."""
+
+    unit_index: int
+    unit_id: str
+    origin_unit_id: str
+    status: str  # "completed" | "reused" | "failed"
+    match_key: str
+    output_roles: tuple[str, ...]
+    error: str | None
 
 
 @dataclass(frozen=True)
 class WholeStepCacheHit:
-    """Verified original completion; publication remains controller-owned."""
+    """Matched historical step and its ordered unit outcomes (including failures)."""
 
-    admission: StepAdmission
     cache_policy: CachePolicy
-    source: StepResultPlan
-
-
-def lookup_completed_step(
-    admission: StepAdmission,
-    keys: Sequence[str | None],
-    cache_policy: CachePolicy,
-    candidates: Sequence[StepResultPlan],
-    *,
-    reader: RetainedReader,
-    verify_source: Callable[[StepResultPlan], None],
-    check_cancelled: Callable[[], None],
-) -> WholeStepCacheHit | None:
-    """Check newest-first complete candidates before independent unit reuse.
-
-    The controller supplies the admission's cache keys, authoritative terminal
-    order and the existing exact completion verifier. No candidate acquires
-    authority from metadata matching. ``check_cancelled`` may raise to
-    stop between inputs.
-    """
-    if not keys or None in keys:
-        return None
-    for candidate in candidates:
-        if (
-            candidate.step_run_id == admission.step_run_id
-            or candidate.step_number != admission.step_number
-            or not eligible_step_status(candidate.result.status, cache_policy)
-        ):
-            continue
-        if step_match_keys(candidate.decision_admissions) != tuple(keys):
-            continue
-        verify_source(candidate)
-        source = canonical_step_source(candidate, reader.committer)
-        with reader.committer._read_snapshot(check_cancelled=check_cancelled) as read:
-            if read_beyond_inputs(source, read):
-                continue
-            verify_step_inputs(
-                admission.assignments, source.decision_admissions, reader, _read=read
-            )
-        return WholeStepCacheHit(admission, cache_policy, source)
-    return None
-
-
-def read_beyond_inputs(source: StepResultPlan, read: RetainedReadSnapshot) -> bool:
-    """Say whether a unit of the step asked the store about more than its inputs."""
-    return any(
-        read.accepted_plan(receipt).read_beyond_inputs
-        for receipt in source.selected_receipts
-    )
+    source_state: StepState
+    source_units: tuple[SourceStepUnit, ...]
 
 
 def eligible_step_status(status: StepStatus, policy: CachePolicy) -> bool:
+    """Return whether ``status`` qualifies for whole-step reuse under ``policy``."""
     return status == StepStatus.SUCCEEDED or (
         policy == CachePolicy.STEP_COMPLETED and status == StepStatus.PARTIAL
     )
 
 
-def canonical_step_source(
-    plan: StepResultPlan, committer: RetainedCommitter
-) -> StepResultPlan:
-    """Resolve at most one source edge; persisted chains are forbidden."""
-    if isinstance(plan.selection, CurrentStepUnits):
-        return plan
-    source = read_step_result_plan(
-        committer.delta_root, plan.selection.source_step_run_id, committer.fs
-    )
-    if (
-        source is None
-        or not isinstance(source.selection, CurrentStepUnits)
-        or source.plan_digest != plan.selection.source_plan_digest
-    ):
-        msg = "Whole-step reuse must name its exact original completion"
-        raise StoreIntegrityError(msg)
-    return source
-
-
-def verify_step_reuse_source(
-    plan: StepResultPlan,
-    controls: pl.DataFrame,
-    plans: Mapping[str, StepResultPlan],
+def lookup_completed_step(
+    *,
+    step_run_id: str,
+    step_number: int,
+    keys: Sequence[str | None],
+    cache_policy: CachePolicy,
     committer: RetainedCommitter,
-) -> StepResultPlan:
-    """Validate source metadata within one fresh control proof without recursion."""
-    selection = plan.selection
-    assert isinstance(selection, WholeStepReuse)
-    source = plans.get(selection.source_step_run_id)
-    if (
-        source is None
-        or not isinstance(source.selection, CurrentStepUnits)
-        or source.plan_digest != selection.source_plan_digest
-        or source.step_run_id == plan.step_run_id
-        or source.step_number != plan.step_number
-        or not eligible_step_status(source.result.status, selection.cache_policy)
-    ):
-        msg = "Whole-step reuse has no exact eligible original source"
-        raise StoreIntegrityError(msg)
-    control = control_for(source, controls)
-    if control is None or control["state"] != "complete":
-        msg = "Whole-step reuse source is not complete"
-        raise StoreIntegrityError(msg)
-    _require_equal_units(plan.decision_admissions, source.decision_admissions)
-    for units in zip(plan.decision_admissions, source.decision_admissions, strict=True):
-        current, original = (
-            read_admission_record(
-                item, delta_root=committer.delta_root, fs=committer.fs
-            ).boundary
-            for item in units
+    check_cancelled: Callable[[], None],
+) -> WholeStepCacheHit | None:
+    """Find the newest eligible historical step with an identical ordered match_key tuple."""
+    if not keys or None in keys:
+        return None
+    wanted = tuple(keys)
+    check_cancelled()
+    _, attempts = read_step_history(committer)
+    candidates = sorted(
+        (
+            state
+            for state in attempts
+            if state.step_run_id != step_run_id
+            and state.step_number == step_number
+            and state.replay_of_execution_run_id is None
+            and eligible_step_status(state.status, cache_policy)
+        ),
+        key=lambda state: (state.timestamp, state.step_run_id),
+        reverse=True,
+    )
+    if not candidates:
+        return None
+    candidate_ids = [state.step_run_id for state in candidates]
+    units_df = (
+        committer.scan_table(TablePath.UNITS)
+        .filter(pl.col("step_run_id").is_in(candidate_ids))
+        .sort("unit_index")
+        .collect()
+    )
+    if units_df.is_empty():
+        return None
+    by_step = units_df.partition_by("step_run_id", as_dict=True)
+    for state in candidates:
+        check_cancelled()
+        group = by_step.get((state.step_run_id,))
+        if group is None or group.height != len(wanted):
+            continue
+        rows = group.to_dicts()
+        if [int(r["unit_index"]) for r in rows] != list(range(len(wanted))):
+            continue
+        if any(
+            not r["software_cacheable"]
+            or r["read_beyond_inputs"]
+            or r["status"] not in {"completed", "reused", "failed", "cancelled"}
+            for r in rows
+        ):
+            continue
+        if tuple(r["match_key"] for r in rows) != wanted:
+            continue
+        source_units = tuple(
+            SourceStepUnit(
+                unit_index=int(r["unit_index"]),
+                unit_id=r["unit_id"],
+                origin_unit_id=r["reused_from_unit_id"] or r["unit_id"],
+                status=r["status"],
+                match_key=r["match_key"],
+                output_roles=tuple(json.loads(r["output_roles_json"])),
+                error=r["error"],
+            )
+            for r in rows
         )
-        match_inputs(original, current)
-    if plan.result != reused_step_result(
-        source,
-        plan.admission,
-        step_name=plan.result.step_name,
-        duration_seconds=plan.result.duration_seconds,
-    ):
-        msg = "Whole-step reuse changed historical counts, outputs, error or metadata"
-        raise StoreIntegrityError(msg)
-    return source
+        return WholeStepCacheHit(
+            cache_policy=cache_policy,
+            source_state=state,
+            source_units=source_units,
+        )
+    return None
 
 
 def reused_step_result(
-    source: StepResultPlan,
-    admission: StepAdmission,
+    source: StepState,
     *,
+    step_run_id: str,
+    step_number: int,
     step_name: str,
     duration_seconds: float | None,
 ) -> StepResult:
-    """Copy only historical result facts, preserving the current attempt identity."""
+    """Build a cache-hit StepResult preserving historical counts, outputs, and partial error."""
+    from artisan.schemas.execution.cache_reuse import CACHE_REUSE_KEY
+
     metadata = {
         key: value
-        for key, value in source.result.metadata.items()
-        if key not in {"timings", "assignment_admission_digest", CACHE_REUSE_KEY}
+        for key, value in source.metadata.items()
+        if key not in {"timings", CACHE_REUSE_KEY}
     }
-    metadata["assignment_admission_digest"] = admission.digest
-    return StepResult.model_validate(
-        {
-            **source.result.model_dump(),
-            "step_run_id": admission.step_run_id,
-            "step_number": admission.step_number,
-            "step_name": step_name,
-            "disposition": StepDisposition.CACHE_HIT,
-            "cancellation_status": None,
-            "duration_seconds": duration_seconds,
-            "error": source.result.error
-            if source.result.status == StepStatus.PARTIAL
-            else None,
-            "metadata": metadata,
-        }
+    return StepResult(
+        step_name=step_name,
+        step_number=step_number,
+        status=source.status,
+        disposition=StepDisposition.CACHE_HIT,
+        cancellation_status=None,
+        error=source.error if source.status == StepStatus.PARTIAL else None,
+        total_count=source.total_count or 0,
+        succeeded_count=source.succeeded_count or 0,
+        failed_count=source.failed_count or 0,
+        output_roles=source.output_roles,
+        output_types=source.output_types,
+        duration_seconds=duration_seconds,
+        metadata=metadata,
+        step_run_id=step_run_id,
     )
-
-
-def step_match_keys(
-    admissions: Sequence[AdmissionReference],
-) -> tuple[str | None, ...]:
-    """Return the stored match keys of a step's ordered units."""
-    return tuple(item.attempt.match_key for item in admissions)
-
-
-def _require_equal_units(
-    current: Sequence[AdmissionReference], source: Sequence[AdmissionReference]
-) -> None:
-    keys = step_match_keys(current)
-    if not keys or None in keys or keys != step_match_keys(source):
-        msg = "Whole-step reuse changed its complete ordered scientific inputs"
-        raise StoreIntegrityError(msg)
-
-
-def verify_step_inputs(
-    current: Sequence[AdmissionReference],
-    source: Sequence[AdmissionReference],
-    reader: RetainedReader,
-    *,
-    _read: RetainedReadSnapshot,
-) -> None:
-    """Recheck every current and historical input, including source failed slots."""
-    _require_equal_units(current, source)
-    committer = reader.committer
-    _read.require_committer(committer)
-    for expected, previous in zip(current, source, strict=True):
-        _read.check_cancelled()
-        boundaries = []
-        for reference in (previous, expected):
-            with capture_admission(
-                reference,
-                delta_root=committer.delta_root,
-                files_root=committer.files_root,
-                fs=committer.fs,
-                verify_producer=partial(committer._verify_producer, _read=_read),
-                verify_stored=_read.require_stored,
-            ) as captured:
-                boundaries.append(captured.record.boundary)
-        match_inputs(*boundaries)

@@ -1,4 +1,4 @@
-"""Find what accepted results recorded about an artifact that is known only by ID."""
+"""Resolve required references for an artifact selected only by its content ID."""
 
 from __future__ import annotations
 
@@ -8,48 +8,42 @@ import polars as pl
 
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
+from artisan.schemas.enums import TablePath
 from artisan.schemas.provenance.occurrence import OccurrenceAddress, ReferenceContext
-from artisan.storage.core.fixed_store_view import FixedStoreView, capture_store_snapshot
-from artisan.storage.core.projected_edges import RetainedProjections
+from artisan.storage.core.fixed_store_view import FixedStoreView
 from artisan.storage.core.stored_content import read_stored_content
 from artisan.storage.io.retained_commit import RetainedCommitter
 
 
 class StoredRelations:
-    """Find by artifact ID what ordinary accepted results recorded about artifacts.
-
-    This serves an artifact that was selected by its ID alone. The ID does not say
-    which of its producers is meant, so all of them count.
-    """
+    """Resolve direct associations and required references by artifact ID."""
 
     def __init__(self, committer: RetainedCommitter) -> None:
         self._committer = committer
         self._artifacts: dict[str, Artifact] = {}
-        with committer._read_snapshot() as read:
-            view = FixedStoreView(
-                committer, capture_store_snapshot(committer, _read=read), _read=read
-            )
-            self._direct = view.artifact_edges(direct=True).collect()
-            self._evidence = _reference_evidence(view.projections())
+        self._view = FixedStoreView(committer, committer.capture_snapshot())
+        self._direct = self._view.artifact_edges(direct=True).collect()
+        self._evidence = _reference_evidence(self._view)
 
     def artifact(self, artifact_id: str) -> Artifact:
-        """Return the verified content of one stored artifact."""
+        """Return the hydrated content of one stored artifact."""
         if artifact_id not in self._artifacts:
-            with self._committer._read_snapshot() as read:
-                types = read.stored_types({artifact_id})
-                self._artifacts.update(read_stored_content(types, read))
+            rows = (
+                self._view.committed_index()
+                .filter(pl.col("artifact_id") == artifact_id)
+                .select("artifact_id", "artifact_type")
+                .collect()
+            )
+            types = dict(rows.iter_rows())
+            self._artifacts.update(
+                read_stored_content(types, self._committer, view=self._view)
+            )
         return self._artifacts[artifact_id]
 
     def references(
         self, artifact_id: str, supplied: Iterable[Artifact]
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-        """Resolve the referents and direct parents that the artifact's type requires.
-
-        ``supplied`` holds the artifact and all others that were selected with it.
-
-        Raises:
-            ValueError: If a referent is missing or ambiguous.
-        """
+        """Resolve referents and direct parents required by the artifact's type."""
         given = {}
         for item in supplied:
             assert item.artifact_id is not None
@@ -61,26 +55,69 @@ class StoredRelations:
 
 
 def _reference_evidence(
-    projections: RetainedProjections,
+    view: FixedStoreView,
 ) -> dict[str, tuple[set[str], set[str]]]:
-    """Read prior hard-reference context without turning it into query edges."""
+    """Read prior hard-reference context directly from flat provenance tables."""
     evidence: dict[str, tuple[set[str], set[str]]] = {}
-    for _, projection in projections.values():
-        ids = {item.address: item.artifact_id for item in projection.occurrences}
-        for reference in projection.references:
-            members, parents = evidence.setdefault(
-                ids[reference.source], (set(), set())
-            )
-            members.add(ids[reference.target])
-            parents.update(
-                ids[edge.source]
-                for edge in projection.associations
-                if edge.target == reference.source
-            )
-        for captured in projection.frozen_context.references:
-            members, parents = evidence.setdefault(ids[captured.source], (set(), set()))
-            members.update(ids[key] for key in captured.members)
-            parents.update(ids[key] for key in captured.direct_parents)
+    settled = (
+        view.scan_raw(TablePath.UNITS)
+        .filter(
+            pl.col("status").is_in(["completed", "reused"])
+            & pl.col("replay_of_unit_id").is_null()
+        )
+        .select("unit_id")
+    )
+    ref_edges = (
+        view.scan_raw(TablePath.PROVENANCE_EDGES)
+        .filter(pl.col("relation") == "reference")
+        .join(settled, on="unit_id", how="semi")
+        .select("unit_id", "source_key", "source_artifact_id", "target_artifact_id")
+        .collect()
+    )
+    if not ref_edges.is_empty():
+        assoc_edges = (
+            view.scan_raw(TablePath.PROVENANCE_EDGES)
+            .filter(pl.col("relation") == "association")
+            .join(settled, on="unit_id", how="semi")
+            .select("unit_id", "target_key", "source_artifact_id")
+            .collect()
+        )
+        assoc_by_target: dict[tuple[str, str], set[str]] = {}
+        for uid, tkey, said in assoc_edges.iter_rows():
+            assoc_by_target.setdefault((uid, tkey), set()).add(said)
+        for uid, skey, said, taid in ref_edges.iter_rows():
+            members, parents = evidence.setdefault(said, (set(), set()))
+            members.add(taid)
+            parents.update(assoc_by_target.get((uid, skey), ()))
+
+    ctx_rows = (
+        view.scan_raw(TablePath.PROVENANCE_CONTEXT)
+        .filter(pl.col("kind").is_in(["reference", "reference_direct_parent"]))
+        .join(settled, on="unit_id", how="semi")
+        .collect()
+    )
+    if not ctx_rows.is_empty():
+        occ_rows = (
+            view.scan_raw(TablePath.PROVENANCE_OCCURRENCES)
+            .join(settled, on="unit_id", how="semi")
+            .select("unit_id", "occurrence_key", "artifact_id")
+            .unique()
+            .collect()
+        )
+        key_to_aid = {(uid, okey): aid for uid, okey, aid in occ_rows.iter_rows()}
+        for row in ctx_rows.iter_rows(named=True):
+            mkey = row["member_key"]
+            if not mkey:
+                continue
+            said = key_to_aid.get((row["unit_id"], row["primary_key"]))
+            maid = key_to_aid.get((row["unit_id"], mkey))
+            if said is None or maid is None:
+                continue
+            members, parents = evidence.setdefault(said, (set(), set()))
+            if row["kind"] == "reference":
+                members.add(maid)
+            else:
+                parents.add(maid)
     return evidence
 
 
@@ -91,7 +128,6 @@ def _resolve_references(
     candidates: Collection[str],
     evidence: Mapping[str, tuple[set[str], set[str]]],
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Return the referents and direct parents of one artifact by artifact ID."""
     artifact = read_artifact(source)
     captured_members, captured_parents = evidence.get(source, (set(), set()))
     parents = tuple(

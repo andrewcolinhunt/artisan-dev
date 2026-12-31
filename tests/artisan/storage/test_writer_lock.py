@@ -255,7 +255,7 @@ def test_failed_open_releases_the_lock(
         raise StoreIntegrityError(msg)
 
     _created(root)
-    monkeypatch.setattr(retained_store, "_validate_table", reject)
+    monkeypatch.setattr(retained_store, "_validate_table_schema", reject)
     with pytest.raises(StoreIntegrityError, match="damaged table") as failure:
         opener(root, f"{root}-files", fs=FS, writer="run 'a'")
     assert failure.traceback
@@ -274,7 +274,7 @@ root = sys.argv[1]
 print("ready", flush=True)
 sys.stdin.readline()
 try:
-    create_retained_store(
+    committer = create_retained_store(
         root, root + "-files", fs=LocalFileSystem(), writer=f"run {sys.argv[2]!r}"
     )
 except StoreInUseError as error:

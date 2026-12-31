@@ -37,7 +37,6 @@ def test_replay_rejects_remote_store_roots_with_config_envelope(tmp_path, capsys
     payload = json.loads(capsys.readouterr().out)
     assert payload["code"] == "incompatible_store"
     assert payload["error_type"] == "config"
-    assert payload["recovery_hint"] == "CHECK_INPUT"
     assert "Remote pipeline stores are currently unsupported" in payload["message"]
 
 
@@ -154,3 +153,51 @@ def test_replay_resolves_explicit_definitions_and_replacement_values(
     assert values["runtime_replacements"] == {"TOKEN": '"keep-runtime-quotes"'}
     assert values["files_root"] == str(tmp_path / "carriers")
     assert "keep-runtime-quotes" not in capsys.readouterr().out
+
+
+def test_replay_allows_omitting_operation_and_passes_none(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    from unittest.mock import Mock
+
+    from artisan import orchestration
+    from artisan.schemas.orchestration.replay_result import ReplayResult
+    from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
+    from artisan.schemas.orchestration.step_result import StepResult
+
+    outcome = ReplayResult(
+        source_execution_run_id="source",
+        pipeline_run_id="diagnostic",
+        step_run_id="new-step",
+        execution_run_id="new-execution",
+        step_result=StepResult(
+            step_name="example",
+            step_number=0,
+            status=StepStatus.SUCCEEDED,
+            disposition=StepDisposition.EXECUTED,
+        ),
+        diagnostic_roots={},
+        diagnostic_status="complete",
+        diagnostic_errors=[],
+        reproducibility_notes=[],
+    )
+    run = Mock(return_value=outcome)
+    monkeypatch.setattr(orchestration, "replay_execution", run)
+
+    code = main(
+        [
+            "execution",
+            "replay",
+            "source",
+            "--delta-root",
+            str(tmp_path / "delta"),
+            "--debug-root",
+            str(tmp_path / "debug"),
+            "--json",
+        ]
+    )
+    assert code == 0
+    assert run.call_args.kwargs["operation"] is None
+    assert json.loads(capsys.readouterr().out)["execution_run_id"] == "new-execution"

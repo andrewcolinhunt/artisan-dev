@@ -202,7 +202,6 @@ def test_unknown_foreign_cleanup_cannot_become_empty_inputs(tmp_path: Path) -> N
         for status in (CancellationStatus.REQUESTED, CancellationStatus.UNKNOWN):
             pipeline_tracker(producer).record_cancellation(
                 record.step_run_id,
-                StepStatus.RUNNING,
                 CancellationAcknowledgement(status),
             )
         pipeline_tracker(producer).transition(

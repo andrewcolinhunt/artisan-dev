@@ -37,12 +37,11 @@ from artisan.execution.runtime_compatibility import capture_runtime_compatibilit
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.operations.base.per_artifact import PerArtifact
 from artisan.orchestration import PipelineManager
-from artisan.orchestration.engine.retained_artifact_query import _step_exports
 from artisan.orchestration.engine.retained_execution_query import _execution_membership
 from artisan.schemas import ArtifactResult
 from artisan.schemas.artifact.csv import CSVArtifact
-from artisan.schemas.enums import FailurePolicy
-from artisan.schemas.execution.assignment import SealedDelivery
+from artisan.schemas.enums import FailurePolicy, TablePath
+from artisan.schemas.execution.assignment import StagedDelivery
 from artisan.schemas.execution.batch_strategy import BatchStrategy
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.execution.worker_transport import (
@@ -60,7 +59,7 @@ from artisan.schemas.specs.input_spec import InputSpec
 from artisan.schemas.specs.output_spec import OutputSpec
 from artisan.storage.core.fixed_store_view import FixedStoreView, capture_store_snapshot
 from artisan.storage.core.step_history import read_step_history, select_current_steps
-from artisan.storage.io.retained_read import RetainedReadSnapshot
+from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import open_configured_store
 
 
@@ -217,15 +216,19 @@ def _step_read(
     fs: AbstractFileSystem | None,
     storage_options: dict | None,
     files_root: str | None,
-) -> Iterator[tuple[RetainedReadSnapshot, list[StepState]]]:
+) -> Iterator[tuple[RetainedCommitter, FixedStoreView, list[StepState]]]:
     """Select the latest fixture run's exact current attempt without hydration."""
     committer = open_configured_store(
         delta_root, files_root=files_root, fs=fs, storage_options=storage_options
     )
-    with committer._read_snapshot() as read:
-        _, attempts = read_step_history(read)
-        states = select_current_steps(attempts)
-        yield read, [state for state in states if state.step_number == step_number]
+    view = FixedStoreView(committer, capture_store_snapshot(committer))
+    _, attempts = read_step_history(view)
+    states = select_current_steps(attempts)
+    yield (
+        committer,
+        view,
+        [state for state in states if state.step_number == step_number],
+    )
 
 
 def load_artifact_edges(
@@ -240,14 +243,11 @@ def load_artifact_edges(
     committer = open_configured_store(
         delta_root, files_root=files_root, fs=fs, storage_options=storage_options
     )
-    with committer._read_snapshot() as read:
-        view = FixedStoreView(
-            committer, capture_store_snapshot(committer, _read=read), _read=read
-        )
-        edges = view.artifact_edges(direct=False)
-        if target_ids is not None:
-            edges = edges.filter(pl.col("target_artifact_id").is_in(list(target_ids)))
-        return edges.collect()
+    view = FixedStoreView(committer, capture_store_snapshot(committer))
+    edges = view.artifact_edges(direct=False)
+    if target_ids is not None:
+        edges = edges.filter(pl.col("target_artifact_id").is_in(list(target_ids)))
+    return edges.collect()
 
 
 def get_execution_outputs(
@@ -266,12 +266,27 @@ def get_execution_outputs(
         fs=fs,
         storage_options=storage_options,
         files_root=files_root,
-    ) as (read, states):
-        return [
-            item.artifact_id
-            for state in states
-            for item in _step_exports(read, state, role=role)
-        ]
+    ) as (_committer, view, states):
+        step_ids = [s.step_run_id for s in states]
+        if not step_ids:
+            return []
+        settled = (
+            view.scan_raw(TablePath.UNITS)
+            .filter(
+                pl.col("step_run_id").is_in(step_ids)
+                & pl.col("status").is_in(["completed", "reused"])
+            )
+            .select("unit_id", "unit_index")
+        )
+        rows = (
+            view.scan_raw(TablePath.PROVENANCE_OCCURRENCES)
+            .filter((pl.col("kind") == "output") & (pl.col("role") == role))
+            .join(settled, on="unit_id", how="inner")
+            .sort("unit_index", "position")
+            .select("artifact_id")
+            .collect()
+        )
+        return rows["artifact_id"].to_list()
 
 
 def get_execution_inputs(
@@ -290,18 +305,27 @@ def get_execution_inputs(
         fs=fs,
         storage_options=storage_options,
         files_root=files_root,
-    ) as (read, states):
-        ids = []
-        for member in _execution_membership(read, states):
-            boundary = member.source.admission.boundary
-            inventory = {item.address: item for item in boundary.occurrences}
-            ids.extend(
-                inventory[address].artifact_id
-                for group in boundary.boundary_inputs
-                if group.role == role
-                for address in group.occurrences
+    ) as (_committer, view, states):
+        step_ids = [s.step_run_id for s in states]
+        if not step_ids:
+            return []
+        units = (
+            view.scan_raw(TablePath.UNITS)
+            .filter(
+                pl.col("step_run_id").is_in(step_ids)
+                & pl.col("status").is_in(["completed", "reused", "failed"])
             )
-        return ids
+            .select("unit_id", "unit_index")
+        )
+        rows = (
+            view.scan_raw(TablePath.PROVENANCE_OCCURRENCES)
+            .filter((pl.col("kind") == "input") & (pl.col("role") == role))
+            .join(units, on="unit_id", how="inner")
+            .sort("unit_index", "position")
+            .select("artifact_id")
+            .collect()
+        )
+        return rows["artifact_id"].to_list()
 
 
 def count_executions_by_step(
@@ -319,9 +343,10 @@ def count_executions_by_step(
         fs=fs,
         storage_options=storage_options,
         files_root=files_root,
-    ) as (read, states):
+    ) as (committer, view, states):
         return sum(
-            not member.cache_hit for member in _execution_membership(read, states)
+            not member.cache_hit
+            for member in _execution_membership(committer, view, states)
         )
 
 
@@ -337,17 +362,14 @@ def get_artifact_edges(
     committer = open_configured_store(
         delta_root, files_root=files_root, fs=fs, storage_options=storage_options
     )
-    with committer._read_snapshot() as read:
-        view = FixedStoreView(
-            committer, capture_store_snapshot(committer, _read=read), _read=read
-        )
-        return (
-            view.artifact_edges(direct=False)
-            .filter(pl.col("source_artifact_id") == source_id)
-            .select("target_artifact_id")
-            .collect()["target_artifact_id"]
-            .to_list()
-        )
+    view = FixedStoreView(committer, capture_store_snapshot(committer))
+    return (
+        view.artifact_edges(direct=False)
+        .filter(pl.col("source_artifact_id") == source_id)
+        .select("target_artifact_id")
+        .collect()["target_artifact_id"]
+        .to_list()
+    )
 
 
 def get_step_status(
@@ -396,8 +418,8 @@ def get_failed_executions(
         fs=fs,
         storage_options=storage_options,
         files_root=files_root,
-    ) as (_, states):
-        return sum(state.failed_count for state in states)
+    ) as (_, _, states):
+        return sum(state.failed_count or 0 for state in states)
 
 
 def get_successful_executions(
@@ -415,8 +437,8 @@ def get_successful_executions(
         fs=fs,
         storage_options=storage_options,
         files_root=files_root,
-    ) as (_, states):
-        return sum(state.succeeded_count for state in states)
+    ) as (_, _, states):
+        return sum(state.succeeded_count or 0 for state in states)
 
 
 @pytest.fixture
@@ -645,7 +667,7 @@ class _SerialNativePipelineRunner(NativePipelineRunner):
 
     def _invoke(
         self, assignment: AdmittedAssignment, dispatch: AssignmentDispatch
-    ) -> SealedDelivery:
+    ) -> StagedDelivery:
         with self._science_lock:
             return execute_staged_assignment(
                 assignment,

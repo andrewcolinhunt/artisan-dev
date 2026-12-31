@@ -243,71 +243,20 @@ def test_function_mounts_exact_resolved_volume_read_only(
     ]
 
 
-def _observed_definition() -> SimpleNamespace:
-    return SimpleNamespace(
-        image_id="im-example",
-        resources=SimpleNamespace(
-            milli_cpu=1000,
-            memory_mb=1024,
-            gpu_config=SimpleNamespace(count=0, gpu_type=""),
-        ),
-        max_concurrent_inputs=1,
-        timeout_secs=60,
-        volume_mounts=[
-            SimpleNamespace(
-                volume_id="vo-selected",
-                mount_path=str(MOUNT),
-                read_only=True,
-                allow_background_commits=True,
-            )
-        ],
-    )
+@pytest.mark.parametrize("field", ["read_only", "allow_background_commits"])
+def test_volume_mount_rejects_unqualified_volume_flags(field: str) -> None:
+    with pytest.raises(ValidationError, match="read-only SDK mount"):
+        ModalVolumeMount(volume_id="vo-selected", mount_path=MOUNT, **{field: False})
 
 
-def test_runtime_attests_full_actual_mount_inventory(
+def test_runtime_verifies_admitted_container_image_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from modal._runtime.container_io_manager import _ContainerIOManager
-
-    definition = _observed_definition()
-    monkeypatch.setattr(
-        _ContainerIOManager, "_singleton", SimpleNamespace(function_def=definition)
-    )
-    expected = function_profile("im-example", _resources(), volumes=(_volume(),))
-    assert runtime.capture_modal_function() == expected
-    runtime.verify_modal_function(expected)
-    definition.volume_mounts[0].volume_id = "vo-substitute"
-    with pytest.raises(ValueError, match="volume mounts"):
-        runtime.verify_modal_function(expected)
-    definition.volume_mounts = []
-    with pytest.raises(ValueError, match="volume mounts"):
-        runtime.verify_modal_function(expected)
-    definition.volume_mounts = _observed_definition().volume_mounts
-    definition.volume_mounts.append(
-        SimpleNamespace(
-            volume_id="vo-other",
-            mount_path=str(MOUNT.parent / "other"),
-            read_only=True,
-            allow_background_commits=True,
-        )
-    )
-    with pytest.raises(ValueError, match="volume mounts"):
-        runtime.verify_modal_function(expected)
-
-
-@pytest.mark.parametrize("field", ["read_only", "allow_background_commits"])
-def test_runtime_rejects_unqualified_volume_flags(
-    field: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from modal._runtime.container_io_manager import _ContainerIOManager
-
-    definition = _observed_definition()
-    setattr(definition.volume_mounts[0], field, False)
-    monkeypatch.setattr(
-        _ContainerIOManager, "_singleton", SimpleNamespace(function_def=definition)
-    )
-    with pytest.raises(ValidationError, match="read-only SDK mount"):
-        runtime.capture_modal_function()
+    monkeypatch.setenv("MODAL_IMAGE_ID", "im-example")
+    runtime.verify_modal_image_id("im-example")
+    monkeypatch.setenv("MODAL_IMAGE_ID", "im-other")
+    with pytest.raises(ValueError, match="admitted image"):
+        runtime.verify_modal_image_id("im-example")
 
 
 def test_transport_preserves_mount_profile(modal_call: ModalCall) -> None:

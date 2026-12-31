@@ -9,8 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from artisan.modal.bindings import ModalFunctionRuntime, ModalRuntimePayload
 from artisan.modal.gpu import capture_worker_gpu
-from artisan.modal.runtime import verify_modal_function, verify_modal_runtime
-from artisan.modal.worker import verify_worker_activation
+from artisan.modal.runtime import verify_modal_image_id, verify_modal_runtime
 from artisan.orchestration.runner_api import (
     InertCallControl,
     InertCallResult,
@@ -49,11 +48,10 @@ class ModalCall(BaseModel):
 
 
 def execute_call(request: ModalCall, control: InertCallControl) -> InertCallResult:
-    """Verify actual activation/platform and GPU hardware before live unpickling."""
+    """Verify runtime, container image, and GPU hardware before live unpickling."""
     request.inert()
-    verify_worker_activation()
     verify_modal_runtime(request.runtime)
-    verify_modal_function(request.function)
+    verify_modal_image_id(request.function.image_id)
     if request.function.gpu_count > 0:
         verify_runtime_compatibility(request.header.compatibility)
         capture_worker_gpu(

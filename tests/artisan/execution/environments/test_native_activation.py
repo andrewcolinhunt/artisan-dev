@@ -21,6 +21,7 @@ from artisan.execution.compute.prepared import (
     PreparedCommandEnvironment,
     PreparedExecuteRouter,
 )
+from artisan.execution.environments.local_packages import source_tree_fingerprint
 from artisan.execution.environments.native import (
     lookup_native_environment,
     prepare_native_environment,
@@ -43,14 +44,11 @@ from artisan.execution.environments.source import (
     capture_environment_source,
     read_environment_inputs,
 )
-from artisan.execution.environments.source_membership import source_membership
 from artisan.execution.exceptions import AssignmentExecutionError
 from artisan.execution.local_software import LocalSoftware
 from artisan.execution.scientific_failure import assignment_science
-from artisan.schemas.execution.command_witness import PreparedCommandWitness
 from artisan.schemas.execution.gpu import (
     GPUDriverIdentity,
-    GPUDriverLibrary,
     NativeGPUAllocation,
 )
 from artisan.schemas.execution.prepared_environment import (
@@ -60,10 +58,9 @@ from artisan.schemas.execution.prepared_environment import (
 )
 from artisan.schemas.operation_config.environment import Environment
 from artisan.schemas.specs.input_models import ExecuteInput
-from artisan.utils._command_supervisor import FRAME_LIMIT
 from artisan.utils.command_supervisor import (
-    CommandSupervisor,
-    ManagedCommand,
+    CommandScope,
+    ManagedProcess,
     managed_invocation,
 )
 from artisan.utils.external_tools import ExternalToolError, run_command
@@ -199,7 +196,7 @@ def test_live_static_capture_and_full_env_parity_with_pythonless_prefix(
     assert record.activation_mode == "static"
     assert record.workspace == target.workspace
     assert record.prefix == target.prefix
-    assert len(activation_path.read_bytes()) < FRAME_LIMIT // 4
+    assert len(activation_path.read_bytes()) < _MAX_STATIC_ENV_BYTES // 2
     assert record.env["PROBE_ACTIVATION"] == "qualified"
     assert record.env["PYTHONUNBUFFERED"] == "1"
     assert record.env["MPLBACKEND"] == "Agg"
@@ -209,13 +206,13 @@ def test_live_static_capture_and_full_env_parity_with_pythonless_prefix(
     )
     assert record.env["LD_LIBRARY_PATH"] == str(target.prefix / "lib")
 
-    # Sidecar must be excluded from EnvironmentSource and source_membership.
+    # Sidecar must be excluded from EnvironmentSource and source_tree_fingerprint.
     inputs = read_environment_inputs(declaration, platform=target.platform)
     captured = capture_environment_source(inputs)
     assert NATIVE_ACTIVATION_FILENAME not in {f.path for f in captured.source.files}
-    before_membership = source_membership(tmp_path / "source", ())
+    before_fp = source_tree_fingerprint(tmp_path / "source")
     (tmp_path / "source" / NATIVE_ACTIVATION_FILENAME).write_text("{}")
-    assert source_membership(tmp_path / "source", ()) == before_membership
+    assert source_tree_fingerprint(tmp_path / "source") == before_fp
     (tmp_path / "source" / NATIVE_ACTIVATION_FILENAME).unlink()
     assert lookup_native_environment(declaration, cache_root=cache_root) == target
 
@@ -314,10 +311,9 @@ def test_live_static_capture_and_full_env_parity_with_pythonless_prefix(
         ("home", 'export DYN_VAL="$HOME/cache"\n'),
         ("tmpdir", 'export DYN_VAL="$TMPDIR/work"\n'),
         ("pwd", 'export DYN_VAL="$PWD/rel"\n'),
-        ("pid", 'export DYN_VAL="pid-$$"\n'),
     ],
 )
-def test_dual_probe_routes_dynamic_activation_to_pixi_run_fallback(
+def test_single_probe_routes_dynamic_activation_to_pixi_run_fallback(
     tmp_path: Path, kind: str, script: str
 ) -> None:
     declaration = _create_offline_workspace(
@@ -356,10 +352,8 @@ def test_dual_probe_routes_dynamic_activation_to_pixi_run_fallback(
         assert observed["DYN_VAL"] == str(scratch / "home/cache")
     elif kind == "tmpdir":
         assert observed["DYN_VAL"] == str(scratch / "tmp/work")
-    elif kind == "pwd":
-        assert observed["DYN_VAL"] == str(tmp_path / "rel")
     else:
-        assert observed["DYN_VAL"].startswith("pid-")
+        assert observed["DYN_VAL"] == str(tmp_path / "rel")
 
 
 def test_oversized_static_env_falls_back_to_dynamic_pixi_run(tmp_path: Path) -> None:
@@ -418,7 +412,7 @@ def test_backfill_outside_rmtree_preserves_valid_workspace_on_capture_error(
     assert activation_path.is_file()
 
 
-def test_activation_rejects_symlinks_tampering_and_same_tick_rewrites(
+def test_activation_rejects_invalid_records_and_immediate_rewrites(
     tmp_path: Path,
 ) -> None:
     declaration = _create_offline_workspace(
@@ -433,18 +427,7 @@ def test_activation_rejects_symlinks_tampering_and_same_tick_rewrites(
     pixi = Path(pixi_executable())
     system_env = Path("/usr/bin/env")
 
-    # 1. Symlinked .artisan-activation.json must fail closed in load and prepare.
-    decoy = tmp_path / "decoy.json"
-    decoy.write_bytes(original_bytes)
-    activation_path.unlink()
-    activation_path.symlink_to(decoy)
-    with pytest.raises(ValueError, match="regular non-symlink|symbolic link"):
-        PreparedCommandEnvironment(target, pixi, system_env, tmp_path / "s1")
-    with pytest.raises(ValueError, match="regular non-symlink|symbolic link"):
-        prepare_native_environment(declaration, cache_root=cache_root)
-    activation_path.unlink()
-
-    # 2. Tamper vectors all fail closed with ValueError.
+    # 1. Invalid sidecar records fail closed with ValueError.
     base = json.loads(original_bytes)
     tampered_cases = [
         {**base, "extra_field": "unexpected"},
@@ -500,7 +483,7 @@ def test_activation_rejects_symlinks_tampering_and_same_tick_rewrites(
         with pytest.raises(ValueError):
             PreparedCommandEnvironment(target, pixi, system_env, tmp_path / "s2")
 
-    # 3. Same-tick, same-size tamper after initial load must be caught by racy-stat guard.
+    # 2. Same-tick, same-size rewrite is caught immediately without stale caching.
     fresh_env = {**base["env"], "SAME_LEN": "AAAA"}
     valid_same_len = NativeActivation(
         activation_mode="static",
@@ -514,7 +497,6 @@ def test_activation_rejects_symlinks_tampering_and_same_tick_rewrites(
     loaded = load_static_activation_env(target.dependencies)
     assert loaded is not None
     assert loaded["SAME_LEN"] == "AAAA"
-    # Overwrite with exact same byte length (corrupting a digit in env_sha256) in same tick.
     raw_valid = activation_path.read_text(encoding="utf-8")
     flipped = raw_valid.replace(
         valid_same_len.env_sha256,
@@ -526,17 +508,14 @@ def test_activation_rejects_symlinks_tampering_and_same_tick_rewrites(
     with pytest.raises(ValueError, match="digest mismatch"):
         load_static_activation_env(target.dependencies)
 
-    # 4. Aged valid file (>60ms) populates _ACTIVATION_CACHE and hits cleanly.
+    # 3. Repeated reads of a valid record return consistent static activation env.
     activation_path.write_bytes(original_bytes)
-    aged = time.time() - 1.0
-    os.utime(activation_path, (aged, aged))
-    # Ensure cached lookup works without error.
     first_env = load_static_activation_env(target.dependencies)
     second_env = load_static_activation_env(target.dependencies)
     assert first_env == second_env
 
 
-def test_static_activation_keeps_redaction_witness_gpu_and_subtree_reaping(
+def test_static_activation_keeps_redaction_direct_exec_gpu_and_subtree_reaping(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     declaration = _create_offline_workspace(
@@ -573,36 +552,13 @@ def test_static_activation_keeps_redaction_witness_gpu_and_subtree_reaping(
     assert "super-secret-token" not in text
     assert "<redacted>" in text
 
-    # 3. WitnessInvocation + PreparedExecuteRouter with static activation.
-    witness_bin = tmp_path / "stub-witness"
-    witness_bin.write_text(
-        f"#!{sys.executable}\n"
-        "import json, subprocess, sys\n"
-        "from pathlib import Path\n"
-        "receipt, nonce, *cmd = sys.argv[1:]\n"
-        "res = subprocess.run(cmd)\n"
-        'Path(receipt).write_text(json.dumps({"nonce": nonce, "kind": "exit", "code": res.returncode}))\n'
-        "sys.exit(res.returncode)\n",
-        encoding="utf-8",
-    )
-    witness_bin.chmod(0o755)
-    witness = PreparedCommandWitness(
-        executable=witness_bin,
-        architecture="x86_64",
-        source_sha256="a" * 64,
-        binary_sha256="b" * 64,
-        recipe_sha256="c" * 64,
-        builder_digest="d" * 64,
-        compiler_version="stub",
-        compiler_files=(),
-    )
+    # 3. Direct exec + PreparedExecuteRouter with static activation.
     router = PreparedExecuteRouter(
         target,
         pixi=pixi,
         system_env=system_env,
         runtime_env={"SELECTED_SECRET": "super-secret-token", "SLURM_PROCID": "0"},
         public_runtime_env=("SLURM_PROCID",),
-        witness=witness,
     )
     op = SimpleNamespace(
         is_command_op=lambda: True,
@@ -622,47 +578,30 @@ def test_static_activation_keeps_redaction_witness_gpu_and_subtree_reaping(
     assert "out:public-activation-token part 10" in str(exec_err.value)
     assert "super-secret-token" not in str(exec_err.value)
 
-    # 4. native_gpu_command preserves activation LD_LIBRARY_PATH after <scratch>/gpu-driver.
-    driver_dir = tmp_path / "host-gpu"
-    driver_dir.mkdir()
-    libs = []
-    for lib_name in ("libcuda.so.1", "libnvidia-ptxjitcompiler.so.1"):
-        lib = driver_dir / lib_name
-        lib.write_text(lib_name, encoding="utf-8")
-        libs.append(
-            GPUDriverLibrary(
-                name=lib_name,
-                path=lib,
-                sha256=hashlib.sha256(lib.read_bytes()).hexdigest(),
-            )
-        )
+    # 4. Native GPU env propagates CUDA_VISIBLE_DEVICES and keeps activation LD_LIBRARY_PATH.
     allocation = NativeGPUAllocation(
         devices=("GPU-00000000-0000-0000-0000-000000000001",),
         driver=GPUDriverIdentity(
             driver_version="synthetic",
             device_models=("synthetic",),
-            libcuda_sha256=libs[0].sha256,
-            nvidia_smi_sha256="e" * 64,
         ),
-        libraries=tuple(libs),
-        shell_sha256="f" * 64,
     )
     gpu_scratch = tmp_path / "gpu-scratch"
     gpu_adapter = PreparedCommandEnvironment(
         target, pixi, system_env, gpu_scratch, gpu=allocation
     )
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "all")
+    gpu_argv = gpu_adapter.wrap_command(["envdump"])
+    assert gpu_argv == [str(target.prefix / "bin/envdump")]
     gpu_proc = subprocess.run(
-        gpu_adapter.wrap_command(["envdump"]),
+        gpu_argv,
         env=gpu_adapter.prepare_env(),
         capture_output=True,
         check=True,
     )
     gpu_env = _parse_nul_env(gpu_proc.stdout)
     assert gpu_env["CUDA_VISIBLE_DEVICES"] == allocation.devices[0]
-    assert gpu_env["LD_LIBRARY_PATH"] == (
-        f"{gpu_scratch / 'gpu-driver'}:{target.prefix / 'lib'}"
-    )
+    assert gpu_env["LD_LIBRARY_PATH"] == str(target.prefix / "lib")
 
     # 5. CommandTree subtree reaping on cancellation under static activation.
     marker = tmp_path / "pids.json"
@@ -681,16 +620,16 @@ def test_static_activation_keeps_redaction_witness_gpu_and_subtree_reaping(
     tree_adapter = PreparedCommandEnvironment(
         target, pixi, system_env, tmp_path / "tree-scratch"
     )
-    owner = CommandSupervisor.start()
-    cmd: ManagedCommand | None = None
+    scope = CommandScope()
+    cmd: ManagedProcess | None = None
     try:
-        cmd = ManagedCommand(
-            owner.attachment,
+        cmd = ManagedProcess(
             tree_adapter.wrap_command(["spawn-tree"]),
             tree_adapter.prepare_env(),
             str(tmp_path),
             merged=False,
             external=False,
+            scope=scope,
         )
         deadline = time.monotonic() + 10
         while not marker.exists() and time.monotonic() < deadline:
@@ -699,13 +638,12 @@ def test_static_activation_keeps_redaction_witness_gpu_and_subtree_reaping(
         pids = json.loads(marker.read_text(encoding="utf-8"))
         cmd.interrupt(RuntimeError("requested cancellation"))
         assert cmd.state == "closed"
-        cmd.communicate()
-        assert owner.finish(time.monotonic() + 3).state == "closed"
+        assert scope.finish(time.monotonic() + 3).state == "closed"
     finally:
-        owner.request_close(time.monotonic() + 3)
+        scope.request_close(time.monotonic() + 3)
         if cmd is not None:
             cmd.dispose()
-        owner.finish(time.monotonic() + 3)
+        scope.finish(time.monotonic() + 3)
     for pid in pids:
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
@@ -781,27 +719,26 @@ def test_activation_pointing_at_omitted_readme_fails_fast_unless_in_assets(
 ) -> None:
     from dataclasses import replace
 
-    from artisan.execution.environments import _wheel_builder, native
-    from artisan.execution.environments.local_packages import LocalPackageSelection
+    from artisan.execution.environments import native
+    from artisan.execution.environments.local_packages import BuiltLocalPackages
     from artisan.execution.environments.source import (
+        CapturedEnvironment,
         EnvironmentInputs,
         LocalPackageInput,
     )
     from artisan.schemas.execution.prepared_environment import (
         DerivedWheel,
         LocalPackageSource,
-        SourcePayload,
     )
 
     def _build_project(root: Path, *, include_asset: bool) -> Environment:
         (root / "src/demo").mkdir(parents=True)
-        (root / ".gitignore").write_text("__pycache__/\n")
         (root / "src/demo/__init__.py").write_text("X = 1\n")
         readme_file = root / readme_rel
         readme_file.parent.mkdir(parents=True, exist_ok=True)
         readme_file.write_text("# Readme content\n")
         (root / "pyproject.toml").write_text(
-            '[build-system]\nrequires=["hatchling==1.31.0"]\nbuild-backend="hatchling.build"\n'
+            '[build-system]\nrequires=["hatchling"]\nbuild-backend="hatchling.build"\n'
             f'[project]\nname="demo"\nversion="0.1.0"\nreadme="{readme_rel}"\n'
             'requires-python=">=3.12"\n'
             '[tool.hatch.build.targets.wheel]\npackages=["src/demo"]\n',
@@ -815,7 +752,7 @@ def test_activation_pointing_at_omitted_readme_fails_fast_unless_in_assets(
         manifest = root / "pixi.toml"
         manifest.write_text(
             '[workspace]\nname="demo"\nchannels=[]\n'
-            'platforms=["linux-64"]\nrequires-pixi="==0.83.0"\n'
+            'platforms=["linux-64"]\n'
             f'[activation.env]\nREADME_REF = "{activation_value}"\n'
             f"{asset_block}",
             encoding="utf-8",
@@ -828,57 +765,60 @@ def test_activation_pointing_at_omitted_readme_fails_fast_unless_in_assets(
         lock_path.write_text(yaml.safe_dump(lock_doc), encoding="utf-8")
         return Environment.from_pixi(manifest)
 
-    def _fake_capture(inputs: object, **_kwargs: object) -> _wheel_builder._BuildSource:
-        assert isinstance(inputs, EnvironmentInputs)
+    def _fake_build(
+        inputs: EnvironmentInputs, output_dir: Path, **_kwargs: object
+    ) -> BuiltLocalPackages:
         root = Path(inputs.declaration.manifest).parent
-        locked = LocalPackageInput(
-            root=".",
-            name="demo",
-            version="0.1.0",
-            requirements=(),
-            requires_python=">=3.12",
-        )
         pkg = LocalPackageSource(
             root=".",
             name="demo",
             version="0.1.0",
-            files=(".gitignore", "pyproject.toml", "src/demo/__init__.py"),
-            payloads=(
-                SourcePayload(path="demo/__init__.py", source="src/demo/__init__.py"),
-            ),
-            scan_roots=("src/demo",),
-            membership_sha256=source_membership(root, ("src/demo",)),
-            readme_placeholder=readme_rel,
+            top_level_modules=("demo",),
+            source_fingerprint=source_tree_fingerprint(root, ignored_readme=readme_rel),
+            ignored_readme=readme_rel,
         )
-        selection = LocalPackageSelection(locked=locked, source=pkg)
-        captured = capture_environment_source(
-            replace(inputs, packages=(locked,)), (pkg,)
+        wheel = DerivedWheel(
+            name="demo",
+            version="0.1.0",
+            source_root=".",
+            filename="demo-0.1.0-py3-none-any.whl",
+            sha256="c" * 64,
         )
-        return _wheel_builder._BuildSource(captured, (selection,), None)
+        wheel_path = output_dir / wheel.filename
+        wheel_path.write_bytes(b"synthetic")
+        return BuiltLocalPackages(
+            sources=(pkg,), wheels=(wheel,), wheel_paths=(wheel_path,)
+        )
+
+    locked_demo = LocalPackageInput(
+        root=".",
+        name="demo",
+        version="0.1.0",
+        requirements=(),
+        requires_python=">=3.12",
+    )
+
+    def _fake_capture(
+        inputs: EnvironmentInputs, packages: tuple[LocalPackageSource, ...] = ()
+    ) -> CapturedEnvironment:
+        return capture_environment_source(
+            replace(inputs, packages=(locked_demo,)), packages
+        )
 
     omitted_decl = _build_project(tmp_path / "omitted", include_asset=False)
     with (
-        patch.object(_wheel_builder, "capture_build_source", side_effect=_fake_capture),
-        patch.object(native, "_install_local_packages", return_value=()),
+        patch.object(native, "build_local_packages", side_effect=_fake_build),
+        patch.object(native, "capture_environment_source", side_effect=_fake_capture),
+        patch.object(native, "create_code_layer"),
         pytest.raises(ValueError, match=r"README_REF refers to .* assets"),
     ):
         prepare_native_environment(omitted_decl, cache_root=tmp_path / "cache-omitted")
 
-    synthetic_wheel = DerivedWheel(
-        name="demo",
-        version="0.1.0",
-        source_root=".",
-        source_digest="a" * 64,
-        builder_digest="b" * 64,
-        filename="demo-0.1.0-py3-none-any.whl",
-        sha256="c" * 64,
-    )
     asset_decl = _build_project(tmp_path / "asset", include_asset=True)
     with (
-        patch.object(_wheel_builder, "capture_build_source", side_effect=_fake_capture),
-        patch.object(
-            native, "_install_local_packages", return_value=(synthetic_wheel,)
-        ),
+        patch.object(native, "build_local_packages", side_effect=_fake_build),
+        patch.object(native, "capture_environment_source", side_effect=_fake_capture),
+        patch.object(native, "create_code_layer"),
         patch.object(native, "verify_current_source"),
         patch.object(native, "publish_native_environment"),
         patch.object(native, "_verify_binding", return_value=SimpleNamespace()),
@@ -886,7 +826,7 @@ def test_activation_pointing_at_omitted_readme_fails_fast_unless_in_assets(
         prepare_native_environment(asset_decl, cache_root=tmp_path / "cache-asset")
 
 
-@pytest.mark.parametrize("script", ["", 'export DYN_VAL="pid-$$"\n'])
+@pytest.mark.parametrize("script", ["", 'export DYN_VAL="$HOME/dyn"\n'])
 @pytest.mark.parametrize("callbacks", [False, True])
 def test_local_programs_come_just_before_dependency_programs_in_every_launch(
     tmp_path: Path, script: str, callbacks: bool

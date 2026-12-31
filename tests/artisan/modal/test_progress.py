@@ -12,7 +12,7 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
-from conftest import InMemoryVolume
+from fixtures.modal_test_volume import InMemoryVolume
 
 from artisan.modal import unit_owner
 from artisan.modal.bindings import PreparedModalImage
@@ -82,6 +82,7 @@ def test_checkpoint_contains_sanitized_sdk_phase_before_interaction(
     )
     record = AdmissionRecord(
         attempt=attempt,
+        pipeline_run_id="synthetic-pipeline",
         step_number=0,
         recipe=plan.recipe,
         boundary=boundary,
@@ -251,8 +252,6 @@ def test_pipeline_body_and_cleanup_failures_remain_separate(
     handle = Mock()
     handle.done.return_value = True
     handle.ownership_state.return_value = OwnershipState.UNKNOWN
-    handle.worker_owner.observations = ()
-    handle.worker_owner.diagnostic_write_error = None
     runner = Mock()
     runner.launch.return_value = (handle,)
     dispatch = AssignmentDispatch(

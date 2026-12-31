@@ -164,7 +164,7 @@ from artisan.execution.worker_bootstrap import serialize_worker_call
 from artisan.execution.worker_requirements import collect_worker_packages
 from artisan.schemas.execution.assignment import AssignmentAttempt, AssignmentIdentity
 from artisan.schemas.execution.storage_config import StorageConfig
-from artisan.storage.io.admission import publish_admission
+from artisan.storage.io.admission import stage_unit_inputs
 from fixtures.retained_acceptance import open_committer
 from fsspec.implementations.local import LocalFileSystem
 bootstrap_applications(("bootstrap_application",))
@@ -181,9 +181,9 @@ graph = OccurrenceGraph(boundary_invocation=AssignmentIdentity(step_run_id="a" *
 graph.add_input("notes", Note.draft({"value": 1}, "original").finalize())
 boundary = graph.project({}, {})
 attempt = AssignmentAttempt(assignment=AssignmentIdentity(step_run_id="a" * 32, unit_index=0), attempt=0, generation=0, recipe_digest=plan.recipe.digest, software_digest=software.software_digest, software_cacheable=False, input_context_digest=boundary.input_context_digest)
-reference = publish_admission(attempt, plan.recipe, boundary, {address: graph.nodes[address].artifact for address in boundary.boundary_addresses()}, step_number=0, delta_root=committer.delta_root, files_root=committer.files_root, fs=committer.fs)
-committer.journal.admit(attempt, admission_digest=reference.record_digest)
-dispatch = AssignmentDispatch(Path(committer.delta_root) / "_artisan/admissions", Path(committer.files_root), root / "staging", root / "worker", application_modules=("bootstrap_application",))
+admissions_root = root / "staging" / "_inputs"
+reference = stage_unit_inputs(attempt, plan.recipe, boundary, {address: graph.nodes[address].artifact for address in boundary.boundary_addresses()}, pipeline_run_id="synthetic-pipeline", step_number=0, admissions_root=admissions_root, files_root=committer.files_root, fs=committer.fs)
+dispatch = AssignmentDispatch(admissions_root, Path(committer.files_root), root / "staging", root / "worker", application_modules=("bootstrap_application",))
 admitted = AdmittedAssignment(plan, reference)
 context = WorkerExecutionContext.from_dispatch(admitted, dispatch)
 call = serialize_worker_call(execute_staged_assignment, compatibility=compatibility, args=(admitted, software, context), kwargs={"working_root": dispatch.working_root}, application_modules=dispatch.application_modules)

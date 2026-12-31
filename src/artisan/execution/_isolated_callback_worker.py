@@ -42,7 +42,6 @@ from artisan.schemas.execution.worker_transport import WorkerTransportHeader
 from artisan.schemas.specs.input_models import FrozenInputContext
 from artisan.utils.command_supervisor import (
     CommandOwnershipError,
-    attachment_sensitive_values,
     close_command_scope,
     managed_invocation,
 )
@@ -179,11 +178,10 @@ def execute_isolated_directory(isolated_dir: Path) -> None:
             uncertain = True
         if not isinstance(error, Exception):
             raise
-        sensitive = (
-            *sensitive_environment(
+        sensitive = tuple(
+            sensitive_environment(
                 request.runtime_env, request.public_runtime_env
-            ).values(),
-            *attachment_sensitive_values(),
+            ).values()
         )
         error_type = "CommandOwnershipError" if uncertain else type(error).__name__
         error_code = error.code if isinstance(error, ArtisanError) else None

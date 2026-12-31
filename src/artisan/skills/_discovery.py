@@ -7,7 +7,6 @@ import importlib.metadata
 import importlib.resources
 import importlib.util
 import re
-import tomllib
 from dataclasses import dataclass
 from importlib.resources.abc import Traversable
 from pathlib import Path
@@ -32,16 +31,6 @@ MAX_SKILL_NAME_LENGTH = 64
 MAX_SKILL_DESCRIPTION_LENGTH = 1024
 _IGNORED_NAMES = frozenset({"__pycache__", ".DS_Store"})
 _IGNORED_SUFFIXES = (".pyc", ".pyo")
-
-# Preserve legacy pipeline-operate topic aliases and titles.
-_PIPELINE_OPERATE_TOPICS: dict[str, tuple[str, str]] = {
-    "assessment-and-comparison": (
-        "Assessment and Comparison",
-        "references/assessment-and-comparison.md",
-    ),
-    "evidence-exports": ("Evidence Exports", "references/evidence-exports.md"),
-    "workflow": ("Operating Guide", "references/operating-guide.md"),
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,27 +59,26 @@ def canonicalize_dist_name(name: str) -> str:
 
 def _raise_unavailable(message: str, *, field: str = "skills") -> Never:
     raise ArtisanError(
-        ErrorCode.OPERATING_GUIDANCE_UNAVAILABLE,
+        ErrorCode.SKILL_UNAVAILABLE,
         message,
         error_type="config",
         field=field,
         hint="Check the installed package's bundled skills and entry-point configuration.",
-        recovery_hint="REPORT_TO_USER",
     )
 
 
-def _find_verified_source_skills_dir(
+def _find_source_skills_dir(
     package: str,
     *,
     dist_name: str,
     source_dirname: str,
 ) -> Path:
-    """Resolve ``<checkout>/<source_dirname>`` only when verified against ``pyproject.toml``."""
+    """Resolve ``<checkout>/<source_dirname>`` for source/editable checkouts."""
     spec = importlib.util.find_spec(package)
     if spec is None:
         _raise_unavailable(f"Cannot locate package {package!r} for skills")
 
-    expected_parts = tuple(package.split("."))
+    depth = len(package.split("."))
     candidate_path: Path | None = None
     if spec.submodule_search_locations:
         first_location = next(iter(spec.submodule_search_locations), None)
@@ -98,49 +86,19 @@ def _find_verified_source_skills_dir(
             candidate_path = Path(first_location).resolve()
     elif spec.origin is not None:
         candidate_path = Path(spec.origin).resolve().parent
-        expected_parts = expected_parts[:-1]
+        depth -= 1
 
     if candidate_path is None:
         _raise_unavailable(f"Package {package!r} has no filesystem path")
 
-    if expected_parts:
-        if candidate_path.parts[-len(expected_parts) :] != expected_parts:
-            _raise_unavailable(
-                f"Package {package!r} path does not match a verified source checkout"
-            )
-        pkg_parent = candidate_path.parents[len(expected_parts) - 1]
-    else:
-        pkg_parent = candidate_path
-    candidate_roots = [pkg_parent]
-    if pkg_parent.name == "src":
-        candidate_roots.insert(0, pkg_parent.parent)
-
-    expected_dist = canonicalize_dist_name(dist_name)
+    pkg_parent = candidate_path.parents[depth - 1] if depth > 0 else candidate_path
+    candidate_roots = (
+        [pkg_parent.parent, pkg_parent] if pkg_parent.name == "src" else [pkg_parent]
+    )
     for root in candidate_roots:
-        pyproject = root / "pyproject.toml"
-        if not pyproject.is_file():
-            continue
-        try:
-            project = tomllib.loads(pyproject.read_text(encoding="utf-8")).get(
-                "project"
-            )
-        except (OSError, UnicodeError, tomllib.TOMLDecodeError):
-            _raise_unavailable(
-                f"Invalid pyproject.toml while resolving skills for {dist_name!r}"
-            )
-        if not isinstance(project, dict):
-            continue
-        found_name = project.get("name")
-        if (
-            isinstance(found_name, str)
-            and canonicalize_dist_name(found_name) == expected_dist
-        ):
-            skills_dir = root / source_dirname
-            if skills_dir.is_dir() and skills_dir.resolve() == skills_dir:
-                return skills_dir
-            _raise_unavailable(
-                f"Skills directory {source_dirname!r} is missing or invalid for {dist_name!r}"
-            )
+        skills_dir = root / source_dirname
+        if (root / "pyproject.toml").is_file() and skills_dir.is_dir():
+            return skills_dir
 
     _raise_unavailable(
         f"Could not resolve packaged or source-checkout skills for {dist_name!r}"
@@ -183,7 +141,7 @@ def resolve_package_skills_root(
                 f"Bundled skills resource {bundled_subdir!r} in {package!r} is not a directory"
             )
 
-    source_dir = _find_verified_source_skills_dir(
+    source_dir = _find_source_skills_dir(
         package,
         dist_name=dist_name,
         source_dirname=source_dirname,
@@ -339,29 +297,16 @@ def _build_topics(
     topic_resources["overview"] = "SKILL.md"
     topic_titles["overview"] = extract_markdown_title(skill_md_text, skill_name)
 
-    legacy_resource_to_topic: dict[str, tuple[str, str]] = {}
-    if skill_name == "pipeline-operate":
-        for topic_name, (title, resource) in _PIPELINE_OPERATE_TOPICS.items():
-            legacy_resource_to_topic[resource] = (topic_name, title)
-
     for rel_path in sorted(files):
         parts = rel_path.split("/")
         if len(parts) == 2 and parts[0] == "references" and parts[1].endswith(".md"):
             raw = files[rel_path]
             text = raw.decode("utf-8", errors="strict")
-            if rel_path in legacy_resource_to_topic:
-                topic_name, title = legacy_resource_to_topic[rel_path]
-            else:
-                topic_name = parts[1][:-3]
-                title = extract_markdown_title(text, topic_name)
+            topic_name = parts[1][:-3]
             topic_resources[topic_name] = rel_path
-            topic_titles[topic_name] = title
+            topic_titles[topic_name] = extract_markdown_title(text, topic_name)
 
-    default_topic = (
-        "workflow"
-        if skill_name == "pipeline-operate" and "workflow" in topic_resources
-        else "overview"
-    )
+    default_topic = "overview"
 
     records: list[SkillTopicRecord] = []
     for topic_name in sorted(topic_resources):
@@ -453,7 +398,7 @@ def _load_provider_skills(
 def _builtin_artisan_provider() -> tuple[str, str, SkillProviderRoot]:
     """Return Artisan's own built-in skill provider root."""
     root = resolve_package_skills_root(
-        "artisan.inspection",
+        "artisan.skills",
         dist_name="dexterity-artisan",
         bundled_subdir="_skills",
         source_dirname="skills",
@@ -524,7 +469,6 @@ def discover_loaded_skills() -> dict[str, LoadedSkill]:
                         "Rename the colliding skill in one distribution or uninstall "
                         "one of the conflicting packages."
                     ),
-                    recovery_hint="CHECK_INPUT",
                 )
             discovered[skill.record.name] = skill
     return dict(sorted(discovered.items()))
@@ -533,23 +477,6 @@ def discover_loaded_skills() -> dict[str, LoadedSkill]:
 def discover_skills() -> tuple[SkillRecord, ...]:
     """Return sorted metadata records for all installed Artisan and downstream skills."""
     return tuple(skill.record for skill in discover_loaded_skills().values())
-
-
-def discover_skill_directories() -> tuple[Path, ...]:
-    """Return concrete filesystem provider roots for installed skills.
-
-    Archive-only (non-filesystem) resources are skipped so filesystem-based
-    consumers such as FastMCP's ``SkillsDirectoryProvider`` remain safe.
-    """
-    roots: list[Path] = []
-    seen: set[Path] = set()
-    for _, _, provider_root in _iter_skill_providers():
-        if isinstance(provider_root.root, Path):
-            resolved = provider_root.root.resolve()
-            if resolved.is_dir() and resolved not in seen:
-                seen.add(resolved)
-                roots.append(resolved)
-    return tuple(roots)
 
 
 def resolve_skill(
@@ -566,7 +493,6 @@ def resolve_skill(
             field="name",
             hint="Run `artisan skills list` to see available installed skills.",
             suggestions=suggestions,
-            recovery_hint="CHECK_INPUT",
         )
     return skills[name]
 
@@ -574,17 +500,13 @@ def resolve_skill(
 def read_skill_topic(
     name: str,
     topic: str | None = None,
-    *,
-    default_to_overview: bool = True,
 ) -> SkillTopicContent:
     """Read ``SKILL.md`` or a ``references/<stem>.md`` topic from one installed skill.
 
     Args:
         name: Installed skill name.
-        topic: Topic name or reference stem. When ``None``, reads ``SKILL.md`` if
-            ``default_to_overview=True`` or ``skill.record.default_topic`` otherwise.
-        default_to_overview: Whether ``topic=None`` reads ``SKILL.md`` (``artisan skills show``)
-            instead of the guide's default topic (``artisan guide show``).
+        topic: Topic name or reference stem. When ``None``, reads ``SKILL.md``
+            (``skill.record.default_topic``).
 
     Returns:
         Complete decoded UTF-8 Markdown with raw-byte digest and attribution.
@@ -593,19 +515,14 @@ def read_skill_topic(
         ArtisanError: Skill or topic is unknown.
     """
     skill = resolve_skill(name)
-    resolved_topic = (
-        ("overview" if default_to_overview else skill.record.default_topic)
-        if topic is None
-        else topic
-    )
+    resolved_topic = skill.record.default_topic if topic is None else topic
     if type(resolved_topic) is not str:
         raise ArtisanError(
-            ErrorCode.UNKNOWN_OPERATING_GUIDE_TOPIC,
-            "Unknown operating guide topic",
+            ErrorCode.UNKNOWN_SKILL_TOPIC,
+            "Unknown skill topic",
             error_type="validation",
             field="topic",
             hint="List available topics and select one.",
-            recovery_hint="CHECK_INPUT",
         )
 
     resource = skill.topic_resources.get(resolved_topic)
@@ -621,12 +538,11 @@ def read_skill_topic(
 
     if resource is None:
         raise ArtisanError(
-            ErrorCode.UNKNOWN_OPERATING_GUIDE_TOPIC,
-            "Unknown operating guide topic",
+            ErrorCode.UNKNOWN_SKILL_TOPIC,
+            "Unknown skill topic",
             error_type="validation",
             field="topic",
             hint="List the available topics for this skill and select one.",
-            recovery_hint="CHECK_INPUT",
         )
 
     raw = skill.files[resource]

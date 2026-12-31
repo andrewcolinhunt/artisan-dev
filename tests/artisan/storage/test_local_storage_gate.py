@@ -313,12 +313,12 @@ def test_immutable_publication_rejects_nonlocal_filesystems_without_importing_s3
     "command_kind",
     [
         "runs",
+        "status",
         "failures",
         "provenance",
+        "reuse",
         "replay",
         "repair",
-        "inspect",
-        "export",
     ],
 )
 @pytest.mark.parametrize("source_kind", ["s3_root", "storage_config", "remote_files"])
@@ -331,27 +331,6 @@ def test_cli_store_commands_reject_remote_stores_with_artisan_envelope(
 ) -> None:
     storage_file = tmp_path / "storage.json"
     storage_file.write_text(StorageConfig(protocol="s3").model_dump_json())
-    request_file = tmp_path / "request.json"
-    request_file.write_text(
-        json.dumps(
-            {
-                "pipeline_run_id": "run-1",
-                "step_name": "score",
-                "role": "metrics",
-                "spec": {
-                    "label": "Score threshold",
-                    "checks": [
-                        {
-                            "check_id": "score",
-                            "metric_path": ["score"],
-                            "operator": "ge",
-                            "threshold": 1,
-                        }
-                    ],
-                },
-            }
-        )
-    )
 
     if source_kind == "s3_root":
         store_args = ["--delta-root", "s3://bucket/delta"]
@@ -372,10 +351,14 @@ def test_cli_store_commands_reject_remote_stores_with_artisan_envelope(
 
     if command_kind == "runs":
         argv = ["runs", *store_args]
+    elif command_kind == "status":
+        argv = ["status", *store_args]
     elif command_kind == "failures":
         argv = ["failures", *store_args]
     elif command_kind == "provenance":
         argv = ["provenance", "a" * 32, *store_args]
+    elif command_kind == "reuse":
+        argv = ["reuse", "run-1", *store_args]
     elif command_kind == "replay":
         argv = [
             "execution",
@@ -387,25 +370,12 @@ def test_cli_store_commands_reject_remote_stores_with_artisan_envelope(
             str(tmp_path / "debug"),
             *store_args,
         ]
-    elif command_kind == "repair":
+    else:
         argv = [
             "store",
             "repair",
             "--staging-root",
             str(tmp_path / "staging"),
-            *store_args,
-        ]
-    elif command_kind == "inspect":
-        argv = ["inspect", "run", "list_runs", *store_args]
-    else:
-        argv = [
-            "evidence",
-            "export",
-            "assess_outcomes",
-            "--request",
-            str(request_file),
-            "--output",
-            str(tmp_path / "export-out"),
             *store_args,
         ]
 
@@ -419,7 +389,6 @@ def test_cli_store_commands_reject_remote_stores_with_artisan_envelope(
         payload = json.loads(captured.out)
         assert payload["code"] == "incompatible_store"
         assert payload["error_type"] == "config"
-        assert payload["recovery_hint"] == "CHECK_INPUT"
         assert "Remote pipeline store" in payload["message"]
     else:
         assert "Remote pipeline store" in captured.err
@@ -449,7 +418,6 @@ def test_cli_store_repair_rejects_remote_staging_root(
         payload = json.loads(captured.out)
         assert payload["code"] == "incompatible_store"
         assert payload["error_type"] == "config"
-        assert payload["recovery_hint"] == "CHECK_INPUT"
         assert "Remote pipeline store" in payload["message"]
     else:
         assert "Remote pipeline store" in captured.err

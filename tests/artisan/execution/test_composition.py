@@ -1007,8 +1007,7 @@ def test_equal_content_boundary_slots_keep_distinct_accepted_producers_and_conte
         BoundaryInputAttribution(
             boundary=slot,
             producer=AcceptedOccurrence(
-                delivery_id=f"{index + 1:032x}",
-                seal_digest=f"{index + 10:032x}",
+                unit_id=f"{index + 1:032x}",
                 accepted_by=AssignmentIdentity(step_run_id="9" * 32, unit_index=0),
                 address=OccurrenceAddress(
                     invocation_id=f"producer-{index}", role=slot.role, index=0

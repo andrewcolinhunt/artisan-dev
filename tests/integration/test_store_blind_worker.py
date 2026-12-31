@@ -26,7 +26,7 @@ from artisan.orchestration.runners.assignment import (
 )
 from artisan.orchestration.runners.local import LocalRunner
 from artisan.schemas.artifact.csv import CSVArtifact
-from artisan.schemas.execution.assignment import AssignmentAttempt, SealedDelivery
+from artisan.schemas.execution.assignment import AssignmentAttempt, StagedDelivery
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.worker_ownership import OwnershipState, WorkerOwner
 from artisan.schemas.operation_config.runner_resources import RunnerResources
@@ -35,7 +35,7 @@ from artisan.schemas.orchestration.step_lifecycle import (
     StepStatus,
 )
 from artisan.storage import ArtifactStore
-from artisan.storage.io.retained_seal import RETAINED_SEAL_FILENAME
+from artisan.storage.io.retained_seal import DONE_FILENAME
 from artisan.utils.hashing import compute_content_digest
 from artisan.utils.log_paths import failure_log_relative_path
 from artisan.utils.path import uri_join, uri_parent
@@ -48,8 +48,9 @@ class _LandingHandle:
     """Rebind a worker-local staged delivery into the controller's staging root."""
 
     inner: AssignmentHandle
+    worker_staging_root: Path
     controller_staging_root: Path
-    _landed: SealedDelivery | None = None
+    _landed: StagedDelivery | None = None
 
     @property
     def attempt(self) -> AssignmentAttempt:
@@ -59,23 +60,19 @@ class _LandingHandle:
     def worker_owner(self) -> WorkerOwner | None:
         return self.inner.worker_owner
 
-    def result(self, timeout: float | None = None) -> SealedDelivery:
+    def result(self, timeout: float | None = None) -> StagedDelivery:
         if self._landed is not None:
             return self._landed
         receipt = self.inner.result(timeout=timeout)
-        source_dir = Path(receipt.seal_uri).parent
-        target_dir = self.controller_staging_root / receipt.delivery.delivery_id
+        source_dir = Path(receipt.done_uri).parent
+        rel_dir = source_dir.relative_to(self.worker_staging_root)
+        target_dir = self.controller_staging_root / rel_dir
         if not target_dir.exists():
             shutil.copytree(source_dir, target_dir)
-        landed_seal = uri_join(
-            str(self.controller_staging_root),
-            receipt.delivery.delivery_id,
-            RETAINED_SEAL_FILENAME,
-        )
-        self._landed = SealedDelivery(
+        landed_done = uri_join(str(target_dir), DONE_FILENAME)
+        self._landed = StagedDelivery(
             delivery=receipt.delivery,
-            seal_uri=landed_seal,
-            seal_digest=receipt.seal_digest,
+            done_uri=landed_done,
         )
         return self._landed
 
@@ -151,7 +148,7 @@ class _StoreBlindLocalRunner:
             assignments, software=software, dispatch=worker_dispatch
         )
         return tuple(
-            _LandingHandle(handle, dispatch.staging_root) for handle in handles
+            _LandingHandle(handle, staging, dispatch.staging_root) for handle in handles
         )
 
 
@@ -214,16 +211,11 @@ def test_real_local_runner_creator_and_composite_execute_store_blind(
                     receipt.delivery,
                     delta_root=committer.delta_root,
                     fs=committer.fs,
-                    expected_seal_digest=receipt.seal_digest,
                 )
                 assert diagnostic is not None
                 assert diagnostic.outcome == "success"
-                admission_ref = step_exec.tracker.read_admission(
-                    step_result.step_run_id
-                ).assignments[receipt.delivery.attempt.assignment.unit_index]
                 replay_cfg = read_replay_configuration(
-                    receipt,
-                    admission=admission_ref,
+                    receipt.delivery.delivery_id,
                     delta_root=committer.delta_root,
                     fs=committer.fs,
                 )
@@ -295,12 +287,8 @@ def test_real_local_runner_scientific_failure_publishes_controller_diagnostics_a
             ),
         )
         assert committer.fs.exists(failure_log)
-        admission_ref = step_exec.tracker.read_admission(
-            failed.step_run_id
-        ).assignments[0]
         replay_cfg = read_replay_configuration(
-            inline.delivery,
-            admission=admission_ref,
+            inline.delivery.delivery_id,
             delta_root=committer.delta_root,
             fs=committer.fs,
         )

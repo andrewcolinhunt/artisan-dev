@@ -10,7 +10,7 @@ from artisan.execution.assignment_transport import (
     AdmittedAssignment,
     AssignmentDispatch,
 )
-from artisan.schemas.execution.assignment import AssignmentAttempt, SealedDelivery
+from artisan.schemas.execution.assignment import AssignmentAttempt, StagedDelivery
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.worker_ownership import OwnershipState, WorkerOwner
 from artisan.schemas.operation_config.runner_resources import RunnerResources
@@ -45,7 +45,7 @@ class AssignmentHandle(Protocol):
     @property
     def worker_owner(self) -> WorkerOwner | None: ...
 
-    def result(self, timeout: float | None = None) -> SealedDelivery:
+    def result(self, timeout: float | None = None) -> StagedDelivery:
         """Return the receipt the controller uses to verify and accept this delivery."""
         ...
 

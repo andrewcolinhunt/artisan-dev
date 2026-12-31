@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -16,8 +17,8 @@ from fixtures.docker_commands import DockerCommandProbe
 
 from artisan.utils.command_supervisor import (
     CommandOwnershipError,
-    CommandSupervisor,
-    ManagedCommand,
+    CommandScope,
+    ManagedProcess,
 )
 from artisan.utils.external_tools import ExternalToolError, run_command
 
@@ -53,24 +54,25 @@ class DockerWork:
     def __init__(self, image: str, root: Path) -> None:
         self.root = root
         root.chmod(0o777)
-        self.owner = CommandSupervisor.start()
-        self.command: ManagedCommand | None = None
+        self.scope = CommandScope()
+        self.command: ManagedProcess | None = None
         self.identity: str | None = None
         self.environment = DockerCommandProbe(
             image=image, binds=[(str(root), "/evidence")]
         )
 
-    def launch(self) -> ManagedCommand:
+    def launch(self) -> ManagedProcess:
         wrapped, create = self.environment.prepare_container_argv(["sh", "-c", _TREE])
-        self.command = ManagedCommand(
-            self.owner.attachment,
+        self.command = ManagedProcess(
             wrapped,
             _docker_environment(),
             None,
             merged=False,
             external=True,
             docker_create=create,
+            scope=self.scope,
         )
+        self.command.wait_for_launch()
         deadline = time.monotonic() + 10
         marker = self.root / "identity"
         while (
@@ -96,8 +98,8 @@ class DockerWork:
     def close(self) -> None:
         if self.command is not None:
             self.command.dispose()
-        self.owner.request_close(time.monotonic() + 5, immediate=True)
-        self.owner.finish(time.monotonic() + 5)
+        self.scope.request_close(time.monotonic() + 5, immediate=True)
+        self.scope.finish(time.monotonic() + 5)
         if self.identity is not None:
             _docker("rm", "--force", self.identity)
 
@@ -115,91 +117,47 @@ def test_docker_cancel_closes_term_resistant_tree(docker_work: DockerWork) -> No
     docker_work.launch()
     started = time.monotonic()
     deadline = started + 8
-    docker_work.owner.request_close(deadline)
-    docker_work.owner.request_close(deadline + 10)
-    outcome = docker_work.owner.finish(deadline)
+    docker_work.scope.request_close(deadline)
+    docker_work.scope.request_close(deadline + 10)
+    outcome = docker_work.scope.finish(deadline)
     assert outcome.state == "closed"
     assert not outcome.external
     assert 2.5 < time.monotonic() - started < 8
     docker_work.assert_removed()
 
 
-def test_docker_attach_client_loss_still_removes_container(
+def test_docker_attach_client_loss_falls_back_to_force_rm_and_raises(
     docker_work: DockerWork,
 ) -> None:
-    import sys
-
+    """Killing docker start --attach forces removal and raises CommandOwnershipError."""
     command = docker_work.launch()
-    status = command.connection.request("command", id=command.identity)
-    assert status["state"] == "running"
-    client_pid = status["pid"]
-    if sys.platform == "linux":
-        tree = Path(f"/proc/{client_pid}")
-        assert tree.stat().st_uid == os.getuid()
-        assert (tree / "cmdline").read_bytes().split(b"\0")[1:3] == [
-            b"-m",
-            b"artisan.utils._command_tree",
-        ]
-        initial = (tree / "stat").read_text().rsplit(")", 1)[1].split()
-        assert int(initial[1]) == docker_work.owner.process.pid
-        try:
-            os.kill(client_pid, signal.SIGSTOP)
-            deadline = time.monotonic() + 1
-            while True:
-                current = (tree / "stat").read_text().rsplit(")", 1)[1].split()
-                assert current[19] == initial[19]
-                if current[0] == "T":
-                    break
-                assert time.monotonic() < deadline, "Command reaper did not stop"
-                time.sleep(0.01)
-            (child,) = (tree / f"task/{client_pid}/children").read_text().split()
-            child_argv = (
-                (Path("/proc") / child / "cmdline").read_bytes().split(b"\0")[:-1]
-            )
-            assert Path(os.fsdecode(child_argv[0])).name == "docker"
-            assert [os.fsdecode(value) for value in child_argv[-3:]] == [
-                "start",
-                "--attach",
-                docker_work.identity,
-            ]
-            os.kill(int(child), signal.SIGKILL)
-        finally:
-            os.kill(client_pid, signal.SIGCONT)
-    else:
-        os.kill(client_pid, signal.SIGKILL)
-    command.communicate()
-    assert command.returncode == -signal.SIGKILL
-    assert docker_work.owner.finish(time.monotonic() + 5).state == "closed"
-    docker_work.assert_removed()
-
-
-def test_docker_worker_connection_loss_removes_container(
-    docker_work: DockerWork,
-) -> None:
-    command = docker_work.launch()
-    command.dispose()
-    deadline = time.monotonic() + 8
-    docker_work.owner.worker_lost(os.getpid(), deadline)
-    assert docker_work.owner.finish(deadline).state == "closed"
-    docker_work.assert_removed()
-
-
-def test_docker_parent_loss_removes_container(docker_work: DockerWork) -> None:
-    docker_work.launch()
-    docker_work.owner.connection.close()
-    docker_work.owner.process.wait(timeout=12)
-    docker_work.assert_removed()
-
-
-def test_docker_destroyed_owner_never_claims_container_stopped(
-    docker_work: DockerWork,
-) -> None:
-    command = docker_work.launch()
-    docker_work.owner.process.kill()
-    docker_work.owner.process.wait(timeout=3)
+    assert command.child_pid is not None
+    os.kill(command.child_pid, signal.SIGKILL)
     with pytest.raises(CommandOwnershipError):
         command.communicate()
-    assert docker_work.owner.poll().state == "unknown"
+    assert docker_work.scope.finish(time.monotonic() + 5).state == "unknown"
+    docker_work.assert_removed()
+
+
+def test_docker_parent_socket_loss_removes_container(docker_work: DockerWork) -> None:
+    command = docker_work.launch()
+    assert command._control is not None
+    assert command._process is not None
+    command._control.close()
+    command._control = None
+    command._process.wait(timeout=12)
+    docker_work.assert_removed()
+
+
+def test_docker_destroyed_helper_never_claims_container_stopped(
+    docker_work: DockerWork,
+) -> None:
+    command = docker_work.launch()
+    assert command.helper_pid is not None
+    os.kill(command.helper_pid, signal.SIGKILL)
+    with pytest.raises(CommandOwnershipError):
+        command.communicate()
+    assert docker_work.scope.finish(time.monotonic() + 2).state == "unknown"
     assert docker_work.identity is not None
     state = json.loads(_docker("inspect", docker_work.identity).stdout)[0]["State"]
     assert state["Running"] is True
@@ -208,8 +166,6 @@ def test_docker_destroyed_owner_never_claims_container_stopped(
 def test_docker_removed_identity_rejects_delayed_start(
     docker_image: str, tmp_path: Path
 ) -> None:
-    import shlex
-
     executable = shutil.which("docker")
     assert executable is not None
     wrapper = tmp_path / "bin"
@@ -227,7 +183,7 @@ def test_docker_removed_identity_rejects_delayed_start(
         f'else\n  exec {shlex.quote(executable)} "$@"\nfi\n'
     )
     script.chmod(0o755)
-    owner = CommandSupervisor.start()
+    scope = CommandScope()
     command = None
     identity = None
     try:
@@ -237,14 +193,14 @@ def test_docker_removed_identity_rejects_delayed_start(
         )
         env = _docker_environment()
         env["PATH"] = f"{wrapper}{os.pathsep}{env['PATH']}"
-        command = ManagedCommand(
-            owner.attachment,
+        command = ManagedProcess(
             wrapped,
             env,
             None,
             merged=False,
             external=True,
             docker_create=create,
+            scope=scope,
         )
         deadline = time.monotonic() + 10
         while not waiting_file.exists() and time.monotonic() < deadline:
@@ -253,16 +209,16 @@ def test_docker_removed_identity_rejects_delayed_start(
         identity = identity_file.read_text()
         assert len(identity) == 64
         deadline = time.monotonic() + 5
-        owner.request_close(deadline, immediate=True)
-        assert owner.finish(deadline).state == "closed"
+        scope.request_close(deadline, immediate=True)
+        assert scope.finish(deadline).state == "closed"
         late = _docker("start", identity)
         assert late.returncode != 0
         assert "No such container" in late.stderr
     finally:
         if command is not None:
             command.dispose()
-        owner.request_close(time.monotonic() + 3, immediate=True)
-        owner.finish(time.monotonic() + 3)
+        scope.request_close(time.monotonic() + 3, immediate=True)
+        scope.finish(time.monotonic() + 3)
         if identity is not None:
             _docker("rm", "--force", identity)
 
@@ -279,8 +235,8 @@ def test_docker_cancel_does_not_stop_independent_sibling(
         docker_work.launch()
         sibling.launch()
         deadline = time.monotonic() + 8
-        docker_work.owner.request_close(deadline, immediate=True)
-        assert docker_work.owner.finish(deadline).state == "closed"
+        docker_work.scope.request_close(deadline, immediate=True)
+        assert docker_work.scope.finish(deadline).state == "closed"
         docker_work.assert_removed()
         assert sibling.identity is not None
         state = json.loads(_docker("inspect", sibling.identity).stdout)[0]["State"]

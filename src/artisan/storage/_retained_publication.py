@@ -1,64 +1,58 @@
-"""Read-only retained inspection copies preserving original source assertions."""
+"""Read-only publication export manifests (schema_version 1 and 2) and reader."""
 
 from __future__ import annotations
 
+import json
 import shutil
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import MappingProxyType
-from typing import Literal, cast
+from typing import Any, Literal
 
 import polars as pl
 from fsspec.implementations.local import LocalFileSystem
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 from artisan.errors import StoreIntegrityError
-from artisan.execution.recording.retained_replay import (
-    read_replay_configuration,
-    read_replay_diagnostic,
-)
 from artisan.schemas.artifact.base import Artifact
-from artisan.schemas.artifact.file_ref import FileRefArtifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
-from artisan.schemas.composites.plan import ExecutionRecipe
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.admission import ManagedArtifactBinding, ManagedCarrier
-from artisan.schemas.execution.assignment import (
-    ContentDigest,
-    DeliveryIdentity,
-)
-from artisan.schemas.execution.retained_replay import (
-    RetainedReplayConfiguration,
-    RetainedReplayDiagnostic,
-    RetainedReplayDiagnosticRecord,
-)
-from artisan.schemas.execution.retained_result import RetainedTableFile
-from artisan.schemas.provenance.projection import BoundaryProjection
+from artisan.schemas.execution.assignment import ContentDigest
+from artisan.schemas.execution.retained_result import StagedTableFile
 from artisan.storage._publication_filesystem import _PublicationFileSystem
-from artisan.storage._publication_policy import PublicationPolicy
-from artisan.storage._publication_runs import InspectedRuns
+from artisan.storage._publication_runs import (
+    InspectedOwnershipResolution,
+    InspectedRedaction,
+)
+from artisan.storage._publication_v1 import (
+    V1_ARTIFACT_INDEX_SCHEMA,
+    V1RetainedInspectionManifest,
+    load_v1_manifest,
+    read_v1_parquet,
+    validate_v1_artifact_index,
+)
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.core.table_schemas import (
     ARTIFACT_INDEX_SCHEMA,
+    PROVENANCE_CONTEXT_SCHEMA,
+    PROVENANCE_EDGES_SCHEMA,
+    PROVENANCE_OCCURRENCES_SCHEMA,
+    STEPS_SCHEMA,
+    UNITS_SCHEMA,
 )
-from artisan.storage.io.input_registration import read_registered_inputs
-from artisan.storage.io.input_registration_plan import InputRegistrationPlan
-from artisan.storage.io.retained_artifacts import (
-    hydrate_artifact_content,
-    validate_retained_membership,
-)
-from artisan.storage.io.retained_plan import RetainedCommitPlan
-from artisan.storage.io.table_payload import capture_table_payload, stage_table_payload
+from artisan.storage.io.bounded_io import CapturedParquet
+from artisan.storage.io.retained_artifacts import hydrate_artifact_content
+from artisan.storage.io.table_payload import capture_table_payload
 from artisan.utils.hashing import (
     canonical_json_bytes,
     compute_content_digest,
     compute_stream_digest,
 )
-from artisan.utils.path import uri_join
 
 _MANIFEST = "inspection.json"
 
@@ -69,68 +63,23 @@ class _InspectionModel(BaseModel):
     )
 
 
-class InspectedResult(_InspectionModel):
-    """Protected original provenance assertions, without import or claim authority."""
-
-    delivery: DeliveryIdentity
-    seal_digest: ContentDigest
-    admission_digest: ContentDigest
-    recipe: ExecutionRecipe
-    projection: BoundaryProjection
-    replay_configuration: RetainedReplayConfiguration
-    replay_diagnostic: RetainedReplayDiagnostic | None = None
-    omitted_locators: tuple[Literal["source_seal_uri"]] = ("source_seal_uri",)
-    redacted_configuration_fields: tuple[Literal["unavailable_reason"], ...] = ()
-
-    @model_validator(mode="after")
-    def _validate_source(self) -> InspectedResult:
-        if (
-            self.recipe.digest != self.delivery.attempt.recipe_digest
-            or self.projection.input_context_digest
-            != self.delivery.attempt.input_context_digest
-            or self.replay_configuration.delivery != self.delivery
-            or self.replay_configuration.seal_digest != self.seal_digest
-            or self.replay_configuration.admission_digest != self.admission_digest
-        ):
-            msg = "Inspection source assertions disagree on original result identity"
-            raise ValueError(msg)
-        if self.replay_diagnostic is not None:
-            RetainedReplayDiagnosticRecord(
-                delivery=self.delivery,
-                seal_digest=self.seal_digest,
-                diagnostic=self.replay_diagnostic,
-            )
-        return self
-
-
-class InspectedRegistration(_InspectionModel):
-    """Original completed acquisition assertions, without source URIs or execution.
-
-    The plan digest identifies the original URI-bearing record, not this smaller
-    inspection representation. Repeated input identities retain acquisition order.
-    """
-
-    step_run_id: ContentDigest
-    step_number: int = Field(ge=0, strict=True)
-    operation_name: str = Field(min_length=1, strict=True)
-    plan_digest: ContentDigest
-    input_artifact_ids: tuple[ContentDigest, ...] = Field(min_length=1)
-    omitted_locators: tuple[Literal["input_uris"]] = ("input_uris",)
-
-
-class RetainedInspectionManifest(_InspectionModel):
-    """Closed inspection format; its digest is never an original worker seal."""
+class V2PublicationManifest(_InspectionModel):
+    """Flat-table read-only inspection bundle manifest (schema_version=2)."""
 
     domain: Literal["artisan.retained-inspection"] = "artisan.retained-inspection"
-    schema_version: Literal[1] = 1
+    schema_version: Literal[2] = 2
     purpose: Literal["sanitized_inspection"] = "sanitized_inspection"
-    sources: tuple[InspectedResult, ...]
-    registration_sources: tuple[InspectedRegistration, ...]
-    artifact_index: RetainedTableFile
-    runs: InspectedRuns | None = None
-    tables: tuple[RetainedTableFile, ...]
+    artifact_index: StagedTableFile
+    units: StagedTableFile
+    steps: StagedTableFile
+    provenance_edges: StagedTableFile
+    provenance_occurrences: StagedTableFile
+    provenance_context: StagedTableFile
+    tables: tuple[StagedTableFile, ...]
     carriers: tuple[ManagedCarrier, ...]
     external_bindings: tuple[ManagedArtifactBinding, ...]
+    ownership_resolutions: tuple[InspectedOwnershipResolution, ...] = ()
+    redactions: tuple[InspectedRedaction, ...] = ()
     inspection_digest: ContentDigest
 
     @field_validator("schema_version", mode="before")
@@ -142,34 +91,38 @@ class RetainedInspectionManifest(_InspectionModel):
         return value
 
     @model_validator(mode="after")
-    def _validate_inventory(self) -> RetainedInspectionManifest:
-        sources = [source.delivery.delivery_id for source in self.sources]
-        registrations = [source.step_run_id for source in self.registration_sources]
-        tables = [table.table_path for table in self.tables]
-        files = [table.filename for table in self.tables]
-        files.append(self.artifact_index.filename)
-        if self.artifact_index.table_path != TablePath.ARTIFACT_INDEX.value:
-            msg = "Inspection index has another logical schema"
-            raise ValueError(msg)
-        if self.runs is not None:
-            files.append(self.runs.lifecycle.filename)
-        carriers = [carrier.digest for carrier in self.carriers]
-        bindings = [binding.artifact_id for binding in self.external_bindings]
+    def _validate_inventory(self) -> V2PublicationManifest:
+        expected_paths = (
+            (self.artifact_index, TablePath.ARTIFACT_INDEX.value),
+            (self.units, TablePath.UNITS.value),
+            (self.steps, TablePath.STEPS.value),
+            (self.provenance_edges, TablePath.PROVENANCE_EDGES.value),
+            (self.provenance_occurrences, TablePath.PROVENANCE_OCCURRENCES.value),
+            (self.provenance_context, TablePath.PROVENANCE_CONTEXT.value),
+        )
+        for item, expected in expected_paths:
+            if item.table_path != expected:
+                msg = f"Inspection table {item.filename!r} has unexpected table_path {item.table_path!r}"
+                raise ValueError(msg)
+        table_paths = [t.table_path for t in self.tables]
+        filenames = [
+            self.artifact_index.filename,
+            self.units.filename,
+            self.steps.filename,
+            self.provenance_edges.filename,
+            self.provenance_occurrences.filename,
+            self.provenance_context.filename,
+            *(t.filename for t in self.tables),
+        ]
+        carriers = [c.digest for c in self.carriers]
+        bindings = [b.artifact_id for b in self.external_bindings]
         if any(
             values != sorted(set(values))
-            for values in (
-                sources,
-                registrations,
-                tables,
-                carriers,
-                bindings,
-            )
-        ) or len(files) != len(set(files)):
+            for values in (table_paths, carriers, bindings)
+        ) or len(filenames) != len(set(filenames)):
             msg = "Inspection inventory must be unique and canonically ordered"
             raise ValueError(msg)
-        if {binding.carrier_digest for binding in self.external_bindings} != set(
-            carriers
-        ):
+        if {b.carrier_digest for b in self.external_bindings} != set(carriers):
             msg = "Inspection carrier membership is incomplete"
             raise ValueError(msg)
         if self.inspection_digest != _inspection_digest(
@@ -177,9 +130,10 @@ class RetainedInspectionManifest(_InspectionModel):
         ):
             msg = "Inspection digest does not match copied evidence"
             raise ValueError(msg)
-        if self.runs is not None:
-            self.runs.validate_sources(self)
         return self
+
+
+type PublicationManifest = V1RetainedInspectionManifest | V2PublicationManifest
 
 
 @dataclass(frozen=True)
@@ -194,40 +148,37 @@ class PublicationExport:
 
         return PublicationReadScope(self).open_store()
 
-    def metadata(self) -> RetainedInspectionManifest:
-        """Read closed metadata without loading recorded operation/artifact modules."""
+    def metadata(self) -> PublicationManifest:
+        """Read and validate a schema_version=1 or schema_version=2 inspection manifest."""
         path = self.directory / _MANIFEST
         encoded = path.read_bytes()
-        manifest = RetainedInspectionManifest.model_validate_json(encoded)
-        if canonical_json_bytes(manifest.model_dump(mode="json")) != encoded:
-            msg = "Inspection manifest is not canonically encoded"
+        try:
+            raw = json.loads(encoded.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            msg = "Inspection manifest is malformed JSON"
+            raise StoreIntegrityError(msg) from exc
+        if not isinstance(raw, dict):
+            msg = "Inspection manifest must be a JSON object"
             raise StoreIntegrityError(msg)
-        expected = {
-            _MANIFEST,
-            manifest.artifact_index.filename,
-            *(item.filename for item in manifest.tables),
-            *(item.relative_path for item in manifest.carriers),
-        }
-        if manifest.runs is not None:
-            expected.add(manifest.runs.lifecycle.filename)
-        actual = {
-            str(path.relative_to(self.directory))
-            for path in self.directory.rglob("*")
-            if path.is_file()
-        }
-        if (
-            any(path.is_symlink() for path in self.directory.rglob("*"))
-            or actual != expected
-        ):
-            msg = "Inspection directory differs from its closed file inventory"
-            raise StoreIntegrityError(msg)
-        return manifest
+        version = raw.get("schema_version")
+        if version == 1:
+            return load_v1_manifest(self.directory, encoded)
+        if version == 2:
+            return _load_v2_manifest(self.directory, encoded)
+        msg = f"Unsupported inspection schema_version: {version!r}"
+        raise StoreIntegrityError(msg)
 
     def artifact_index(self) -> pl.DataFrame:
-        """Read protected metadata without artifact models or external carrier bytes."""
+        """Read artifact index metadata without artifact models or external carrier bytes."""
         return self._artifact_index(self.metadata())
 
-    def _artifact_index(self, manifest: RetainedInspectionManifest) -> pl.DataFrame:
+    def _artifact_index(self, manifest: PublicationManifest) -> pl.DataFrame:
+        if isinstance(manifest, V1RetainedInspectionManifest):
+            index = read_v1_parquet(
+                self.directory, manifest.artifact_index, V1_ARTIFACT_INDEX_SCHEMA
+            )
+            validate_v1_artifact_index(manifest, index)
+            return index
         with TemporaryDirectory(prefix="artisan-inspection-index-") as scratch:
             table = capture_table_payload(
                 manifest.artifact_index,
@@ -236,9 +187,7 @@ class PublicationExport:
                 expected_schema=ARTIFACT_INDEX_SCHEMA,
                 fs=_PublicationFileSystem(self.directory),
             )
-            index = pl.read_parquet(table.path)
-        _validate_artifact_index(manifest, index)
-        return index
+            return pl.read_parquet(table.path)
 
     @contextmanager
     def artifacts(self) -> Iterator[Mapping[str, Artifact]]:
@@ -249,28 +198,49 @@ class PublicationExport:
         by_path = {item.table_path: item for item in ArtifactTypeDef.get_all().values()}
         with TemporaryDirectory(prefix="artisan-inspection-") as scratch:
             tables = {}
-            for item in manifest.tables:
-                if item.table_path not in by_path:
-                    msg = "Inspection artifact type must be registered by the caller"
-                    raise ValueError(msg)
-                tables[item.table_path] = capture_table_payload(
-                    item,
-                    directory=str(self.directory),
-                    scratch=Path(scratch),
-                    expected_schema=by_path[item.table_path].polars_schema(),
-                    fs=fs,
-                )
+            if isinstance(manifest, V1RetainedInspectionManifest):
+                for v1_item in manifest.tables:
+                    if v1_item.table_path not in by_path:
+                        msg = (
+                            "Inspection artifact type must be registered by the caller"
+                        )
+                        raise ValueError(msg)
+                    schema = by_path[v1_item.table_path].polars_schema()
+                    frame = read_v1_parquet(self.directory, v1_item, schema)
+                    tmp_path = Path(scratch) / v1_item.filename
+                    frame.write_parquet(tmp_path)
+                    tables[v1_item.table_path] = CapturedParquet(
+                        path=str(tmp_path),
+                        digest=v1_item.digest,
+                        size_bytes=v1_item.size_bytes,
+                        row_count=v1_item.row_count,
+                        schema=dict(schema),
+                    )
+            else:
+                for v2_item in manifest.tables:
+                    if v2_item.table_path not in by_path:
+                        msg = (
+                            "Inspection artifact type must be registered by the caller"
+                        )
+                        raise ValueError(msg)
+                    tables[v2_item.table_path] = capture_table_payload(
+                        v2_item,
+                        directory=str(self.directory),
+                        scratch=Path(scratch),
+                        expected_schema=by_path[v2_item.table_path].polars_schema(),
+                        fs=fs,
+                    )
             locations = {}
             for carrier in manifest.carriers:
-                path = str(self.directory / carrier.relative_path)
-                with fs.open(path, "rb") as stream:
+                cpath = str(self.directory / carrier.relative_path)
+                with fs.open(cpath, "rb") as stream:
                     if compute_stream_digest(stream) != (
                         carrier.digest,
                         carrier.size_bytes,
                     ):
                         msg = "Inspection carrier bytes changed"
                         raise StoreIntegrityError(msg)
-                locations[carrier.digest] = path
+                locations[carrier.digest] = cpath
             bindings = {
                 item.artifact_id: item.carrier_digest
                 for item in manifest.external_bindings
@@ -278,102 +248,38 @@ class PublicationExport:
             content = hydrate_artifact_content(
                 tables, locations, bindings, artifact_fs=fs
             )
-            expected = {
-                item.artifact_id
-                for source in manifest.sources
-                for item in source.projection.occurrences
-            }
-            expected.update(
-                artifact_id
-                for source in manifest.registration_sources
-                for artifact_id in source.input_artifact_ids
-            )
-            if set(content) != expected:
-                msg = "Inspection content differs from its exact occurrence membership"
+            expected_ids = set(index["artifact_id"].to_list())
+            if set(content) != expected_ids:
+                msg = "Inspection content differs from its artifact index membership"
                 raise StoreIntegrityError(msg)
-            for row in index.iter_rows(named=True):
-                artifact = content[row["artifact_id"]]
-                if row != {
-                    "artifact_id": artifact.artifact_id,
-                    "artifact_type": artifact.artifact_type,
-                    "origin_step_number": artifact.origin_step_number,
-                    "metadata": artifact.to_row()["metadata"],
-                }:
-                    msg = "Inspection index changed protected artifact metadata"
-                    raise StoreIntegrityError(msg)
-            for source in manifest.sources:
-                boundary = source.projection.boundary_addresses()
-                inputs = None
-                if source.recipe.definition.kind != "curator":
-                    inputs = {
-                        item.address: content[item.artifact_id]
-                        for item in source.projection.occurrences
-                        if item.address in boundary
-                    }
-                supplied = {
-                    artifact.artifact_id for artifact in (inputs or {}).values()
-                }
-                staged = {
-                    item.artifact_id: content[item.artifact_id]
-                    for item in source.projection.occurrences
-                    if item.address not in boundary and item.artifact_id not in supplied
-                }
-                validate_retained_membership(
-                    source.projection, staged, inputs, artifact_fs=fs
-                )
-            by_digest = {item.digest: item for item in manifest.carriers}
-            for registration in manifest.registration_sources:
-                for artifact_id in set(registration.input_artifact_ids):
-                    artifact = content[artifact_id]
-                    if not isinstance(artifact, FileRefArtifact):
-                        msg = "Registered inspection content must be a file reference"
-                        raise StoreIntegrityError(msg)
-                    carrier = by_digest[bindings[artifact_id]]
-                    if (artifact.content_hash, artifact.size_bytes) != (
-                        carrier.digest,
-                        carrier.size_bytes,
-                    ):
-                        msg = "Registered inspection content differs from its carrier"
-                        raise StoreIntegrityError(msg)
             yield MappingProxyType(content)
 
 
-def _validate_artifact_index(
-    manifest: RetainedInspectionManifest, index: pl.DataFrame
-) -> None:
-    """Validate captured index membership without opening payloads or a new read."""
-    expected = {
-        (item.artifact_id, item.artifact_type)
-        for source in manifest.sources
-        for item in source.projection.occurrences
-    } | {
-        (artifact_id, "file_ref")
-        for source in manifest.registration_sources
-        for artifact_id in source.input_artifact_ids
-    }
-    if (
-        index.height != len(expected)
-        or index["artifact_id"].n_unique() != len(expected)
-        or set(index.select("artifact_id", "artifact_type").iter_rows()) != expected
-    ):
-        msg = "Inspection index differs from exact source content membership"
+def _load_v2_manifest(directory: Path, encoded: bytes) -> V2PublicationManifest:
+    manifest = V2PublicationManifest.model_validate_json(encoded)
+    if canonical_json_bytes(manifest.model_dump(mode="json")) != encoded:
+        msg = "Inspection manifest is not canonically encoded"
         raise StoreIntegrityError(msg)
-
-
-def export_retained_publication(
-    reader: RetainedReader, destination: Path, *, redact: Sequence[str]
-) -> PublicationExport:
-    """Copy verified accepted results without copying claim authority or forging seals.
-
-    Scientific content and identity are protected. Original seal locators are
-    explicitly omitted; portable managed carrier locations do not change artifact
-    identity. Runtime values were never stored: replay retains exact replacement
-    obligations or an explicit unavailable configuration.
-    """
-    policy = PublicationPolicy.create(redact)
-    with _owned_destination(reader, destination) as target:
-        manifest = _write_inspection(reader, target, policy)
-        return _finish_inspection(target, manifest)
+    expected = {
+        _MANIFEST,
+        manifest.artifact_index.filename,
+        manifest.units.filename,
+        manifest.steps.filename,
+        manifest.provenance_edges.filename,
+        manifest.provenance_occurrences.filename,
+        manifest.provenance_context.filename,
+        *(item.filename for item in manifest.tables),
+        *(item.relative_path for item in manifest.carriers),
+    }
+    actual = {
+        str(path.relative_to(directory))
+        for path in directory.rglob("*")
+        if path.is_file()
+    }
+    if any(path.is_symlink() for path in directory.rglob("*")) or actual != expected:
+        msg = "Inspection directory differs from its closed file inventory"
+        raise StoreIntegrityError(msg)
+    return manifest
 
 
 @contextmanager
@@ -392,7 +298,7 @@ def _owned_destination(reader: RetainedReader, destination: Path) -> Iterator[Pa
 
 
 def _finish_inspection(
-    target: Path, manifest: RetainedInspectionManifest
+    target: Path, manifest: V2PublicationManifest
 ) -> PublicationExport:
     """Publish the exact manifest and verify its copied content before returning."""
     (target / _MANIFEST).write_bytes(
@@ -402,263 +308,6 @@ def _finish_inspection(
     with publication.artifacts():
         pass
     return publication
-
-
-def _write_inspection(
-    reader: RetainedReader, target: Path, policy: PublicationPolicy
-) -> RetainedInspectionManifest:
-    sources: list[InspectedResult] = []
-    content: dict[str, Artifact] = {}
-    bindings: dict[str, ManagedArtifactBinding] = {}
-    carriers: dict[str, ManagedCarrier] = {}
-    plans = sorted(
-        reader.completed_plans(ordinary=False),
-        key=lambda plan: plan.receipt.delivery.delivery_id,
-    )
-    by_uri = _carriers_by_uri(reader)
-    for plan in plans:
-        accepted = reader.read(plan.receipt)
-        with reader.capture_inputs(plan.receipt) as inputs:
-            configuration = read_replay_configuration(
-                plan.receipt,
-                admission=plan.admission,
-                delta_root=reader.committer.delta_root,
-                fs=reader.committer.fs,
-            )
-            redacted: tuple[Literal["unavailable_reason"], ...] = ()
-            if configuration.unavailable_reason and policy.matches(
-                configuration.unavailable_reason
-            ):
-                configuration = configuration.model_copy(
-                    update={
-                        "unavailable_reason": policy.text(
-                            configuration.unavailable_reason
-                        )
-                    }
-                )
-                redacted = ("unavailable_reason",)
-            source = InspectedResult(
-                delivery=plan.receipt.delivery,
-                seal_digest=plan.receipt.seal_digest,
-                admission_digest=plan.admission.record_digest,
-                recipe=inputs.record.recipe,
-                projection=accepted.projection,
-                replay_configuration=configuration,
-                replay_diagnostic=read_replay_diagnostic(
-                    plan.receipt,
-                    delta_root=reader.committer.delta_root,
-                    fs=reader.committer.fs,
-                ),
-                redacted_configuration_fields=redacted,
-            )
-        policy.protected(
-            source.model_dump(mode="json"),
-            "retained source identity, recipe and relationships",
-        )
-        sources.append(source)
-        _copy_content(
-            accepted.artifacts.values(),
-            by_uri,
-            reader,
-            target,
-            policy,
-            content,
-            bindings,
-            carriers,
-        )
-    registration_sources = _write_registrations(
-        reader, target, policy, content, bindings, carriers
-    )
-    with TemporaryDirectory(prefix="artisan-inspection-stage-") as scratch:
-        artifact_index = stage_table_payload(
-            TablePath.ARTIFACT_INDEX.value,
-            "artifact-index.parquet",
-            (
-                {
-                    "artifact_id": key,
-                    "artifact_type": artifact.artifact_type,
-                    "origin_step_number": artifact.origin_step_number,
-                    "metadata": artifact.to_row()["metadata"],
-                }
-                for key, artifact in sorted(content.items())
-            ),
-            ARTIFACT_INDEX_SCHEMA,
-            str(target),
-            Path(scratch),
-            LocalFileSystem(),
-        )
-        tables = []
-        for kind in sorted(
-            {artifact.artifact_type for artifact in content.values()},
-            key=lambda kind: ArtifactTypeDef.get(kind).table_path,
-        ):
-            definition = ArtifactTypeDef.get(kind)
-            tables.append(
-                stage_table_payload(
-                    definition.table_path,
-                    f"content-{compute_content_digest(kind.encode())}.parquet",
-                    (
-                        artifact.to_row()
-                        for _, artifact in sorted(content.items())
-                        if artifact.artifact_type == kind
-                    ),
-                    definition.polars_schema(),
-                    str(target),
-                    Path(scratch),
-                    LocalFileSystem(),
-                )
-            )
-    for plan in plans:
-        reader.read(plan.receipt)
-    payload = {
-        "domain": "artisan.retained-inspection",
-        "schema_version": 1,
-        "purpose": "sanitized_inspection",
-        "sources": [item.model_dump(mode="json") for item in sources],
-        "registration_sources": [
-            item.model_dump(mode="json") for item in registration_sources
-        ],
-        "runs": None,
-        "artifact_index": artifact_index.model_dump(mode="json"),
-        "tables": [item.model_dump(mode="json") for item in tables],
-        "carriers": [carriers[key].model_dump(mode="json") for key in sorted(carriers)],
-        "external_bindings": [
-            bindings[key].model_dump(mode="json") for key in sorted(bindings)
-        ],
-    }
-    return RetainedInspectionManifest.model_validate(
-        {**payload, "inspection_digest": _inspection_digest(payload)}
-    )
-
-
-def _carriers_by_uri(reader: RetainedReader) -> dict[str, ManagedCarrier]:
-    """Find the external files of the store, also for results that only refer to them."""
-    with reader.committer._read_snapshot() as snapshot:
-        plans = [
-            snapshot.completed_control_plan(owner)
-            for owner in snapshot.controls.filter(pl.col("state") == "complete")[
-                "logical_commit_id"
-            ]
-        ]
-    return {
-        uri_join(reader.committer.files_root, item.relative_path): item
-        for plan in plans
-        if isinstance(plan, (RetainedCommitPlan, InputRegistrationPlan))
-        for item in plan.carriers
-    }
-
-
-def _write_registrations(
-    reader: RetainedReader,
-    target: Path,
-    policy: PublicationPolicy,
-    content: dict[str, Artifact],
-    bindings: dict[str, ManagedArtifactBinding],
-    carriers: dict[str, ManagedCarrier],
-) -> tuple[InspectedRegistration, ...]:
-    sources = []
-    with reader.committer._read_snapshot() as snapshot:
-        plans = [
-            snapshot.completed_control_plan(owner)
-            for owner in snapshot.controls.filter(
-                (pl.col("state") == "complete")
-                & (pl.col("commit_kind") == "input_registration")
-            )["logical_commit_id"]
-        ]
-        selected = sorted(
-            (plan for plan in plans if isinstance(plan, InputRegistrationPlan)),
-            key=lambda plan: plan.step_run_id,
-        )
-        for plan in selected:
-            artifacts = read_registered_inputs(snapshot, plan)
-            source = InspectedRegistration(
-                step_run_id=plan.step_run_id,
-                step_number=plan.step_number,
-                operation_name=plan.operation_name,
-                plan_digest=plan.plan_digest,
-                input_artifact_ids=tuple(item.artifact_id for item in plan.inputs),
-            )
-            policy.protected(source.model_dump(mode="json"), "registration assertions")
-            sources.append(source)
-            _copy_content(
-                artifacts.values(),
-                {
-                    uri_join(reader.committer.files_root, item.relative_path): item
-                    for item in plan.carriers
-                },
-                reader,
-                target,
-                policy,
-                content,
-                bindings,
-                carriers,
-            )
-    with reader.committer._read_snapshot() as fresh:
-        for plan in selected:
-            read_registered_inputs(fresh, plan)
-    return tuple(sources)
-
-
-def _copy_content(
-    artifacts: Iterable[Artifact],
-    by_uri: Mapping[str, ManagedCarrier],
-    reader: RetainedReader,
-    target: Path,
-    policy: PublicationPolicy,
-    content: dict[str, Artifact],
-    bindings: dict[str, ManagedArtifactBinding],
-    carriers: dict[str, ManagedCarrier],
-) -> None:
-    for artifact in artifacts:
-        assert artifact.artifact_id is not None
-        row = artifact.to_row()
-        policy.protected(row, "artifact content and metadata")
-        previous = content.setdefault(artifact.artifact_id, artifact)
-        if previous.to_row() != row:
-            msg = "Inspection sources disagree on protected artifact rows"
-            raise StoreIntegrityError(msg)
-        if artifact.EXTERNALLY_BACKED:
-            uri = cast(str, artifact._managed_location)
-            carrier = by_uri[uri]
-            binding = ManagedArtifactBinding(
-                artifact_id=artifact.artifact_id, carrier_digest=carrier.digest
-            )
-            if bindings.setdefault(artifact.artifact_id, binding) != binding:
-                msg = "Inspection sources disagree on an artifact carrier"
-                raise StoreIntegrityError(msg)
-            if carrier.digest not in carriers:
-                _copy_carrier(reader, carrier, target, policy)
-                carriers[carrier.digest] = carrier
-
-
-def _copy_carrier(
-    reader: RetainedReader,
-    carrier: ManagedCarrier,
-    target: Path,
-    policy: PublicationPolicy,
-) -> None:
-    destination = target / carrier.relative_path
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with (
-        reader.committer.fs.open(
-            uri_join(reader.committer.files_root, carrier.relative_path),
-            "rb",
-            cache_type="none",
-        ) as source,
-        destination.open("xb") as output,
-    ):
-        if compute_stream_digest(source, destination=output) != (
-            carrier.digest,
-            carrier.size_bytes,
-        ):
-            msg = "Source carrier changed during inspection export"
-            raise StoreIntegrityError(msg)
-    overlap = max((len(value.encode()) for value in policy.redact), default=1) - 1
-    tail = b""
-    with destination.open("rb") as stream:
-        while chunk := stream.read(1024 * 1024):
-            policy.protected(tail + chunk, "external artifact bytes")
-            tail = (tail + chunk)[-overlap:] if overlap else b""
 
 
 def _destination(reader: RetainedReader, destination: Path) -> Path:
@@ -683,3 +332,13 @@ def _inspection_digest(payload: dict[str, object]) -> str:
     return compute_content_digest(
         b"artisan.retained-inspection\0" + canonical_json_bytes(payload)
     )
+
+
+V2_TABLE_SCHEMAS: dict[str, dict[str, Any]] = {
+    TablePath.ARTIFACT_INDEX.value: ARTIFACT_INDEX_SCHEMA,
+    TablePath.UNITS.value: UNITS_SCHEMA,
+    TablePath.STEPS.value: STEPS_SCHEMA,
+    TablePath.PROVENANCE_EDGES.value: PROVENANCE_EDGES_SCHEMA,
+    TablePath.PROVENANCE_OCCURRENCES.value: PROVENANCE_OCCURRENCES_SCHEMA,
+    TablePath.PROVENANCE_CONTEXT.value: PROVENANCE_CONTEXT_SCHEMA,
+}

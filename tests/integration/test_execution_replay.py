@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 from fixtures.pipeline_store import pipeline_store
-from fixtures.retained_readers import lookup_unit_hits
 
 from artisan.composites.examples import GenerateAndScore, TransformAndScore
 from artisan.operations.curator import IngestCSV, Merge
@@ -18,8 +17,9 @@ from artisan.orchestration.engine.retained_execution_query import (
 )
 from artisan.schemas.provenance.projection import BoundaryProjection
 from artisan.storage.core.execution_source import (
-    ScientificExecutionSource,
+    UnitExecutionSource,
     read_execution_source,
+    reconstruct_unit_input_boundary,
 )
 from artisan.storage.core.retained_reader import RetainedReader
 
@@ -37,7 +37,7 @@ def _manager(root: Path) -> PipelineManager:
 
 def _scientific_source(
     manager: PipelineManager, step_run_id: str
-) -> ScientificExecutionSource:
+) -> UnitExecutionSource:
     selected = [
         item.source
         for item in read_retained_execution_membership(
@@ -47,7 +47,8 @@ def _scientific_source(
     ]
     assert len(selected) == 1
     source = selected[0]
-    assert isinstance(source, ScientificExecutionSource)
+    assert isinstance(source, UnitExecutionSource)
+    assert not source.is_failed
     return source
 
 
@@ -57,18 +58,26 @@ def _input_ids(boundary: BoundaryProjection, role: str) -> list[str]:
     return [occurrences[address] for address in selected.occurrences]
 
 
+def _output_ids(reader: RetainedReader, unit_id: str, role: str) -> list[str]:
+    accepted = reader.read_unit(unit_id)
+    return [
+        item.artifact.artifact_id
+        for group in accepted.outputs
+        if group.role == role
+        for item in group.occurrences
+    ]
+
+
 def test_replay_preserves_duplicate_inputs_with_fresh_diagnostic_ownership(
     tmp_path: Path,
 ) -> None:
     with _manager(tmp_path) as manager:
         generated = manager.run(DataGenerator, params={"count": 2, "seed": 7})
         assert generated.status is StepStatus.SUCCEEDED, generated.error
-        reader = RetainedReader(pipeline_store(manager))
+        store = pipeline_store(manager)
+        reader = RetainedReader(store)
         generated_source = _scientific_source(manager, generated.step_run_id)
-        ids = [
-            item.artifact.artifact_id
-            for item in reader.read(generated_source.plan.receipt).output("datasets")
-        ]
+        ids = _output_ids(reader, generated_source.unit_id, "datasets")
         inputs = [ids[1], ids[0], ids[1]]
         transformed = manager.run(
             DataTransformer,
@@ -78,8 +87,8 @@ def test_replay_preserves_duplicate_inputs_with_fresh_diagnostic_ownership(
         )
         assert transformed.status is StepStatus.SUCCEEDED, transformed.error
         source = _scientific_source(manager, transformed.step_run_id)
-    source_id = source.plan.receipt.delivery.delivery_id
-    original = reader.read(source.plan.receipt)
+    source_id = source.unit_id
+    original = reader.read_unit(source_id)
     level = logging.getLogger("artisan").level
     result = replay_execution(
         source_id,
@@ -94,17 +103,19 @@ def test_replay_preserves_duplicate_inputs_with_fresh_diagnostic_ownership(
     assert result.execution_run_id
     assert result.execution_run_id != source_id
     assert result.step_run_id != transformed.step_run_id
-    replayed = read_execution_source(pipeline_store(manager), result.execution_run_id)
-    assert isinstance(replayed, ScientificExecutionSource)
-    assert replayed.admission.attempt.replay_of_execution_run_id == source_id
-    assert _input_ids(replayed.admission.boundary, "dataset") == inputs
-    assert [
-        item.artifact.artifact_id
-        for item in reader.read(replayed.plan.receipt).output("dataset")
-    ] == [item.artifact.artifact_id for item in original.output("dataset")]
-    assert lookup_unit_hits([replayed.plan.admission], reader=reader) == ()
-    assert read_execution_source(pipeline_store(manager), source_id) == source
-    assert reader.read(source.plan.receipt).projection == original.projection
+    replayed = read_execution_source(store, result.execution_run_id)
+    assert isinstance(replayed, UnitExecutionSource)
+    assert replayed.replay_of_unit_id == source_id
+    assert replayed.match_key is None
+    assert (
+        _input_ids(reconstruct_unit_input_boundary(store, replayed), "dataset")
+        == inputs
+    )
+    assert _output_ids(reader, replayed.unit_id, "dataset") == _output_ids(
+        reader, source_id, "dataset"
+    )
+    assert read_execution_source(store, source_id) == source
+    assert reader.read_unit(source_id).projection == original.projection
 
 
 def test_replay_composite_reexecutes_one_outer_boundary(tmp_path: Path) -> None:
@@ -113,7 +124,7 @@ def test_replay_composite_reexecutes_one_outer_boundary(tmp_path: Path) -> None:
         assert step.status is StepStatus.SUCCEEDED, step.error
         source = _scientific_source(manager, step.step_run_id)
     result = replay_execution(
-        source.plan.receipt.delivery.delivery_id,
+        source.unit_id,
         delta_root=manager.config.delta_root,
         operation=GenerateAndScore,
         definitions=(
@@ -125,22 +136,19 @@ def test_replay_composite_reexecutes_one_outer_boundary(tmp_path: Path) -> None:
         working_root=tmp_path / "diagnostic-work",
     )
     assert result.step_result.status is StepStatus.SUCCEEDED, result.step_result.error
+    store = pipeline_store(manager)
     selected = read_retained_execution_membership(
-        pipeline_store(manager), pipeline_run_id=result.pipeline_run_id
+        store, pipeline_run_id=result.pipeline_run_id
     )
     assert len(selected) == 1
     diagnostic = selected[0].source
-    assert isinstance(diagnostic, ScientificExecutionSource)
-    reader = RetainedReader(pipeline_store(manager))
+    assert isinstance(diagnostic, UnitExecutionSource)
+    assert diagnostic.match_key is None
+    reader = RetainedReader(store)
     for role in ("dataset", "metrics"):
-        assert [
-            item.artifact.artifact_id
-            for item in reader.read(diagnostic.plan.receipt).output(role)
-        ] == [
-            item.artifact.artifact_id
-            for item in reader.read(source.plan.receipt).output(role)
-        ]
-    assert lookup_unit_hits([diagnostic.plan.admission], reader=reader) == ()
+        assert _output_ids(reader, diagnostic.unit_id, role) == _output_ids(
+            reader, source.unit_id, role
+        )
 
 
 @pytest.mark.parametrize("operation", [IngestCSV, Merge])
@@ -158,17 +166,8 @@ def test_replay_curator_uses_captured_inputs_after_original_file_removal(
             else manager.run(Merge, inputs={"datasets": ingested.output("csv")})
         )
         assert step.status is StepStatus.SUCCEEDED, step.error
-        selected = [
-            item.source
-            for item in read_retained_execution_membership(
-                pipeline_store(manager), pipeline_run_id=manager.config.pipeline_run_id
-            )
-            if item.state.step_run_id == step.step_run_id
-        ]
-        assert len(selected) == 1
-        source = selected[0]
-        assert isinstance(source, ScientificExecutionSource)
-        source_id = source.plan.receipt.delivery.delivery_id
+        source = _scientific_source(manager, step.step_run_id)
+        source_id = source.unit_id
     path.unlink()
     result = replay_execution(
         source_id,
@@ -181,7 +180,8 @@ def test_replay_curator_uses_captured_inputs_after_original_file_removal(
     assert result.execution_run_id != source_id
     assert result.step_run_id != step.step_run_id
     assert result.diagnostic_status == "complete", result.diagnostic_errors
-    assert read_execution_source(pipeline_store(manager), source_id) == source
-    diagnostic = read_execution_source(pipeline_store(manager), result.execution_run_id)
-    assert isinstance(diagnostic, ScientificExecutionSource)
-    assert diagnostic.admission.attempt.replay_of_execution_run_id == source_id
+    store = pipeline_store(manager)
+    assert read_execution_source(store, source_id) == source
+    diagnostic = read_execution_source(store, result.execution_run_id)
+    assert isinstance(diagnostic, UnitExecutionSource)
+    assert diagnostic.replay_of_unit_id == source_id

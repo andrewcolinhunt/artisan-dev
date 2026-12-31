@@ -1,235 +1,459 @@
-"""Bound local source snapshots using a qualified static Hatch wheel profile."""
+"""Build standard PEP 517 local wheels with uv and detect source-tree drift."""
 
 from __future__ import annotations
 
-import json
+import hashlib
+import importlib.metadata
 import os
+import shutil
 import subprocess
+import sys
+import tomllib
+from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, cast
+from pathlib import Path, PurePosixPath
 
-import tomli
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import Version
 
 from artisan.execution.environments.source import (
-    LocalPackageInput,
+    EnvironmentInputs,
+    capture_environment_source,
+    read_environment_inputs,
     relative_path,
     source_entry,
 )
-from artisan.execution.environments.source_membership import source_membership
+from artisan.execution.environments.wheels import (
+    is_readme_packaged_in_wheel,
+    semantic_wheel_digest,
+    uv_executable,
+    verify_wheel_metadata,
+    wheel_contents,
+    wheel_top_levels,
+)
 from artisan.schemas.execution.prepared_environment import (
-    DEFAULT_LICENSE_PATTERNS,
+    NATIVE_ACTIVATION_FILENAME,
+    NATIVE_BINDING_FILENAME,
+    NATIVE_DEPENDENCIES_FILENAME,
+    NATIVE_OVERLAY_DIRECTORY,
+    NATIVE_PENDING_FILENAME,
+    NATIVE_WHEEL_DIRECTORY,
+    DerivedWheel,
+    EnvironmentSource,
     LocalPackageSource,
-    SourcePayload,
+)
+from artisan.schemas.operation_config.environment import Environment
+from artisan.utils.hashing import canonical_json_bytes
+
+IGNORED_SOURCE_DIRS = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        ".pixi",
+        "__pycache__",
+        "dist",
+        "build",
+        ".eggs",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".venv",
+        "venv",
+        ".tox",
+        ".nox",
+        "node_modules",
+        "_build",
+        NATIVE_WHEEL_DIRECTORY,
+        NATIVE_OVERLAY_DIRECTORY,
+    }
+)
+_IGNORED_ROOT_FILES = frozenset(
+    {
+        "pixi.lock",
+        NATIVE_BINDING_FILENAME,
+        NATIVE_DEPENDENCIES_FILENAME,
+        NATIVE_PENDING_FILENAME,
+        NATIVE_ACTIVATION_FILENAME,
+    }
 )
 
-HATCH_VERSION = "1.31.0"
-BACKEND_SCRIPT = Path(__file__).with_name("_hatch_backend.py")
+FingerprintCache = dict[tuple[Path, str | None, bool], str | ValueError]
 
 
 @dataclass(frozen=True)
-class LocalPackageSelection:
-    """Bounded source membership and its mapping to installed import payloads."""
+class BuiltLocalPackages:
+    """Built PEP 517 wheels paired with their captured package descriptors."""
 
-    locked: LocalPackageInput
-    source: LocalPackageSource
-
-    def editable_files(self, root: Path) -> dict[str, Path]:
-        """Supply the common runtime fingerprint with backend-selected paths."""
-        return {
-            payload.path: cast("Path", source_entry(root, payload.source))
-            for payload in self.source.payloads
-        }
+    sources: tuple[LocalPackageSource, ...]
+    wheels: tuple[DerivedWheel, ...]
+    wheel_paths: tuple[Path, ...]
 
 
-def validate_source_profile(root: Path, locked: LocalPackageInput) -> dict[str, Any]:
-    """Reject source builds whose inputs cannot be captured by the static profile."""
-    project_file = source_entry(root, "pyproject.toml")
-    document = tomli.loads(project_file.read_bytes().decode("utf-8"))
-    build = document.get("build-system", {})
-    if build.get("build-backend") != "hatchling.build" or "backend-path" in build:
-        _unsupported("custom build backend")
-    requirements = [Requirement(value) for value in build.get("requires", [])]
-    if (
-        len(requirements) != 1
-        or canonicalize_name(requirements[0].name) != "hatchling"
-        or requirements[0].extras
-        or requirements[0].marker is not None
-        or requirements[0].url is not None
-        or Version(HATCH_VERSION) not in requirements[0].specifier
-    ):
-        _unsupported(f"build requirements outside qualified Hatchling {HATCH_VERSION}")
-    project = document.get("project", {})
-    if project.get("dynamic") or not isinstance(project.get("version"), str):
-        _unsupported("dynamic package metadata")
-    if canonicalize_name(project["name"]) != locked.name:
-        msg = "Local project name differs from the canonical lock"
-        raise ValueError(msg)
-    if locked.version is not None and Version(project["version"]) != Version(
-        locked.version
-    ):
-        msg = "Local project version differs from the canonical lock"
-        raise ValueError(msg)
-    license_field = project.get("license")
-    if isinstance(license_field, dict) and "file" in license_field:
-        _unsupported("file-backed project.license metadata")
-    license_patterns = project.get("license-files")
-    if license_patterns is not None and (
-        not isinstance(license_patterns, list)
-        or any(
-            not isinstance(pattern, str)
-            or not pattern
-            or "/" in pattern
-            or "\\" in pattern
-            for pattern in license_patterns
+def package_root(inputs: EnvironmentInputs, name: str) -> Path:
+    """Resolve the host filesystem root of a local or overlay package."""
+    overlay = dict(inputs.overlay_roots).get(name)
+    if overlay is not None:
+        return overlay
+    root = inputs.root if name == "." else source_entry(inputs.root, name)
+    if not isinstance(root, Path):
+        msg = (
+            "Local source builds require filesystem packages; "
+            "use a published wheel for packaged resources"
         )
-    ):
-        _unsupported("license discovery outside the package root")
-    hatch = document.get("tool", {}).get("hatch", {})
-    if hatch.get("version") or hatch.get("metadata", {}).get("hooks"):
-        _unsupported("dynamic Hatch metadata")
-    build_config = hatch.get("build", {})
-    if build_config.keys() - {"targets"}:
-        _unsupported("global Hatch selectors or build hooks")
-    wheel = build_config.get("targets", {}).get("wheel", {})
-    if wheel.keys() - {"packages", "only-include", "exclude", "force-include"}:
-        _unsupported("wheel selectors or build hooks outside the static profile")
-    roots = [*wheel.get("packages", []), *wheel.get("only-include", [])]
-    if not roots:
-        _unsupported("implicit or whole-project package selection")
-    for directory in roots:
-        if "__pycache__" in Path(directory).parts:
-            _unsupported("interpreter cache packaging")
-        if not source_entry(root, relative_path(directory)).is_dir():
-            _unsupported("missing package root")
-    for source, target in wheel.get("force-include", {}).items():
-        if "__pycache__" in Path(source).parts or "__pycache__" in Path(target).parts:
-            _unsupported("interpreter cache packaging")
-        entry = source_entry(root, relative_path(source))
-        if not (entry.is_file() or entry.is_dir()):
-            _unsupported("missing forced package input")
-        relative_path(target)
-        if any(part.endswith((".data", ".dist-info")) for part in Path(target).parts):
-            _unsupported("forced wheel metadata or data schemes")
-    return document
+        raise ValueError(msg)
+    return root
 
 
-def select_local_package(
+def declared_readme_path(root: Path) -> str | None:
+    """Return the package-root-relative ``[project].readme`` path, if declared."""
+    pyproject = root / "pyproject.toml"
+    if not pyproject.is_file():
+        return None
+    document = tomllib.loads(pyproject.read_bytes().decode("utf-8"))
+    project = document.get("project")
+    if not isinstance(project, dict):
+        return None
+    readme = project.get("readme")
+    if isinstance(readme, str):
+        return relative_path(readme)
+    if isinstance(readme, dict) and isinstance(readme.get("file"), str):
+        return relative_path(readme["file"])
+    return None
+
+
+def source_tree_fingerprint(
     root: Path,
-    locked: LocalPackageInput,
     *,
-    builder_python: Path,
+    ignored_readme: str | None = None,
     exclude_root_manifest: bool = False,
-) -> LocalPackageSelection:
-    """Ask the qualified backend for actual membership without building a wheel."""
-    document = validate_source_profile(root, locked)
-    wheel = document["tool"]["hatch"]["build"]["targets"]["wheel"]
-    scan_roots = tuple(
-        sorted(
-            {
-                *wheel.get("packages", []),
-                *wheel.get("only-include", []),
-                *wheel.get("force-include", {}).keys(),
+) -> str:
+    """Compute a fast deterministic content fingerprint of a local package tree.
+
+    Ignores VCS, build, and interpreter/tool cache directories as well as
+    ``ignored_readme`` when that README was not packaged inside the built wheel.
+    """
+    if not root.is_dir():
+        msg = f"Local package directory does not exist: {root}"
+        raise ValueError(msg)
+    entries: list[tuple[str, str, str]] = []
+    stack: list[tuple[str, str]] = [(str(root), "")]
+    while stack:
+        current_dir, rel_dir = stack.pop()
+        with os.scandir(current_dir) as scan:
+            children = sorted(scan, key=lambda item: item.name)
+        for item in children:
+            name = item.name
+            rel_path = f"{rel_dir}/{name}" if rel_dir else name
+            if item.is_symlink():
+                if not rel_dir and name in IGNORED_SOURCE_DIRS:
+                    continue
+                entries.append(("symlink", rel_path, os.readlink(item.path)))
+                continue
+            if item.is_dir(follow_symlinks=False):
+                if name in IGNORED_SOURCE_DIRS or name.endswith(
+                    (".egg-info", ".dist-info")
+                ):
+                    continue
+                stack.append((item.path, rel_path))
+                continue
+            if not item.is_file(follow_symlinks=False):
+                continue
+            if name.endswith((".pyc", ".pyo")):
+                continue
+            if not rel_dir and (
+                name in _IGNORED_ROOT_FILES
+                or (exclude_root_manifest and name == "pyproject.toml")
+            ):
+                continue
+            if ignored_readme is not None and rel_path == ignored_readme:
+                continue
+            with open(item.path, "rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            entries.append(("file", rel_path, digest))
+    entries.sort()
+    return hashlib.sha256(
+        b"artisan.local-source-tree\0" + canonical_json_bytes(entries)
+    ).hexdigest()
+
+
+def build_wheel(
+    root: Path,
+    *,
+    output_dir: Path,
+    preparation_lock: int | None = None,
+) -> Path:
+    """Build one PEP 517 wheel from ``root`` using ``uv build --wheel``."""
+    uv = uv_executable()
+    requires = _build_system_requires(root)
+    offline = _is_offline()
+    use_no_isolation = _build_requirements_satisfied(requires)
+    pass_fds = (preparation_lock,) if preparation_lock is not None else ()
+    env = _uv_build_env(uv)
+
+    def _run(*, no_build_isolation: bool) -> None:
+        command = [
+            str(uv),
+            "build",
+            "--wheel",
+            "--out-dir",
+            str(output_dir),
+            "--no-create-gitignore",
+            "--no-config",
+            "--no-python-downloads",
+            "--python",
+            sys.executable,
+        ]
+        if no_build_isolation:
+            command.append("--no-build-isolation")
+        if offline:
+            command.append("--offline")
+        command.append(str(root))
+        subprocess.run(
+            command,
+            env=env,
+            check=True,
+            text=True,
+            capture_output=True,
+            timeout=300,
+            pass_fds=pass_fds,
+        )
+
+    if use_no_isolation:
+        try:
+            _run(no_build_isolation=True)
+        except subprocess.CalledProcessError:
+            for stale in output_dir.glob("*.whl"):
+                stale.unlink()
+            _run(no_build_isolation=False)
+    else:
+        _run(no_build_isolation=False)
+
+    built = sorted(output_dir.glob("*.whl"))
+    if len(built) != 1:
+        msg = (
+            f"PEP 517 build of {root} must produce exactly one wheel; "
+            f"found {len(built)}"
+        )
+        raise ValueError(msg)
+    return built[0].resolve(strict=True)
+
+
+def build_local_packages(
+    inputs: EnvironmentInputs,
+    *,
+    output_dir: Path,
+    preparation_lock: int | None = None,
+) -> BuiltLocalPackages:
+    """Build wheels for every local/overlay package and capture fingerprints."""
+    if not inputs.packages:
+        return BuiltLocalPackages((), (), ())
+    output_dir.mkdir(parents=True, exist_ok=True)
+    env_paths = set(inputs.paths)
+    sources: list[LocalPackageSource] = []
+    wheels: list[DerivedWheel] = []
+    wheel_paths: list[Path] = []
+
+    for index, locked in enumerate(inputs.packages):
+        pkg_root = package_root(inputs, locked.root)
+        staging = output_dir / f"_build-{index}"
+        staging.mkdir(parents=True, exist_ok=False)
+        try:
+            built_wheel = build_wheel(
+                pkg_root, output_dir=staging, preparation_lock=preparation_lock
+            )
+            final_wheel = output_dir / built_wheel.name
+            shutil.move(str(built_wheel), str(final_wheel))
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+
+        contents = wheel_contents(final_wheel)
+        version = verify_wheel_metadata(final_wheel, locked, contents=contents)
+        wheel_sha256 = semantic_wheel_digest(final_wheel, contents=contents)
+        top_levels = wheel_top_levels(contents)
+        ignored_readme = _resolve_ignored_readme(
+            pkg_root, locked.root, contents, env_paths
+        )
+        exclude_root_manifest = (
+            locked.root == "." and inputs.declaration.manifest.name == "pyproject.toml"
+        )
+        fingerprint = source_tree_fingerprint(
+            pkg_root,
+            ignored_readme=ignored_readme,
+            exclude_root_manifest=exclude_root_manifest,
+        )
+        sources.append(
+            LocalPackageSource(
+                root=locked.root,
+                name=locked.name,
+                version=version,
+                top_level_modules=top_levels,
+                source_fingerprint=fingerprint,
+                ignored_readme=ignored_readme,
+            )
+        )
+        wheels.append(
+            DerivedWheel(
+                name=locked.name,
+                version=version,
+                source_root=locked.root,
+                filename=final_wheel.name,
+                sha256=wheel_sha256,
+            )
+        )
+        wheel_paths.append(final_wheel)
+    return BuiltLocalPackages(tuple(sources), tuple(wheels), tuple(wheel_paths))
+
+
+def source_matches(
+    inputs: EnvironmentInputs,
+    expected: EnvironmentSource,
+    *,
+    _fingerprint_cache: FingerprintCache | None = None,
+) -> bool:
+    """Compare current source files and local package fingerprints without building."""
+    try:
+        return (
+            _current_source(inputs, expected, _fingerprint_cache=_fingerprint_cache)
+            == expected
+        )
+    except (ValueError, FileNotFoundError):
+        return False
+
+
+def verify_current_source(
+    declaration: Environment, expected: EnvironmentSource, selected_platform: str
+) -> None:
+    """Require the authored source to retain its prepared bytes and fingerprints."""
+    inputs = read_environment_inputs(declaration, platform=selected_platform)
+    if _current_source(inputs, expected) != expected:
+        msg = "Environment source changed during preparation"
+        raise ValueError(msg)
+
+
+def _current_source(
+    inputs: EnvironmentInputs,
+    expected: EnvironmentSource,
+    *,
+    _fingerprint_cache: FingerprintCache | None = None,
+) -> EnvironmentSource:
+    def _fingerprint(
+        root: Path, ignored_readme: str | None, exclude_root_manifest: bool
+    ) -> str:
+        if _fingerprint_cache is None:
+            return source_tree_fingerprint(
+                root,
+                ignored_readme=ignored_readme,
+                exclude_root_manifest=exclude_root_manifest,
+            )
+        key = (root, ignored_readme, exclude_root_manifest)
+        cached = _fingerprint_cache.get(key)
+        if cached is None:
+            try:
+                cached = source_tree_fingerprint(
+                    root,
+                    ignored_readme=ignored_readme,
+                    exclude_root_manifest=exclude_root_manifest,
+                )
+            except ValueError as error:
+                _fingerprint_cache[key] = error
+                raise
+            _fingerprint_cache[key] = cached
+        elif isinstance(cached, ValueError):
+            raise cached
+        return cached
+
+    packages = tuple(
+        package.model_copy(
+            update={
+                "source_fingerprint": _fingerprint(
+                    package_root(inputs, package.root),
+                    package.ignored_readme,
+                    package.root == "." and expected.manifest_name == "pyproject.toml",
+                )
             }
         )
+        for package in expected.packages
     )
-    raw_license_patterns = document["project"].get("license-files")
-    effective_license_patterns = (
-        tuple(sorted(set(raw_license_patterns)))
-        if raw_license_patterns is not None
-        else DEFAULT_LICENSE_PATTERNS
+    return capture_environment_source(inputs, packages).source
+
+
+def _resolve_ignored_readme(
+    pkg_root: Path,
+    locked_root: str,
+    contents: dict[str, bytes],
+    env_paths: set[str],
+) -> str | None:
+    readme_rel = declared_readme_path(pkg_root)
+    if readme_rel is None:
+        return None
+    readme_entry = source_entry(pkg_root, readme_rel)
+    if not isinstance(readme_entry, Path) or not readme_entry.is_file():
+        return None
+    virtual_readme = (
+        readme_rel
+        if locked_root == "."
+        else str(PurePosixPath(locked_root) / readme_rel)
     )
-    membership = source_membership(
-        root, scan_roots, license_patterns=effective_license_patterns
-    )
-    result = backend_command(builder_python, "select", root)
-    selected: dict[str, str] = {}
-    for record in result["files"]:
-        source, target = (
-            relative_path(record["source"]),
-            relative_path(record["target"]),
-        )
-        if "__pycache__" in Path(source).parts or "__pycache__" in Path(target).parts:
-            _unsupported("interpreter cache packaging")
-        if target in selected:
-            _unsupported("overlapping wheel payload destinations")
-        source_entry(root, source)
-        selected[target] = source
-    files = set(selected.values())
-    if not exclude_root_manifest:
-        files.add("pyproject.toml")
-    files.update(relative_path(value) for value in result["license_files"])
-    for ignore in (".gitignore", ".hgignore"):
-        if (root / ignore).is_file():
-            files.add(ignore)
-        elif any((parent / ignore).exists() for parent in root.parents):
-            msg = (
-                f"Unsupported local source profile: ignore rules ({ignore}) outside "
-                f"the local package root {root}; add a local {ignore} inside {root}, "
-                "move the package outside the parent repository, or supply a built .whl"
-            )
-            raise ValueError(msg)
-    readme = document["project"].get("readme")
-    readme_placeholder: str | None = None
-    if isinstance(readme, str):
-        readme_rel = relative_path(readme)
-        if not source_entry(root, readme_rel).is_file():
-            _unsupported("non-file source input")
-        if readme_rel not in files:
-            readme_placeholder = readme_rel
-    elif readme is not None:
-        _unsupported("non-file README metadata")
-    for name in files:
-        if not source_entry(root, name).is_file():
-            _unsupported("non-file source input")
-    return LocalPackageSelection(
-        locked=locked,
-        source=LocalPackageSource(
-            root=locked.root,
-            name=locked.name,
-            version=document["project"]["version"],
-            files=tuple(sorted(files)),
-            payloads=tuple(
-                SourcePayload(path=target, source=source)
-                for target, source in sorted(selected.items())
-            ),
-            scan_roots=scan_roots,
-            license_patterns=effective_license_patterns,
-            membership_sha256=membership,
-            readme_placeholder=readme_placeholder,
-        ),
+    if virtual_readme in env_paths:
+        return None
+    if is_readme_packaged_in_wheel(readme_rel, readme_entry.read_bytes(), contents):
+        return None
+    return readme_rel
+
+
+def _build_system_requires(root: Path) -> tuple[str, ...]:
+    pyproject = root / "pyproject.toml"
+    if not pyproject.is_file():
+        return ("setuptools>=40.8.0",)
+    document = tomllib.loads(pyproject.read_bytes().decode("utf-8"))
+    build_system = document.get("build-system")
+    if not isinstance(build_system, dict):
+        return ("setuptools>=40.8.0",)
+    requires = build_system.get("requires", [])
+    if not isinstance(requires, list) or any(
+        not isinstance(item, str) for item in requires
+    ):
+        return ()
+    return tuple(requires)
+
+
+def _build_requirements_satisfied(requires: Sequence[str]) -> bool:
+    if not requires:
+        return True
+    for raw in requires:
+        try:
+            req = Requirement(raw)
+        except ValueError:
+            return False
+        if req.marker is not None and not req.marker.evaluate():
+            continue
+        if req.url is not None or req.extras:
+            return False
+        try:
+            installed = importlib.metadata.version(canonicalize_name(req.name))
+        except importlib.metadata.PackageNotFoundError:
+            return False
+        if req.specifier and Version(installed) not in req.specifier:
+            return False
+    return True
+
+
+def _is_offline() -> bool:
+    return any(
+        os.environ.get(var, "").strip().lower() in {"1", "true", "yes"}
+        for var in ("UV_OFFLINE", "PIXI_OFFLINE")
     )
 
 
-def backend_command(
-    interpreter: Path, action: str, root: Path, *, output: Path | None = None
-) -> dict[str, Any]:
-    """Run the fixed backend bridge without inherited Python or build overrides."""
-    command = [str(interpreter), "-I", str(BACKEND_SCRIPT), action, str(root)]
-    if output is not None:
-        command.extend(("--output", str(output)))
-    environment = {"PATH": f"{interpreter.parent}{os.pathsep}/usr/bin{os.pathsep}/bin"}
-    result = subprocess.run(
-        command,
-        cwd=root,
-        env=environment,
-        text=True,
-        capture_output=True,
-        check=True,
-        timeout=120,
-    )
-    value = json.loads(result.stdout)
-    if not isinstance(value, dict):
-        msg = "Qualified build backend returned invalid evidence"
-        raise ValueError(msg)
-    return value
-
-
-def _unsupported(detail: str) -> None:
-    msg = (
-        f"Unsupported local source profile: {detail}; supply an ordinary wheel instead"
-    )
-    raise ValueError(msg)
+def _uv_build_env(uv: Path) -> dict[str, str]:
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("PIP_", "VIRTUAL_ENV"))
+    }
+    existing_path = env.get("PATH", os.defpath)
+    env["PATH"] = f"{uv.parent}{os.pathsep}{existing_path}"
+    env["UV_NO_PROGRESS"] = "1"
+    return env

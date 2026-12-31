@@ -37,7 +37,7 @@ from artisan.schemas.execution.assignment import (
     AssignmentAttempt,
     AssignmentIdentity,
     DeliveryIdentity,
-    SealedDelivery,
+    StagedDelivery,
     SuccessfulDelivery,
 )
 from artisan.schemas.execution.container_environment import PreparedOCIEnvironment
@@ -146,7 +146,7 @@ def bindings(tmp_path: Path) -> PreparedLocalBindings:
         (),
         tmp_path / "pixi",
         Path("/usr/bin/env"),
-        LocalLauncherIdentity("pixi 0.83.0", "1" * 64, "2" * 64, ("glibc", "2.35")),
+        LocalLauncherIdentity("pixi 0.83.0", ("glibc", "2.35")),
     )
 
 
@@ -177,11 +177,10 @@ def _assignment(
     )
 
 
-def _receipt(completion: SuccessfulDelivery, _result: PlanExecution) -> SealedDelivery:
-    return SealedDelivery(
+def _receipt(completion: SuccessfulDelivery, _result: PlanExecution) -> StagedDelivery:
+    return StagedDelivery(
         delivery=completion.delivery,
-        seal_uri="memory://sealed-result",
-        seal_digest="a" * 32,
+        done_uri="/staging/run/step/unit_0/done.json",
     )
 
 
@@ -195,7 +194,7 @@ def test_worker_entry_reuses_admission_but_creates_fresh_delivery_and_seals_afte
     paths: list[Path] = []
     snapshots: list[str] = []
 
-    def seal(completion: SuccessfulDelivery, result: PlanExecution) -> SealedDelivery:
+    def seal(completion: SuccessfulDelivery, result: PlanExecution) -> StagedDelivery:
         with pytest.raises(CommandOwnershipError, match="closed"):
             check_command_scope()
         path = Path(result.result.artifacts["files"][0].path)
@@ -239,7 +238,7 @@ def test_changed_admission_never_reaches_science_or_sealing(
     )
     _NativeFile.calls.clear()
 
-    def forbidden(*args: object) -> SealedDelivery:
+    def forbidden(*args: object) -> StagedDelivery:
         pytest.fail("Invalid admission reached sealing")
 
     with pytest.raises(ValueError, match="admitted"):
@@ -263,7 +262,7 @@ def test_uncertain_command_cleanup_never_reaches_sealer(
         "artisan.execution.assignment.close_command_scope", lambda: False
     )
 
-    def forbidden(*args: object) -> SealedDelivery:
+    def forbidden(*args: object) -> StagedDelivery:
         pytest.fail("Unconfirmed cleanup reached sealing")
 
     with pytest.raises(CommandOwnershipError):
@@ -402,7 +401,6 @@ def test_command_environments_receive_public_names(
     selected = replace(
         bindings,
         tools=(PreparedToolBinding((), target),),
-        command_witness=Mock(),
         container_runtime=container,
         container_launcher=container,
         cache_root=tmp_path,
@@ -418,7 +416,7 @@ def test_command_environments_receive_public_names(
         assert router.command_environment is None
     else:
         assert router.command_environment is not None
-        environment: Any = router.command_environment(tmp_path, None)
+        environment: Any = router.command_environment(tmp_path)
         assert environment.public_env == PUBLIC_RUNTIME_ENV
     if kind != "container":
         assert router.local_software is not None
@@ -431,7 +429,7 @@ def test_unsupported_process_packing_rejects_before_owner_start(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        "artisan.execution.local_call.CommandSupervisor.start",
+        "artisan.execution.local_call.CommandScope",
         lambda: pytest.fail("Packing started a worker owner"),
     )
     with pytest.raises(ValueError, match="units_per_worker=1"):
@@ -461,7 +459,7 @@ def test_cancel_during_serialization_prevents_late_worker_launch(
         "artisan.execution.local_worker.serialize_worker_call", serialize
     )
     monkeypatch.setattr(
-        "artisan.execution.local_call.ManagedCommand",
+        "artisan.execution.local_call.ManagedProcess",
         lambda *args, **kwargs: pytest.fail(
             "Cancelled serialization launched a worker"
         ),
@@ -509,15 +507,11 @@ def test_targets_with_their_own_code_can_share_one_prefix(
     selected = replace(
         bindings,
         tools=(PreparedToolBinding(("command",), other),),
-        command_witness=object(),
     )
     verified: list[object] = []
     monkeypatch.setattr(LocalLauncherIdentity, "capture", lambda *_: bindings.launcher)
     monkeypatch.setattr(
         "artisan.execution.local_assignment.verify_native_environment", verified.append
-    )
-    monkeypatch.setattr(
-        "artisan.execution.local_assignment.verify_command_witness", lambda *_: None
     )
     selected._verify_payloads()
     assert verified == [bindings.worker, other]
@@ -560,7 +554,6 @@ def test_shared_commands_resolve_one_target_and_keep_distinct_bindings(
     module = "artisan.execution.local_assignment"
     monkeypatch.setattr(f"{module}.select_tool_environments", lambda _: selections)
     monkeypatch.setattr(f"{module}._lookup_tool", lookup)
-    monkeypatch.setattr(f"{module}.lookup_command_witness", lambda _: None)
     monkeypatch.setattr(LocalLauncherIdentity, "capture", lambda *_: bindings.launcher)
     monkeypatch.setattr(PreparedLocalBindings, "verify", lambda *_: None)
     selected = bind_local_software(
@@ -589,10 +582,10 @@ def test_thread_start_failure_closes_created_owner(
         LocalAssignmentRequest,
     )
     from artisan.schemas.execution.worker_ownership import OwnershipState
-    from artisan.utils.command_supervisor import CommandSupervisor
+    from artisan.utils.command_supervisor import CommandScope
 
-    owner = CommandSupervisor.start()
-    monkeypatch.setattr(CommandSupervisor, "start", lambda: owner)
+    owner = CommandScope()
+    monkeypatch.setattr("artisan.execution.local_call.CommandScope", lambda: owner)
 
     def fail_start(_thread: threading.Thread) -> None:
         msg = "thread creation failed"
@@ -610,8 +603,7 @@ def test_thread_start_failure_closes_created_owner(
     assert caught.value.cleanup_outcome.state == "closed"
     with pytest.raises(RuntimeError, match="thread creation failed"):
         caught.value.handle.result(timeout=0)
-    assert owner.poll().state == "closed"
-    assert owner.process.poll() is not None
+    assert owner.closed
 
 
 def test_sealer_cannot_return_different_delivery(
@@ -621,7 +613,7 @@ def test_sealer_cannot_return_different_delivery(
 
     monkeypatch.setattr(PreparedLocalBindings, "verify", lambda *_: None)
 
-    def wrong(completion: SuccessfulDelivery, result: PlanExecution) -> SealedDelivery:
+    def wrong(completion: SuccessfulDelivery, result: PlanExecution) -> StagedDelivery:
         return _receipt(completion, result).model_copy(
             update={"delivery": DeliveryIdentity.new(completion.delivery.attempt)}
         )
@@ -713,7 +705,7 @@ def test_incompatible_packed_workers_reject_before_owner_creation(
         worker=bindings.worker.model_copy(update={"platform": "linux-aarch64"}),
     )
     monkeypatch.setattr(
-        "artisan.execution.local_packing.CommandSupervisor.start",
+        "artisan.execution.local_packing.CommandScope",
         lambda: pytest.fail("Incompatible pack created an owner"),
     )
     with pytest.raises(ValueError, match="one worker"):
@@ -1152,7 +1144,6 @@ def test_observed_credentials_reach_reply_redaction_before_json(
         Path(sys.executable),
         Path(sys.prefix),
         Path(sys.base_prefix),
-        "0" * 64,
         bindings.compatibility,
         {"APPLICATION_API_KEY": secret, "ORDINARY_SETTING": "visible"},
     )
@@ -1171,7 +1162,7 @@ def test_observed_credentials_reach_reply_redaction_before_json(
         "artisan.execution.local_worker.serialize_worker_call", lambda *a, **kw: call
     )
 
-    def fail(self: LocalAssignmentHandle, directory: Path) -> SealedDelivery:
+    def fail(self: LocalAssignmentHandle, directory: Path) -> StagedDelivery:
         context = AssignmentReplyContext.model_validate_json(
             (directory / "reply-context.json").read_bytes()
         )
@@ -1208,8 +1199,8 @@ def test_swapped_payload_pair_rejects_before_worker_call(
     monkeypatch: pytest.MonkeyPatch,
     packed: bool,
 ) -> None:
-    import contextlib
     import json
+    import socket
     import sys
 
     from artisan.execution import local_call, local_packing, worker_reply
@@ -1218,7 +1209,6 @@ def test_swapped_payload_pair_rejects_before_worker_call(
         AssignmentReplyContext,
     )
     from artisan.schemas.execution.worker_transport import WorkerTransportHeader
-    from artisan.utils.configuration_secrets import COMMAND_ATTACHMENT_ENV
 
     attempt = _assignment(bindings).attempt
     context = AssignmentReplyContext(
@@ -1230,30 +1220,22 @@ def test_swapped_payload_pair_rejects_before_worker_call(
     (tmp_path / "reply-context.json").write_text(context.model_dump_json())
     (tmp_path / "header.json").write_text(header.model_dump_json())
     (tmp_path / "payload.bin").write_bytes(b"another admitted unit")
-    for key in COMMAND_ATTACHMENT_ENV:
-        monkeypatch.setenv(key, "synthetic")
     module = local_packing if packed else local_call
     monkeypatch.setattr(
         worker_reply,
         "execute_worker_call",
         lambda *_: pytest.fail("Swapped payload reached unpickle/science"),
     )
+    ctrl_sock: socket.socket | None = None
     if packed:
-        monkeypatch.setattr(module, "validate_worker_attachment", lambda: None)
-        monkeypatch.setattr(
-            worker_reply, "attached_worker_unit", lambda *_: contextlib.nullcontext()
-        )
         index = tmp_path / "units.json"
-        attachment = {
-            "socket": str(tmp_path / "units.sock"),
-            "secret": "example",
-            "parent": "",
-            "scope": "root",
-        }
-        index.write_text(
-            json.dumps([{"directory": str(tmp_path), "attachment": attachment}])
+        index.write_text(json.dumps([{"unit_index": 0, "directory": str(tmp_path)}]))
+        ctrl_sock, worker_sock = socket.socketpair()
+        ctrl_sock.sendall(b'{"allow": true, "unit": 0}\n')
+        worker_fd = worker_sock.detach()
+        monkeypatch.setattr(
+            sys, "argv", ["worker", str(index), "--control-fd", str(worker_fd)]
         )
-        monkeypatch.setattr(sys, "argv", ["worker", str(index)])
         output = tmp_path / "reply.json"
     else:
         output = tmp_path / "result.json"
@@ -1267,7 +1249,11 @@ def test_swapped_payload_pair_rejects_before_worker_call(
                 str(output),
             ],
         )
-    module.main()
+    try:
+        module.main()
+    finally:
+        if ctrl_sock is not None:
+            ctrl_sock.close()
     reply = AssignmentReply.model_validate_json(output.read_bytes())
     assert reply.kind == "infrastructure"
     with pytest.raises(RuntimeError, match="exact worker payload"):
@@ -1425,7 +1411,6 @@ def test_shared_native_router_preserves_prepared_launch_options(
         pixi=bindings.pixi,
         system_env=bindings.system_env,
         runtime_env={"SERVICE_TOKEN": "synthetic-selected"},
-        witness=bindings.command_witness,
         gpu=bindings.native_gpu,
         sensitive_values=("synthetic-private",),
         local_software=software,
@@ -1433,7 +1418,6 @@ def test_shared_native_router_preserves_prepared_launch_options(
     )
     assert router.target is bindings.worker
     assert router.runtime_env == {"SERVICE_TOKEN": "synthetic-selected"}
-    assert router.witness is bindings.command_witness
     assert router.gpu is bindings.native_gpu
     assert router.local_software is software
     assert router.callback_router is cb_router
@@ -1452,7 +1436,6 @@ def test_bind_local_software_derives_parent_gpu_count_from_native_gpu_allocation
     from artisan.schemas.execution.called_operations import InProcessCalledOperation
     from artisan.schemas.execution.gpu import (
         GPUDriverIdentity,
-        GPUDriverLibrary,
         NativeGPUAllocation,
     )
     from artisan.schemas.operation_config.runner_resources import RunnerResources
@@ -1470,14 +1453,7 @@ def test_bind_local_software_derives_parent_gpu_count_from_native_gpu_allocation
         driver=GPUDriverIdentity(
             driver_version="synthetic-driver",
             device_models=("synthetic-device",),
-            libcuda_sha256="a" * 64,
-            nvidia_smi_sha256="b" * 64,
         ),
-        libraries=tuple(
-            GPUDriverLibrary(name=name, path=tmp_path / name, sha256="a" * 64)
-            for name in ("libcuda.so.1", "libnvidia-ptxjitcompiler.so.1")
-        ),
-        shell_sha256="c" * 64,
     )
     monkeypatch.setattr(PreparedLocalBindings, "verify", lambda *_: None)
     plan = compile_definition(

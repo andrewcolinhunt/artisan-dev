@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import sys
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from fixtures.composition_operations import Transform
@@ -53,7 +50,6 @@ def worker() -> ObservedWorker:
         executable,
         Path(sys.prefix),
         Path(sys.base_prefix),
-        hashlib.sha256(executable.read_bytes()).hexdigest(),
         compatibility,
         {"PATH": "/observed/bin", "ACTIVATED": "literal $value"},
     )
@@ -82,7 +78,7 @@ def test_apple_silicon_observed_worker_verifies(
     worker.verify()
 
 
-def test_qualification_uses_current_python_and_detects_worker_mismatch(
+def test_qualification_uses_current_python_without_spawning_child(
     worker: ObservedWorker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
@@ -90,28 +86,13 @@ def test_qualification_uses_current_python_and_detects_worker_mismatch(
         lambda *args, **kwargs: worker.compatibility,
     )
     monkeypatch.setattr(ObservedWorker, "verify", lambda self: None)
-    measured = {
-        "executable": str(worker.executable),
-        "prefix": str(worker.prefix),
-        "base_prefix": str(worker.base_prefix),
-        "executable_sha256": worker.executable_sha256,
-        "compatibility": worker.compatibility.model_dump(mode="json"),
-    }
-    calls = []
-
-    def launch(command: list[str], **kwargs: object) -> SimpleNamespace:
-        calls.append(command)
-        assert command[:3] == [str(worker.executable), "-I", "-m"]
-        return SimpleNamespace(stdout=json.dumps(measured))
-
-    monkeypatch.setattr(f"{MODULE}.subprocess.run", launch)
+    monkeypatch.setattr(
+        "subprocess.run",
+        lambda *args, **kwargs: pytest.fail("Qualification launched a child process"),
+    )
     observed = qualify_observed_worker(TRANSPORT_PACKAGES)
     assert observed.executable == worker.executable
     assert observed.compatibility == worker.compatibility
-    assert len(calls) == 1
-    measured["executable_sha256"] = "f" * 64
-    with pytest.raises(ValueError, match="reproduce"):
-        qualify_observed_worker(TRANSPORT_PACKAGES)
 
 
 def test_verification_is_read_only_and_rejects_interpreter_changes(
@@ -123,13 +104,13 @@ def test_verification_is_read_only_and_rejects_interpreter_changes(
         lambda value, **kwargs: verified.append(value),
     )
     monkeypatch.setattr(
-        f"{MODULE}.subprocess.run",
+        "subprocess.run",
         lambda *args, **kwargs: pytest.fail("Verification launched a process"),
     )
     worker.verify()
     assert verified == [worker.compatibility]
     with pytest.raises(ValueError, match="interpreter changed"):
-        replace(worker, executable_sha256="f" * 64).verify()
+        replace(worker, executable=Path("/other/python")).verify()
 
 
 def test_inherited_command_preserves_activation_without_fresh_path_fallback(
@@ -189,7 +170,7 @@ def test_unavailable_current_interpreter_fails_before_qualification(
 ) -> None:
     monkeypatch.setattr(sys, "executable", str(tmp_path / "missing-python"))
     monkeypatch.setattr(
-        f"{MODULE}.subprocess.run",
+        "subprocess.run",
         lambda *args, **kwargs: pytest.fail("Missing interpreter launched a process"),
     )
     with pytest.raises(ValueError, match="unavailable"):
@@ -241,58 +222,3 @@ def test_observe_current_worker_reflects_live_environment_changes(
     assert qualified_second.environment["OBSERVED_LIVE_VAR"] == "second"
     assert qualified_first.digest != qualified_second.digest
     assert "secret-two" in qualified_second.sensitive_values
-
-
-def test_qualify_observed_worker_caches_probe_bypasses_monkeypatch_and_invalidates_pth(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from artisan.execution.environments import observed_worker
-
-    monkeypatch.syspath_prepend(str(tmp_path))
-    with observed_worker._QUALIFIED_WORKERS_LOCK:
-        observed_worker._QUALIFIED_WORKERS.clear()
-
-    first = qualify_observed_worker(TRANSPORT_PACKAGES)
-    with observed_worker._QUALIFIED_WORKERS_LOCK:
-        first_keys = set(observed_worker._QUALIFIED_WORKERS)
-    assert len(first_keys) == 1
-
-    second = qualify_observed_worker(TRANSPORT_PACKAGES)
-    assert second.compatibility == first.compatibility
-    with observed_worker._QUALIFIED_WORKERS_LOCK:
-        assert set(observed_worker._QUALIFIED_WORKERS) == first_keys
-
-    # Adding and modifying a .pth file on sys.path invalidates the fingerprint.
-    pth = tmp_path / "dynamic_probe.pth"
-    pth.write_text("# empty\n")
-    qualify_observed_worker(TRANSPORT_PACKAGES)
-    with observed_worker._QUALIFIED_WORKERS_LOCK:
-        after_add_keys = set(observed_worker._QUALIFIED_WORKERS)
-    assert len(after_add_keys) == 2
-
-    pth.write_text("# modified pth content\n")
-    qualify_observed_worker(TRANSPORT_PACKAGES)
-    with observed_worker._QUALIFIED_WORKERS_LOCK:
-        after_edit_keys = set(observed_worker._QUALIFIED_WORKERS)
-    assert len(after_edit_keys) == 3
-
-    # Monkeypatching subprocess.run always bypasses the child-probe cache.
-    calls: list[list[str]] = []
-
-    def fake_run(command: list[str], **kwargs: object) -> SimpleNamespace:
-        calls.append(command)
-        return SimpleNamespace(
-            stdout=json.dumps(
-                {
-                    "executable": str(first.executable),
-                    "prefix": str(first.prefix),
-                    "base_prefix": str(first.base_prefix),
-                    "executable_sha256": first.executable_sha256,
-                    "compatibility": first.compatibility.model_dump(mode="json"),
-                }
-            )
-        )
-
-    monkeypatch.setattr(f"{MODULE}.subprocess.run", fake_run)
-    qualify_observed_worker(TRANSPORT_PACKAGES)
-    assert len(calls) == 1

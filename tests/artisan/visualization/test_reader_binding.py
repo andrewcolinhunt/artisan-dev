@@ -12,7 +12,7 @@ import pytest
 from fsspec import AbstractFileSystem
 from fsspec.implementations.local import LocalFileSystem
 
-from artisan.inspection.api import inspect_evidence
+from artisan.orchestration import list_runs
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.storage.io.retained_store import (
     create_retained_store,
@@ -56,6 +56,7 @@ def test_configured_open_preserves_exact_fs_options_and_custom_root(
     files_root = str(tmp_path / "carriers")
     with (
         patch("artisan.storage.io.retained_store._bind_retained_store") as opened,
+        patch("artisan.storage.io.retained_store.assert_retained_store") as asserted,
         patch("artisan.storage.io.retained_store._validate_required_tables") as checked,
     ):
         open_configured_store(
@@ -66,6 +67,9 @@ def test_configured_open_preserves_exact_fs_options_and_custom_root(
         )
     opened.assert_called_once_with(
         delta_root, files_root, fs=fs, storage_options=options, writer=None
+    )
+    asserted.assert_called_once_with(
+        opened.return_value.delta_root, opened.return_value.fs
     )
     checked.assert_called_once_with(opened.return_value)
 
@@ -85,7 +89,7 @@ def test_configured_open_rejects_nonlocal_fs_before_binding() -> None:
     opened.assert_not_called()
 
 
-def test_bounded_inspection_forwards_storage_as_call_context(tmp_path: Path) -> None:
+def test_list_runs_forwards_storage_as_call_context(tmp_path: Path) -> None:
     root, files = tmp_path / "delta", tmp_path / "custom-carriers"
     storage = StorageConfig()
     create_retained_store(str(root), str(files), fs=storage.filesystem())
@@ -93,26 +97,17 @@ def test_bounded_inspection_forwards_storage_as_call_context(tmp_path: Path) -> 
 
     bind = retained_store.bind_configured_store
     with patch.object(retained_store, "bind_configured_store", wraps=bind) as tracked:
-        result = inspect_evidence(
-            "list_runs",
-            {},
-            delta_root=str(root),
-            files_root=str(files),
-            storage=storage,
-        )
-    assert result.items == []
+        result = list_runs(str(root), files_root=str(files), storage=storage)
+    assert result.is_empty()
     tracked.assert_called_once_with(str(root), files_root=str(files), storage=storage)
-    assert "storage" not in result.model_dump()
-    assert "files_root" not in result.model_dump()
 
 
-def test_inspection_first_import_does_not_cycle_through_timing() -> None:
+def test_visualization_first_import_does_not_cycle_through_timing() -> None:
     subprocess.run(
         [
             sys.executable,
             "-c",
-            "from artisan.inspection.api import inspect_evidence; "
-            "from artisan.visualization import PipelineTimings",
+            "from artisan.visualization import inspect_pipeline, PipelineTimings",
         ],
         check=True,
         capture_output=True,

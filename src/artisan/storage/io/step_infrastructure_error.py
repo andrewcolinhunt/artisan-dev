@@ -17,7 +17,7 @@ from artisan.utils.path import uri_join
 
 def step_infrastructure_error_directory(delta_root: str) -> str:
     """Return the store directory holding step-level infrastructure errors."""
-    return uri_join(delta_root, "_artisan", "step-errors")
+    return uri_join(delta_root, "_artisan", "diagnostics", "step-errors")
 
 
 def step_infrastructure_error_path(delta_root: str, step_run_id: str) -> str:

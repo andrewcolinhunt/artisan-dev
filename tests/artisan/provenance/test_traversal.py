@@ -457,7 +457,6 @@ def test_walk_backward_on_multiple_all_and_error() -> None:
     err = exc_info.value
     assert err.code == ErrorCode.LINEAGE_AMBIGUOUS
     assert err.error_type == "validation"
-    assert err.envelope.recovery_hint == "CHECK_INPUT"
     assert "tip" in str(err)
     assert "near-1" in str(err)
     assert "near-2" in str(err)

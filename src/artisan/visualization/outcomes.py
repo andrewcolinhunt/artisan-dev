@@ -1,10 +1,9 @@
-"""Assess explicitly selected accepted metrics without rounding their evidence."""
+"""Read explicitly selected accepted metrics without rounding their evidence."""
 
 from __future__ import annotations
 
 import json
 import math
-import operator
 from typing import Annotated, Any, Literal, Self, cast
 
 import polars as pl
@@ -21,7 +20,6 @@ from pydantic import (
 
 from artisan.errors import (
     ArtifactIntegrityError,
-    AssessmentSpecError,
     OutcomeSelectionError,
 )
 from artisan.schemas.artifact.metric import MetricArtifact
@@ -43,10 +41,6 @@ def _utf8_bound(value: str, maximum: int = 256) -> str:
     return value
 
 
-def _short_text(value: str) -> str:
-    return _utf8_bound(value, 64)
-
-
 def _number(value: Any) -> int | float:
     if type(value) not in {int, float}:
         msg = "Expected an integer or finite float, excluding bool"
@@ -57,27 +51,14 @@ def _number(value: Any) -> int | float:
     return cast(int | float, value)
 
 
-def _version(value: Any) -> int:
-    if type(value) is not int or value != 1:
-        msg = "schema_version must be integer 1"
-        raise ValueError(msg)
-    return value
-
-
 Numeric = Annotated[int | float, BeforeValidator(_number)]
 Label = Annotated[str, Field(strict=True, min_length=1), AfterValidator(_utf8_bound)]
 MetadataKey = Annotated[str, Field(strict=True), AfterValidator(_utf8_bound)]
-ShortLabel = Annotated[
-    str, Field(strict=True, min_length=1), AfterValidator(_short_text)
-]
 MetricPath = Annotated[list[MetadataKey], Field(min_length=1, max_length=16)]
 ArtifactId = Annotated[
     str, Field(strict=True, pattern=r"^[0-9a-f]{32}$", min_length=32, max_length=32)
 ]
-SchemaVersion = Annotated[Literal[1], BeforeValidator(_version)]
 CountingBasis = Literal["unique_attempt_role_artifact"]
-CheckStatus = Literal["pass", "fail", "unassessed", "evaluation_error"]
-AssessmentStatus = Literal["pass", "fail", "incomplete", "unassessed"]
 MetricValueType = Literal[
     "integer", "number", "boolean", "string", "null", "array", "object"
 ]
@@ -91,18 +72,6 @@ class StrictModel(BaseModel):
         strict=True,
         validate_default=True,
         revalidate_instances="always",
-    )
-
-
-def _validate_spec_size(spec: BaseModel) -> None:
-    if len(canonical_json_bytes(spec.model_dump(mode="python"))) > 16 * 1024:
-        msg = "Normalized specification exceeds 16 KiB"
-        raise ValueError(msg)
-
-
-def _spec_fingerprint(domain: str, spec: BaseModel) -> str:
-    return compute_content_digest(
-        canonical_json_bytes({"domain": domain, "spec": spec.model_dump(mode="python")})
     )
 
 
@@ -129,37 +98,6 @@ class ResolvedOutcomeSelection(OutcomeSelection):
     state_sequence: int
     disposition: StepDisposition | None = None
     cancellation_status: CancellationStatus | None = None
-
-
-class AssessmentCheck(StrictModel):
-    """One literal numeric comparison over a metric JSON object path."""
-
-    check_id: ShortLabel
-    metric_path: MetricPath
-    operator: Literal["lt", "le", "gt", "ge", "eq", "ne"]
-    threshold: Numeric
-    unit: MetadataKey | None = None
-    evaluator_label: MetadataKey | None = None
-
-
-class AssessmentSpec(StrictModel):
-    """Bounded criteria with optional count equality; no executable expressions."""
-
-    schema_version: SchemaVersion = 1
-    label: Label
-    checks: Annotated[list[AssessmentCheck], Field(max_length=20)] = Field(
-        default_factory=list
-    )
-    expected_count: Annotated[int, Field(strict=True, ge=0)] | None = None
-
-    @model_validator(mode="after")
-    def validate_spec(self) -> Self:
-        """Require unique criteria and a bounded canonical specification."""
-        if len({check.check_id for check in self.checks}) != len(self.checks):
-            msg = "check_id values must be unique"
-            raise ValueError(msg)
-        _validate_spec_size(self)
-        return self
 
 
 class MetricMeasurement(StrictModel):
@@ -267,65 +205,6 @@ class MetricObservationSet(StrictModel):
         return _observations_to_wide_df(self, include_status=include_status)
 
 
-class AssessmentCheckResult(StrictModel):
-    """One criterion's result and the exact numeric evidence used."""
-
-    check_id: str
-    metric_path: list[str]
-    status: CheckStatus
-    value: Numeric | None
-    threshold: Numeric
-    reason: str | None = None
-
-
-class AssessmentObservation(MetricEvidenceRef):
-    """Criterion results for one complete accepted-artifact membership."""
-
-    checks: list[AssessmentCheckResult]
-
-
-class AssessmentCheckSummary(StrictModel):
-    """Full-population counts, or unavailable counts before assessment."""
-
-    check_id: str
-    pass_count: int | None
-    fail_count: int | None
-    unassessed_count: int | None
-    evaluation_error_count: int | None
-    evaluated_count: int | None
-    coverage: float | None
-
-
-class CountAssessment(StrictModel):
-    """Count equality does not establish subject identity or numeric quality."""
-
-    expected_count: int
-    observed_count: int | None
-    status: Literal["pass", "fail", "unassessed"]
-    reason: str | None = None
-
-
-class OutcomeAssessment(StrictModel):
-    """Read-only criteria report over the complete selected metric role."""
-
-    spec: AssessmentSpec
-    spec_id: str
-    evidence_id: str
-    reader_version: Literal["1"] = "1"
-    evaluator_version: Literal["1"] = "1"
-    selection: ResolvedOutcomeSelection
-    execution_status: StepStatus
-    population_status: Literal["available", "unavailable"]
-    role_validation: Literal["validated", "deferred", "unavailable"]
-    counting_basis: CountingBasis = "unique_attempt_role_artifact"
-    observation_count: int | None
-    checks: list[AssessmentCheckSummary]
-    count_check: CountAssessment | None
-    assessment_status: AssessmentStatus
-    reason: str | None = None
-    observations: list[AssessmentObservation]
-
-
 class MetricFieldSchema(StrictModel):
     """Discovered leaf metric path with observed JSON types and unrounded range."""
 
@@ -347,27 +226,6 @@ class MetricSchema(StrictModel):
     observation_count: int | None
     metric_fields: list[MetricFieldSchema]
     metadata_keys_present: list[str]
-
-
-class MetricValueRecord(StrictModel):
-    """One accepted metric artifact with exact unrounded JSON values."""
-
-    artifact_id: str
-    original_name: str | None = None
-    origin_step_number: int | None = None
-    values: dict[str, JsonValue]
-    metadata: dict[str, JsonValue] | None = None
-
-
-class MetricValueSet(StrictModel):
-    """Resolved step selection and exact unrounded metric rows."""
-
-    selection: ResolvedOutcomeSelection
-    available_roles: list[str]
-    population_status: Literal["available", "unavailable"]
-    role_validation: Literal["validated", "deferred", "unavailable"]
-    reason: str | None = None
-    records: list[MetricValueRecord]
 
 
 def read_metric_schema(
@@ -462,46 +320,6 @@ def read_metric_observations(
         projection.metric_paths,
         metadata_keys=projection.metadata_keys,
     )
-
-
-def assess_outcomes(
-    delta_root: str,
-    selection: OutcomeSelection,
-    spec: AssessmentSpec,
-    *,
-    storage: StorageConfig | None = None,
-    files_root: str | None = None,
-) -> OutcomeAssessment:
-    """Assess the complete selected metric role under explicit numeric criteria.
-
-    Args:
-        delta_root: Store containing Artisan's committed tables.
-        selection: Run, step and output role; exact history is optional.
-        spec: Bounded numeric checks and optional expected observation count.
-        storage: Filesystem and storage options; local by default.
-        files_root: Managed carrier root; required for nonlocal/custom storage.
-
-    Returns:
-        Exact criterion results with population coverage and execution state.
-
-    Raises:
-        AssessmentSpecError: Criteria are invalid, before any storage read.
-        OutcomeSelectionError: The selected attempt or role is invalid.
-        ArtifactIntegrityError: Selected metric evidence fails integrity checks.
-    """
-    try:
-        spec = AssessmentSpec.model_validate(spec)
-    except ValidationError as exc:
-        msg = "Invalid assessment specification"
-        raise AssessmentSpecError(msg) from exc
-    source = read_metric_observations(
-        delta_root,
-        selection,
-        [check.metric_path for check in spec.checks],
-        storage=storage,
-        files_root=files_root,
-    )
-    return _evaluate_observations(source, spec)
 
 
 class _Projection(StrictModel):
@@ -630,86 +448,6 @@ def _summarize_metric_schema_rows(
         for path in sorted(field_types)
     ]
     return observation_count, fields, sorted(metadata_keys)
-
-
-def _extract_selected_paths(
-    values: dict[str, Any], metric_paths: list[list[str]]
-) -> dict[str, Any]:
-    """Build a nested dict containing only the requested literal object paths."""
-    projected: dict[str, Any] = {}
-    for path in metric_paths:
-        cursor: Any = values
-        found = True
-        for key in path:
-            if not isinstance(cursor, dict) or key not in cursor:
-                found = False
-                break
-            cursor = cursor[key]
-        if not found:
-            continue
-        target = projected
-        for key in path[:-1]:
-            nested = target.get(key)
-            if not isinstance(nested, dict):
-                nested = {}
-                target[key] = nested
-            target = nested
-        target[path[-1]] = cursor
-    return projected
-
-
-def _value_records_from_rows(
-    rows: pl.DataFrame,
-    origins: dict[str, int | None],
-    *,
-    metric_paths: list[list[str]] | None = None,
-    metadata_keys: list[str] | None = None,
-) -> list[MetricValueRecord]:
-    """Hydrate verified metric rows into exact unrounded JSON value records."""
-    counts = rows.group_by("artifact_id").len() if rows.height else None
-    if origins and (
-        counts is None
-        or set(counts["artifact_id"]) != set(origins)
-        or counts.filter(pl.col("len") != 1).height
-    ):
-        msg = "Accepted metric rows are missing or duplicated"
-        raise ArtifactIntegrityError(msg)
-
-    selected_meta = sorted(set(metadata_keys or []))
-    records: list[MetricValueRecord] = []
-    for row in rows.sort("artifact_id").iter_rows(named=True):
-        artifact = _hydrate_metric(row, origins[row["artifact_id"]])
-        values, parsing_reason = (
-            _decode_content(artifact.content)
-            if artifact.content is not None
-            else (None, "missing_content")
-        )
-        if parsing_reason is not None or values is None:
-            msg = f"Persisted metric JSON is invalid ({parsing_reason})"
-            raise ArtifactIntegrityError(msg)
-        projected = (
-            _extract_selected_paths(values, metric_paths)
-            if metric_paths is not None
-            else values
-        )
-        metadata: dict[str, JsonValue] | None = None
-        if selected_meta:
-            metadata = {
-                key: artifact.metadata[key]
-                for key in selected_meta
-                if key in artifact.metadata
-            }
-        assert artifact.artifact_id is not None
-        records.append(
-            MetricValueRecord(
-                artifact_id=artifact.artifact_id,
-                original_name=artifact.original_name,
-                origin_step_number=artifact.origin_step_number,
-                values=projected,
-                metadata=metadata,
-            )
-        )
-    return records
 
 
 def _population_state(
@@ -913,141 +651,6 @@ def _observation_set(
     return MetricObservationSet(
         **{**payload, "selection": resolved, "observations": observations},
         evidence_id=evidence_id,
-    )
-
-
-def _check_result(
-    measurement: MetricMeasurement, check: AssessmentCheck
-) -> AssessmentCheckResult:
-    status: CheckStatus
-    if measurement.status == "valid":
-        assert measurement.value is not None
-        status = (
-            "pass"
-            if getattr(operator, check.operator)(measurement.value, check.threshold)
-            else "fail"
-        )
-    else:
-        status = measurement.status
-    return AssessmentCheckResult(
-        check_id=check.check_id,
-        metric_path=check.metric_path,
-        status=status,
-        value=measurement.value,
-        threshold=check.threshold,
-        reason=measurement.reason,
-    )
-
-
-def _assessed_observations(
-    source: MetricObservationSet, spec: AssessmentSpec
-) -> list[AssessmentObservation]:
-    result = []
-    for observation in source.observations:
-        measurements = {
-            tuple(item.metric_path): item for item in observation.measurements
-        }
-        if any(tuple(check.metric_path) not in measurements for check in spec.checks):
-            msg = "Assessment paths were not loaded in this evidence"
-            raise AssessmentSpecError(msg)
-        result.append(
-            AssessmentObservation(
-                **observation.model_dump(exclude={"measurements", "metadata"}),
-                checks=[
-                    _check_result(measurements[tuple(check.metric_path)], check)
-                    for check in spec.checks
-                ],
-            )
-        )
-    return result
-
-
-def _check_summary(
-    check_id: str, rows: list[AssessmentObservation], count: int | None
-) -> AssessmentCheckSummary:
-    statuses: list[str] = [
-        check.status
-        for row in rows
-        for check in row.checks
-        if check.check_id == check_id
-    ]
-    counts = {
-        f"{status}_count": None if count is None else statuses.count(status)
-        for status in ("pass", "fail", "unassessed", "evaluation_error")
-    }
-    evaluated = (
-        None if count is None else statuses.count("pass") + statuses.count("fail")
-    )
-    return AssessmentCheckSummary(
-        check_id=check_id,
-        **counts,
-        evaluated_count=evaluated,
-        coverage=evaluated / count if count and evaluated is not None else None,
-    )
-
-
-def _assessment_status(
-    source: MetricObservationSet,
-    spec: AssessmentSpec,
-    checks: list[AssessmentCheckSummary],
-    count: CountAssessment | None,
-) -> tuple[AssessmentStatus, str | None]:
-    if source.population_status == "unavailable":
-        return "unassessed", source.reason
-    if not spec.checks and spec.expected_count is None:
-        return "unassessed", "no_criteria"
-    if source.observation_count == 0:
-        return "unassessed", "empty_population"
-    if any(check.unassessed_count or check.evaluation_error_count for check in checks):
-        return "incomplete", "incomplete_measurements"
-    if any(check.fail_count for check in checks) or (count and count.status == "fail"):
-        return "fail", "criteria_failed"
-    return "pass", None
-
-
-def _evaluate_observations(
-    source: MetricObservationSet, spec: AssessmentSpec
-) -> OutcomeAssessment:
-    """Evaluate an already loaded population without a second store read."""
-    try:
-        spec = AssessmentSpec.model_validate(spec)
-    except ValidationError as exc:
-        msg = "Invalid assessment specification"
-        raise AssessmentSpecError(msg) from exc
-    rows = _assessed_observations(source, spec)
-    checks = [
-        _check_summary(check.check_id, rows, source.observation_count)
-        for check in spec.checks
-    ]
-    count = None
-    if spec.expected_count is not None:
-        count = CountAssessment(
-            expected_count=spec.expected_count,
-            observed_count=source.observation_count,
-            status=(
-                "unassessed"
-                if source.observation_count is None
-                else "pass"
-                if source.observation_count == spec.expected_count
-                else "fail"
-            ),
-            reason=source.reason if source.observation_count is None else None,
-        )
-    status, reason = _assessment_status(source, spec, checks, count)
-    return OutcomeAssessment(
-        spec=spec,
-        spec_id=_spec_fingerprint("artisan.outcome-spec", spec),
-        evidence_id=source.evidence_id,
-        selection=source.selection,
-        execution_status=source.selection.execution_status,
-        population_status=source.population_status,
-        role_validation=source.role_validation,
-        observation_count=source.observation_count,
-        checks=checks,
-        count_check=count,
-        assessment_status=status,
-        reason=reason,
-        observations=rows,
     )
 
 

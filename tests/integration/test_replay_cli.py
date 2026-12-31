@@ -17,8 +17,7 @@ from artisan.orchestration.engine.retained_execution_query import (
     read_retained_execution_membership,
 )
 from artisan.storage.core.execution_source import (
-    FailedScientificExecutionSource,
-    ScientificExecutionSource,
+    UnitExecutionSource,
     read_execution_source,
 )
 
@@ -55,14 +54,9 @@ def test_replay_cli_json_retains_committed_outcome(
     source = next(
         item.source for item in before if item.state.step_run_id == step.step_run_id
     )
-    assert isinstance(
-        source, (ScientificExecutionSource, FailedScientificExecutionSource)
-    )
-    source_id = (
-        source.plan.receipt.delivery.delivery_id
-        if isinstance(source, ScientificExecutionSource)
-        else source.unit.failed_delivery.delivery_id
-    )
+    assert isinstance(source, UnitExecutionSource)
+    assert source.is_failed == (not successful)
+    source_id = source.unit_id
     completed = subprocess.run(
         [
             sys.executable,

@@ -7,8 +7,14 @@ from pathlib import Path
 
 import polars as pl
 import pytest
-from fixtures.candidate_outputs import external_case, prepare_scientific
-from fixtures.retained_readers import lookup_step_hit
+from fixtures.candidate_outputs import (
+    external_case,
+    lookup_prepared_step_hit,
+    prepare_scientific,
+    publish_prepared_step,
+    reuse_prepared_step,
+)
+from fixtures.retained_acceptance import commit_receipt
 from fixtures.retained_results import retained_case
 
 from artisan.errors import StoreIntegrityError
@@ -16,8 +22,9 @@ from artisan.execution.recording.delivery_diagnostics import (
     _path,
     publish_delivery_diagnostics,
 )
+from artisan.orchestration.engine.retained_step_results import StepUnitFailure
 from artisan.schemas.enums import CachePolicy
-from artisan.schemas.execution.assignment import DeliveryIdentity, SealedDelivery
+from artisan.schemas.execution.assignment import DeliveryIdentity, StagedDelivery
 from artisan.schemas.execution.command_record import CommandRecording
 from artisan.schemas.execution.delivery_diagnostics import (
     DeliveryDiagnostics,
@@ -25,15 +32,13 @@ from artisan.schemas.execution.delivery_diagnostics import (
 )
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.storage.core.execution_source import (
-    FailedScientificExecutionSource,
+    UnitExecutionSource,
     read_execution_source,
 )
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import create_retained_store
-from artisan.storage.io.step_result_plan import StepUnitFailure
 from artisan.utils.hashing import canonical_json_bytes
 from artisan.utils.log_paths import failure_log_relative_path
-from artisan.utils.path import uri_join
 from artisan.visualization.inspect import _FAILURES_SCHEMA
 from artisan.visualization.retained_inspect import (
     _unit_ranges,
@@ -104,31 +109,30 @@ def _observed(identity: str) -> InvocationDiagnostic:
 def _diagnostic(
     delivery: DeliveryIdentity,
     *,
-    seal: str | None,
+    success: bool,
     invocations: tuple[InvocationDiagnostic, ...] = (),
     omitted: int = 0,
 ) -> DeliveryDiagnostics:
     return DeliveryDiagnostics(
         timestamp_start=datetime(2024, 1, 1, tzinfo=UTC),
         delivery=delivery,
-        seal_digest=seal,
-        outcome="success" if seal else "science",
+        outcome="success" if success else "science",
         cleanup="closed",
         duration_seconds=0.2,
         invocations=invocations,
         omitted_invocations=omitted,
-        phase=None if seal else "execute",
+        phase=None if success else "execute",
         call_path=(),
-        error=None if seal else "optional observed text",
+        error=None if success else "optional observed text",
     )
 
 
-def _accepted(committer: RetainedCommitter, tmp_path: Path) -> SealedDelivery:
+def _accepted(committer: RetainedCommitter, tmp_path: Path) -> StagedDelivery:
     results, admission, receipts = prepare_scientific(
         committer, external_case(tmp_path)
     )
-    committer.accept(receipts[0])
-    results.publish_step_result(admission.step_run_id)
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(results, admission)
     return receipts[0]
 
 
@@ -140,7 +144,7 @@ def test_missing_and_present_empty_scientific_commands_are_distinct(
     assert absent.status == "unavailable"
     assert absent.omitted_invocations is None
     publish_delivery_diagnostics(
-        _diagnostic(receipt.delivery, seal=receipt.seal_digest),
+        _diagnostic(receipt.delivery, success=True),
         delta_root=committer.delta_root,
         fs=committer.fs,
     )
@@ -156,16 +160,18 @@ def test_scientific_command_groups_keep_order_indices_and_omissions_without_payl
     receipt = _accepted(committer, tmp_path)
     diagnostic = _diagnostic(
         receipt.delivery,
-        seal=receipt.seal_digest,
+        success=True,
         invocations=(_observed("second"), _observed("first")),
         omitted=1,
     )
     publish_delivery_diagnostics(
         diagnostic, delta_root=committer.delta_root, fs=committer.fs
     )
-    with committer._read_snapshot() as read:
-        plan = read.verified_plan(receipt)
-    committer.fs.rm(uri_join(committer.files_root, plan.carriers[0].relative_path))
+    carriers = [
+        path for path in Path(committer.files_root).rglob("*") if path.is_file()
+    ]
+    assert len(carriers) == 1
+    carriers[0].unlink()
     result = retained_commands(committer, receipt.delivery.delivery_id)
     assert result.status == "partial"
     assert result.omitted_invocations == 1
@@ -179,12 +185,12 @@ def test_scientific_command_groups_keep_order_indices_and_omissions_without_payl
     ]
 
 
-@pytest.mark.parametrize("tamper", ["owner", "seal", "malformed"])
+@pytest.mark.parametrize("tamper", ["owner", "malformed"])
 def test_malformed_or_mismatched_scientific_observations_are_not_silently_absent(
     committer: RetainedCommitter, tmp_path: Path, tamper: str
 ) -> None:
     receipt = _accepted(committer, tmp_path)
-    diagnostic = _diagnostic(receipt.delivery, seal=receipt.seal_digest)
+    diagnostic = _diagnostic(receipt.delivery, success=True)
     publish_delivery_diagnostics(
         diagnostic, delta_root=committer.delta_root, fs=committer.fs
     )
@@ -193,12 +199,9 @@ def test_malformed_or_mismatched_scientific_observations_are_not_silently_absent
         encoded = b"{}"
     else:
         payload = diagnostic.model_dump(mode="json")
-        if tamper == "owner":
-            payload["delivery"] = DeliveryIdentity.new(
-                receipt.delivery.attempt
-            ).model_dump(mode="json")
-        else:
-            payload["seal_digest"] = "f" * 32
+        payload["delivery"] = DeliveryIdentity.new(receipt.delivery.attempt).model_dump(
+            mode="json"
+        )
         encoded = canonical_json_bytes(payload)
     committer.fs.pipe_file(path, encoded)
     with pytest.raises(StoreIntegrityError):
@@ -210,10 +213,11 @@ def test_whole_partial_failures_keep_required_identity_and_error(
 ) -> None:
     case = retained_case(tmp_path, kind="alias")
     source, admitted, receipts = prepare_scientific(committer, case, count=3)
-    committer.accept(receipts[0])
+    commit_receipt(committer, receipts[0])
     failed = DeliveryIdentity.new(admitted.assignments[1].attempt)
-    source.publish_step_result(
-        admitted.step_run_id,
+    publish_prepared_step(
+        source,
+        admitted,
         failures={
             1: StepUnitFailure(
                 error="required scientific failure", failed_delivery=failed
@@ -231,7 +235,9 @@ def test_whole_partial_failures_keep_required_identity_and_error(
     assert original["error"][0] == "required scientific failure"
     assert original["timestamp_start"][0] is original["log"][0] is None
     publish_delivery_diagnostics(
-        _diagnostic(failed, seal=None), delta_root=committer.delta_root, fs=committer.fs
+        _diagnostic(failed, success=False),
+        delta_root=committer.delta_root,
+        fs=committer.fs,
     )
     failures = retained_failures(committer, pipeline_run_id="synthetic-pipeline")
     assert failures.filter(pl.col("scope") == "unit").equals(unit)
@@ -246,9 +252,9 @@ def test_whole_partial_failures_keep_required_identity_and_error(
     current, selected, _ = prepare_scientific(
         committer, case, step_run_id="b" * 32, count=3
     )
-    hit = lookup_step_hit(current, selected.step_run_id, CachePolicy.STEP_COMPLETED)
+    hit = lookup_prepared_step_hit(current, selected, CachePolicy.STEP_COMPLETED)
     assert hit is not None
-    current.reuse(hit)
+    reuse_prepared_step(current, selected, hit)
     assert retained_failures(committer, pipeline_run_id="synthetic-pipeline").equals(
         failures
     )
@@ -269,7 +275,7 @@ def test_unknown_execution_and_empty_run_do_not_invent_observations(
         retained_failures(committer, pipeline_run_id="")
 
 
-@pytest.mark.parametrize("contradiction", ["success", "seal", "outcome", "cleanup"])
+@pytest.mark.parametrize("contradiction", ["success", "outcome", "cleanup"])
 def test_failed_source_rejects_contradictory_optional_outcomes_without_losing_authority(
     committer: RetainedCommitter, tmp_path: Path, contradiction: str
 ) -> None:
@@ -277,19 +283,16 @@ def test_failed_source_rejects_contradictory_optional_outcomes_without_losing_au
         committer, retained_case(tmp_path, kind="alias")
     )
     delivery = DeliveryIdentity.new(admitted.assignments[0].attempt)
-    results.publish_step_result(
-        admitted.step_run_id,
+    publish_prepared_step(
+        results,
+        admitted,
         failures={
             0: StepUnitFailure(error="required failure", failed_delivery=delivery)
         },
     )
-    diagnostic = _diagnostic(
-        delivery, seal="f" * 32 if contradiction == "success" else None
-    )
+    diagnostic = _diagnostic(delivery, success=contradiction == "success")
     payload = diagnostic.model_dump(mode="json")
-    if contradiction == "seal":
-        payload["seal_digest"] = "f" * 32
-    elif contradiction == "outcome":
+    if contradiction == "outcome":
         payload["outcome"] = "infrastructure"
     elif contradiction == "cleanup":
         payload["cleanup"] = "unknown"
@@ -303,8 +306,9 @@ def test_failed_source_rejects_contradictory_optional_outcomes_without_losing_au
     with pytest.raises(StoreIntegrityError, match="contradicts"):
         retained_failures(committer, pipeline_run_id="synthetic-pipeline")
     source = read_execution_source(committer, delivery.delivery_id)
-    assert isinstance(source, FailedScientificExecutionSource)
-    assert source.unit.error == "required failure"
+    assert isinstance(source, UnitExecutionSource)
+    assert source.is_failed
+    assert source.error == "required failure"
 
 
 def test_accepted_seal_may_have_later_infrastructure_diagnostics(
@@ -312,7 +316,7 @@ def test_accepted_seal_may_have_later_infrastructure_diagnostics(
 ) -> None:
     receipt = _accepted(committer, tmp_path)
     payload = _diagnostic(
-        receipt.delivery, seal=receipt.seal_digest, invocations=(_observed("child"),)
+        receipt.delivery, success=True, invocations=(_observed("child"),)
     ).model_dump(mode="json")
     payload.update(outcome="infrastructure", error="post-seal file cleanup failed")
     publish_delivery_diagnostics(

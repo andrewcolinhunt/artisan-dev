@@ -1,146 +1,74 @@
-"""Check the selected Modal SDK and assigned function compatibility."""
+"""Modal SDK compatibility, container image, and task identity checks."""
 
 from __future__ import annotations
 
+import os
 import re
-from pathlib import Path
 
-from artisan.modal.bindings import (
-    ModalFunctionRuntime,
-    ModalRuntimePayload,
-)
-from artisan.modal.volumes import ModalVolumeMount, validate_volume_mounts
+from packaging.specifiers import SpecifierSet
+from packaging.version import InvalidVersion, Version
 
-RUNTIME_ROOT = Path("/pkg")
+from artisan.modal.bindings import ModalRuntimePayload
+
+MODAL_SDK_SPEC = ">=1.3,<2"
+MODAL_SDK_SPECIFIER = SpecifierSet(MODAL_SDK_SPEC)
 _TASK_ID_PATTERN = re.compile(r"^ta-[A-Za-z0-9]+$")
-_FUNCTION_MISMATCH_PREFIX = (
-    "Modal function differs from its admitted image/resources or volume mounts"
-)
-_MAX_FUNCTION_MISMATCH_LENGTH = 512
-_FUNCTION_SCALAR_FIELDS = (
-    "image_id",
-    "milli_cpu",
-    "memory_mb",
-    "gpu_count",
-    "gpu_type",
-    "max_inputs",
-    "timeout_seconds",
-)
+
+
+def validate_modal_sdk_version(raw_version: object) -> str:
+    """Validate that a Modal SDK version string satisfies ``>=1.3,<2``."""
+    if not isinstance(raw_version, str) or not raw_version:
+        message = f"Modal SDK version must satisfy {MODAL_SDK_SPEC}"
+        raise ValueError(message)
+    try:
+        parsed = Version(raw_version)
+    except InvalidVersion as error:
+        message = (
+            f"Invalid Modal SDK version {raw_version!r}; requires {MODAL_SDK_SPEC}"
+        )
+        raise ValueError(message) from error
+    if not MODAL_SDK_SPECIFIER.contains(parsed):
+        message = (
+            f"Modal SDK version {raw_version!r} is unsupported; "
+            f"requires {MODAL_SDK_SPEC}"
+        )
+        raise ValueError(message)
+    return raw_version
 
 
 def capture_modal_runtime() -> ModalRuntimePayload:
-    """Read SDK version and import location without scanning its installed files."""
+    """Read the installed Modal SDK version and check it satisfies ``>=1.3,<2``."""
     import modal
 
-    if (
-        modal.__version__ != "1.4.1"
-        or Path(modal.__file__).resolve() != RUNTIME_ROOT / "modal/__init__.py"
-    ):
-        message = "Modal startup requires the qualified SDK version and runtime mount"
-        raise ValueError(message)
-    return ModalRuntimePayload(sdk_version="1.4.1")
+    return ModalRuntimePayload(
+        sdk_version=validate_modal_sdk_version(getattr(modal, "__version__", None))
+    )
 
 
 def verify_modal_runtime(expected: ModalRuntimePayload) -> None:
-    """Require the prepared SDK version and expected platform import location."""
-    if capture_modal_runtime() != expected:
-        message = "Modal SDK metadata differs from explicit preparation"
-        raise ValueError(message)
+    """Require both prepared metadata and active SDK to satisfy ``>=1.3,<2``."""
+    validate_modal_sdk_version(expected.sdk_version)
+    capture_modal_runtime()
 
 
-def capture_modal_function() -> ModalFunctionRuntime:
-    """Read the exact pinned SDK's assigned image/resources without trusting inputs.
-
-    This narrow internal SDK accessor is qualified with version 1.4.1 at the
-    platform runtime location. Callers verify that metadata before using it.
-    """
-    from modal._runtime.container_io_manager import _ContainerIOManager
-
-    manager = _ContainerIOManager._singleton
-    if manager is None:
-        message = "Modal function identity requires an active SDK worker"
-        raise ValueError(message)
-    definition = manager.function_def
-    mounts = validate_volume_mounts(
-        tuple(
-            ModalVolumeMount(
-                volume_id=mount.volume_id,
-                mount_path=Path(mount.mount_path),
-                read_only=mount.read_only,
-                allow_background_commits=mount.allow_background_commits,
-            )
-            for mount in definition.volume_mounts
+def verify_modal_image_id(expected_image_id: str) -> None:
+    """Verify the container's ``MODAL_IMAGE_ID`` matches the admitted image ID."""
+    actual = os.environ.get("MODAL_IMAGE_ID")
+    if actual != expected_image_id:
+        message = (
+            f"Modal container image {actual!r} differs from admitted image "
+            f"{expected_image_id!r}"
         )
-    )
-    return ModalFunctionRuntime(
-        image_id=definition.image_id,
-        milli_cpu=definition.resources.milli_cpu,
-        memory_mb=definition.resources.memory_mb,
-        gpu_count=definition.resources.gpu_config.count,
-        gpu_type=definition.resources.gpu_config.gpu_type,
-        max_inputs=definition.max_concurrent_inputs or 1,
-        timeout_seconds=definition.timeout_secs,
-        volumes=mounts,
-    )
-
-
-def _format_function_mismatch(
-    expected: ModalFunctionRuntime, actual: ModalFunctionRuntime
-) -> str:
-    diffs: list[str] = []
-    for field_name in _FUNCTION_SCALAR_FIELDS:
-        expected_value = getattr(expected, field_name)
-        actual_value = getattr(actual, field_name)
-        if expected_value != actual_value:
-            diffs.append(f"{field_name}({expected_value!r}->{actual_value!r})")
-    expected_mounts = expected.volumes
-    actual_mounts = actual.volumes
-    if expected_mounts != actual_mounts:
-        if len(expected_mounts) != len(actual_mounts):
-            diffs.append(f"volumes({len(expected_mounts)}->{len(actual_mounts)})")
-        else:
-            expected_summary = tuple(
-                (mount.volume_id, str(mount.mount_path)) for mount in expected_mounts
-            )
-            actual_summary = tuple(
-                (mount.volume_id, str(mount.mount_path)) for mount in actual_mounts
-            )
-            diffs.append(f"volumes({expected_summary!r}->{actual_summary!r})")
-    message = (
-        f"{_FUNCTION_MISMATCH_PREFIX}: {', '.join(diffs)}"
-        if diffs
-        else _FUNCTION_MISMATCH_PREFIX
-    )
-    if len(message) > _MAX_FUNCTION_MISMATCH_LENGTH:
-        return message[: _MAX_FUNCTION_MISMATCH_LENGTH - 3] + "..."
-    return message
-
-
-def verify_modal_function(expected: ModalFunctionRuntime) -> None:
-    """Reject a different image, allocation, concurrency or volume mounts."""
-    actual = capture_modal_function()
-    if actual != expected:
-        message = _format_function_mismatch(expected, actual)
         raise ValueError(message)
 
 
-def try_capture_modal_task_id(expected: ModalRuntimePayload) -> str | None:
-    """Read the active worker task_id from the qualified SDK singleton, or None.
+def try_capture_modal_task_id() -> str | None:
+    """Read the active worker task ID from ``MODAL_TASK_ID``, or return None.
 
-    Returns None when running outside an active Modal container, when runtime
-    verification fails, or when the reported task_id is missing or malformed so
-    diagnostic capture never disrupts a completed unit.
+    Returns None outside an active Modal container or when the reported task ID
+    is missing or malformed so diagnostic capture never disrupts a unit.
     """
-    try:
-        from modal._runtime.container_io_manager import _ContainerIOManager
-
-        manager = _ContainerIOManager._singleton
-        if manager is None:
-            return None
-        verify_modal_runtime(expected)
-        raw = getattr(manager, "task_id", None)
-    except Exception:
-        return None
+    raw = os.environ.get("MODAL_TASK_ID")
     if (
         isinstance(raw, str)
         and len(raw) <= 128

@@ -11,7 +11,8 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-from artisan.execution.environments._wheel_builder import wheel_builders_match
+from pydantic import ValidationError
+
 from artisan.execution.environments.cache_entries import (
     SIF_ENTRIES,
     new_entry,
@@ -22,11 +23,11 @@ from artisan.execution.environments.container_runtime import (
     DockerRuntime,
     file_digest,
 )
+from artisan.execution.environments.local_packages import source_matches
 from artisan.execution.environments.pixi import native_platform
 from artisan.execution.environments.preparation_lock import preparation_lock
 from artisan.execution.environments.prepared_oci import verify_oci_environment
 from artisan.execution.environments.source import read_environment_inputs
-from artisan.execution.environments.source_membership import source_matches
 from artisan.schemas.execution.container_environment import (
     OCIDerivation,
     PreparedOCIEnvironment,
@@ -126,7 +127,16 @@ def lookup_sif_environment(
 ) -> PreparedSIFEnvironment:
     """Find an exact derived SIF without conversion or image provisioning."""
     for binding in sorted(cache_root.glob(f"{SIF_ENTRIES}/*/binding.json")):
-        target = PreparedSIFEnvironment.model_validate_json(binding.read_bytes())
+        raw = binding.read_bytes()
+        try:
+            parsed = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            msg = f"Invalid JSON in SIF environment binding {binding}: {exc}"
+            raise ValueError(msg) from exc
+        try:
+            target = PreparedSIFEnvironment.model_validate(parsed)
+        except ValidationError:
+            continue
         if target.oci.digest == oci.digest:
             verify_sif_environment(target, apptainer=apptainer)
             return target
@@ -144,12 +154,20 @@ def lookup_sif_source_environment(
     inputs = read_environment_inputs(declaration, platform=native_platform())
     matches = []
     for binding in sorted(cache_root.glob(f"{SIF_ENTRIES}/*/binding.json")):
-        target = PreparedSIFEnvironment.model_validate_json(binding.read_bytes())
+        raw = binding.read_bytes()
+        try:
+            parsed = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            msg = f"Invalid JSON in SIF environment binding {binding}: {exc}"
+            raise ValueError(msg) from exc
+        try:
+            target = PreparedSIFEnvironment.model_validate(parsed)
+        except ValidationError:
+            continue
         source = target.oci.native.source
         if (
             target.oci.native.platform != native_platform()
             or source.name != declaration.name
-            or not wheel_builders_match(target.oci.native)
         ):
             continue
         if source_matches(inputs, source):

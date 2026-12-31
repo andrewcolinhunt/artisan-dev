@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from threading import Lock
 
@@ -26,7 +26,6 @@ from artisan.schemas.orchestration.step_lifecycle import (
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.step_result_plan import StepResultPlan
 from artisan.utils.configuration_secrets import safe_text
 
 _LOG = logging.getLogger(__name__)
@@ -138,8 +137,10 @@ class StepProgress:
     def settle(
         self,
         result: StepResult,
-        selected: tuple[str, StepResultPlan] | None,
         committer: RetainedCommitter,
+        *,
+        infrastructure_error: str | None = None,
+        failed_deliveries: Mapping[int, DeliveryIdentity] | None = None,
     ) -> None:
         if result.status not in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}:
             self.unrecorded_runner = None
@@ -153,11 +154,16 @@ class StepProgress:
                 step_error=cause.label() if cause else "Failure details unavailable",
                 pointer=pointer,
             )
-            if selected and result.failed_count:
+            if result.failed_count:
                 with suppress(Exception):
-                    source_run, plan = selected
                     failures = summarize_failures(
-                        plan, source_run, self.first_delivery, committer
+                        self.attempt,
+                        self.run_id,
+                        result.failed_count,
+                        infrastructure_error,
+                        self.first_delivery,
+                        committer,
+                        failed_deliveries=failed_deliveries,
                     )
         detail = ""
         if result.total_count:

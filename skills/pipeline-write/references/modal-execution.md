@@ -118,9 +118,9 @@ Validation runs locally before importing the Modal SDK or building images:
 `ModalRunner.resolve()` launches zero containers. It checks the local prepared
 image binding, hydrates `Cls.from_name(...)` for both `AssignmentWorker` and
 `CallbackWorker`, and checks `App.lookup(...).get_tags()` against the expected
-`artisan_image_id`. Inside the live container, the worker runs
-`verify_modal_function()` and `capture_worker_gpu()` (checking `nvidia-smi`
-hardware class, device count, and CUDA loader) before unpickling the assignment.
+`artisan_image_id`. Inside the live container, the worker checks `MODAL_IMAGE_ID`
+and runs `capture_worker_gpu()` (checking `nvidia-smi` hardware class and device
+count) before unpickling the assignment.
 
 ## Remote callbacks (`called_operations`, `callback_app_names`, `callback_max_containers`)
 
@@ -167,9 +167,9 @@ submission:
 
 ## Parallel multi-family preparation
 
-When preparing multiple tool-family apps, warm the shared worker and command
-witness base image serially first (for example, prepare the worker-only family
-before tool families), then fan out the remaining families in separate `spawn`
+When preparing multiple tool-family apps, warm the shared worker base image
+serially first (for example, prepare the worker-only family before tool
+families), then fan out the remaining families in separate `spawn`
 subprocesses with `max_tasks_per_child=1`. Fresh `spawn` workers isolate Modal's
 process-global SDK state and `MODAL_IMAGE_BUILDER_VERSION`.
 
@@ -208,7 +208,7 @@ def prepare_families(
     max_workers: int = 4,
 ) -> None:
     manifest = str(worker_manifest.resolve())
-    # Warm the shared worker/witness layers serially before parallel tool builds.
+    # Warm the shared worker layers serially before parallel tool builds.
     _prepare_family(manifest, base_family[0], environment_name, base_family[1])
     ctx = multiprocessing.get_context("spawn")
     with ProcessPoolExecutor(

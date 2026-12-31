@@ -39,16 +39,10 @@ Build operations, run them directly or in tracked pipelines, configure compute a
 
 ## Results
 
-- [Inspect Evidence Locally](inspecting-evidence.md) -- Find available queries
-  and inspect runs through Python or the CLI
 - [Debug a Recorded Execution](debugging-executions.md) -- Replay one unit and
   retain diagnostic evidence
-- [Export Complete Evidence](exporting-evidence.md) -- Save and verify complete
-  assessments and comparisons
 - [Export a Sanitized Inspection Store](exporting-publication-stores.md) -- Share
   scientific results with selected operational paths omitted
-- [Connect an MCP Client](connecting-mcp.md) -- Discover operations and inspect
-  runs and failure logs through the read-only MCP server
 - [Inspecting Provenance](inspecting-provenance.md) -- Query lineage and trace
   artifact history
 - [Exporting Results](exporting-results.md) -- Export accepted run outputs and materialize artifacts

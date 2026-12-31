@@ -48,9 +48,9 @@ failed and what action might help.
 
 Framework exceptions derived from `artisan.errors.ArtisanError` carry a stable
 `code` and an `ArtisanErrorEnvelope`. The envelope combines a readable message
-with available context such as the operation, an offending field, suggestions,
-and a `recovery_hint`. Automation can branch on the code rather than parse an
-error string. The hint suggests a next action; it does not retry or repair work.
+with available context such as the operation, an offending field, and
+suggestions. Automation can branch on the code rather than parse an error
+string.
 
 Store, artifact-integrity, persistence, lineage, and execution-contract errors
 use this hierarchy. Python callers can catch `ArtisanError` at an appropriate
@@ -59,7 +59,7 @@ boundary and inspect its `code` or serialize it with `to_dict()`. See
 current envelope definition.
 
 When a recorded failure carries an Artisan error, `inspect_failures()` exposes
-structured code, recovery hint, offending field, and suggestions alongside the error and
+structured code, offending field, and suggestions alongside the error and
 log location. An ordinary exception such as `ValueError` may have no envelope;
 its structured columns are then null, while its error text remains available.
 Not every result object carries an envelope.
@@ -259,18 +259,18 @@ confirm cleanup locally and on a remote provider.
 
 ## Crash recovery
 
-When a controller stops after workers finish sealing results in staging,
-`PipelineManager.resume()` verifies and adopts valid seals for an interrupted
-non-cancelled step (when this process holds the OS writer lock), publishes the
-step if every unit settles, and closes strictly queued downstream `pending`
-steps as `skipped` (`skip_reason="controller_interrupted"`). If any unit still
-lacks a seal, `resume()` keeps the seals it adopted and blocks until you confirm
-worker termination and run `artisan store abandon-step`. Creating a new pipeline
-never adopts orphan staging, a cancelled step or unit never adopts an unclaimed
-late seal, and `artisan store repair` only finishes results the controller
-already selected before the interruption. Incomplete evidence stays in place;
-damaged seals, damaged referenced inputs, duplicate seals, or unresolved
-ownership prevent unsafe continuation.
+When a controller stops after workers finish staging `done.json` results,
+`PipelineManager.resume()` validates and adopts completed `done.json` markers
+for the same pipeline's interrupted non-cancelled step (when this process holds
+the OS writer lock), publishes the step if every unit settles, and closes
+strictly queued downstream `pending` steps as `skipped`
+(`skip_reason="controller_interrupted"`). If any unit still lacks `done.json`,
+`resume()` keeps the units it adopted and blocks until you confirm worker
+termination and run `artisan store abandon-step`. Creating a new pipeline never
+adopts orphan staging, a cancelled step skips adoption, and damaged `done.json`
+or staged Parquet files fail closed with `StoreIntegrityError`. Use
+`artisan store gc` to sweep orphaned rows and unreferenced carrier files left
+behind by interrupted commits.
 
 Confirm that the old orchestrator has stopped before reopening its roots. See
 [Crash recovery](storage-and-delta-lake.md#storage-crash-recovery) for the independent

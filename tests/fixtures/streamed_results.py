@@ -17,13 +17,14 @@ from artisan.schemas.execution.assignment import (
     AssignmentAttempt,
     AssignmentIdentity,
     DeliveryIdentity,
-    SealedDelivery,
+    StagedDelivery,
     SuccessfulDelivery,
 )
+from artisan.schemas.execution.store_snapshot import StoreSnapshot
 from artisan.schemas.execution.store_view import StoreView
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.schemas.provenance.projection import BoundaryProjection
-from artisan.storage.io.admission import publish_reference_admission
+from artisan.storage.io.admission import stage_reference_inputs
 from artisan.storage.io.bounded_io import BATCH_BYTES
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.streamed_seal import StreamedResultWriter, stage_streamed_result
@@ -85,10 +86,15 @@ class StreamedCase:
         *,
         fs: AbstractFileSystem,
         max_bytes: int = BATCH_BYTES,
-    ) -> SealedDelivery:
+        pipeline_run_id: str = "synthetic-pipeline",
+        step_number: int = 7,
+    ) -> StagedDelivery:
         with TemporaryDirectory() as scratch:
             occurrences = StreamedOccurrences(
-                self.boundary, self.outputs, invocation_id="work", step_number=7
+                self.boundary,
+                self.outputs,
+                invocation_id="work",
+                step_number=step_number,
             )
             writer = StreamedResultWriter(
                 occurrences, Path(scratch), max_bytes=max_bytes
@@ -102,19 +108,28 @@ class StreamedCase:
                 read_beyond_inputs=False,
             )
             return stage_streamed_result(
-                staging_root, completion, writer.finish(), fs=fs
+                staging_root,
+                completion,
+                writer.finish(),
+                pipeline_run_id=pipeline_run_id,
+                step_number=step_number,
+                fs=fs,
             )
 
-    def admit(self, committer: RetainedCommitter) -> None:
+    def admit(
+        self,
+        committer: RetainedCommitter,
+        *,
+        pipeline_run_id: str = "synthetic-pipeline",
+        step_number: int = 7,
+    ) -> None:
         attempt = self.attempt()
-        reference = publish_reference_admission(
+        stage_reference_inputs(
             attempt,
             self.recipe,
             self.boundary,
-            step_number=7,
-            delta_root=committer.delta_root,
-            fs=committer.fs,
-            verify_stored=lambda _: None,
-            view=StoreView(sequence=0, digest="0" * 32),
+            StoreView(snapshot=StoreSnapshot(tables=())),
+            pipeline_run_id=pipeline_run_id,
+            step_number=step_number,
+            admissions_root=f"{committer.delta_root}/staging/admissions",
         )
-        committer.journal.admit(attempt, admission_digest=reference.record_digest)

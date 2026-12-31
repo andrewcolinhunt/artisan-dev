@@ -164,17 +164,14 @@ def test_input_and_frozen_context_semantics_invalidate_keys(
 def test_producers_of_equal_inputs_do_not_change_the_key(tmp_path: Path) -> None:
     recipe = retained_case(tmp_path, kind="alias").recipe
     selected = AcceptedOccurrence(
-        delivery_id="e" * 32,
-        seal_digest="f" * 32,
+        unit_id="e" * 32,
         accepted_by=AssignmentIdentity(step_run_id="9" * 32, unit_index=0),
         address=OccurrenceAddress(invocation_id="producer", role="data", index=0),
     )
     inputs = [
         _inputs("first"),
         _inputs("second", producer=selected),
-        _inputs(
-            "third", producer=selected.model_copy(update={"delivery_id": "a" * 32})
-        ),
+        _inputs("third", producer=selected.model_copy(update={"unit_id": "a" * 32})),
         _inputs(
             "fourth",
             producer=selected.model_copy(

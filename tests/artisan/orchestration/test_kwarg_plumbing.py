@@ -15,6 +15,7 @@ from artisan.composites.examples import GenerateAndScore
 from artisan.execution import CalledOperation
 from artisan.operations.examples import DataGenerator
 from artisan.orchestration import PipelineManager
+from artisan.schemas.composites.plan import ExecutionRecipe
 from artisan.schemas.enums import CachePolicy, FailurePolicy, GroupByStrategy
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 
@@ -108,6 +109,7 @@ def test_submission_freezes_overrides_for_actual_admission(tmp_path: Path) -> No
         assert options["resources"]["cpus"] == 3
         assert options["execution"]["units_per_worker"] == 2
         assert options["cache_policy"] == CachePolicy.STEP_COMPLETED.value
-        admission = pipeline_tracker(pipeline).read_admission(result.step_run_id)
-        assert json.loads(admission.recipe.params_json)["count"] == 1
-        assert admission.recipe.definition.name == DataGenerator.name
+        assert state.recipe_json is not None
+        recipe = ExecutionRecipe.model_validate_json(state.recipe_json)
+        assert json.loads(recipe.params_json)["count"] == 1
+        assert recipe.definition.name == DataGenerator.name

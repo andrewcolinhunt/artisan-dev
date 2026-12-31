@@ -92,12 +92,14 @@ contract errors early, and coding agents using Artisan's portable skills can
 author and test reusable data types, tool integrations, and pipelines instead
 of disposable glue code.
 
-For persisted runs, `artisan inspect`, `artisan guide`, the Python inspection
-API, and the optional read-only MCP server expose bounded, schema-checked
-queries over run status, failures, accepted outputs, and lineage. These
-interfaces keep execution status, accepted outputs, and user-defined quality
-criteria separate, and treat stored logs and free text as data rather than
-instructions. See [Inspect Evidence Locally](../how-to-guides/inspecting-evidence.md).
+For persisted runs, the `artisan` CLI (`runs`, `status`, `failures`, `reuse`,
+`provenance`, `op`, and `skills` with `--json`) and direct Python/Polars readers
+(`artisan.visualization`, `artisan.orchestration`, and `artisan.provenance`)
+expose run status, failures, accepted outputs, exact unrounded metrics, and
+lineage without scraping logs or reconstructing directory layouts. These
+interfaces keep execution status, accepted membership, and scientific analysis
+separate. See
+[Inspect Pipeline Results and Provenance](../how-to-guides/inspecting-provenance.md).
 
 ---
 
@@ -125,6 +127,30 @@ Because Artisan separates tool execution from pipeline persistence, an
 adaptive agent loop does not have to commit a pipeline step on every turn. It
 can call Artisan evaluators directly from Python or run a bounded search under
 one outer step, then store and scale the results worth keeping.
+
+---
+
+## Threat Model and Non-Goals
+
+Artisan assumes a trusted user and a capable coding agent running on their own
+workstation, HPC allocation, or cloud account. Framework complexity stays
+proportional to real scientific and operational failures:
+
+- **Guard against real failures, not tampering:** Defend against accidental
+  scientific bugs (contract mismatches, misaligned batches, scrambled lineage,
+  stale cache reuse), process crashes, out-of-memory kills, orphaned child or
+  GPU processes, and accidental credential leaks in persisted records. Artisan
+  does not attempt tamper-proofing or zero-trust defenses against hostile local
+  disks, mutating host binaries, or adversarial prompt-injection bots.
+- **Standard tooling over bespoke infrastructure:** Use Pixi, PEP 517
+  packaging, Docker, Apptainer, Modal, Delta Lake, and Polars through their
+  documented public interfaces rather than custom binary wrappers or private
+  SDK internals.
+- **Design for capable coding agents:** Coding agents using Artisan have
+  Python, Polars, and shell access. Artisan provides direct Python and Polars
+  readers, an ergonomic CLI (`--json`), clear Python and Pydantic exceptions,
+  and concise Markdown skills rather than fixed RPC envelopes, custom
+  byte-budget pagination, error-stripping boundaries, or bespoke analysis DSLs.
 
 ---
 
@@ -165,5 +191,5 @@ Account for these current boundaries when deciding where Artisan fits:
   that a method is scientifically valid, and it does not automatically capture
   why a researcher chose a hypothesis or threshold; authored notes and
   interpretations stay outside the execution record.
-- **Read-only inspection:** The inspection CLI, Python API, and MCP server
-  read recorded evidence. They do not launch, monitor, or cancel runs.
+- **Read-only inspection:** The CLI and Python inspection readers query
+  recorded evidence without scheduling or modifying pipeline runs.

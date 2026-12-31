@@ -72,12 +72,12 @@ def test_flag_op_runs_as_subprocess_in_pipeline(pipeline_env: dict[str, str]):
     assert set(edges["source_artifact_id"].to_list()) == source_ids
 
     from artisan.execution.recording.delivery_diagnostics import (
-        read_delivery_diagnostics,
+        read_unit_diagnostics,
     )
     from artisan.orchestration.engine.retained_execution_query import (
         read_retained_execution_membership,
     )
-    from artisan.storage.core.execution_source import ScientificExecutionSource
+    from artisan.storage.core.execution_source import UnitExecutionSource
 
     selected = [
         member.source
@@ -88,13 +88,12 @@ def test_flag_op_runs_as_subprocess_in_pipeline(pipeline_env: dict[str, str]):
     ]
     assert len(selected) == 2
     for source in selected:
-        assert isinstance(source, ScientificExecutionSource)
-        receipt = source.plan.receipt
-        observed = read_delivery_diagnostics(
-            receipt.delivery,
+        assert isinstance(source, UnitExecutionSource)
+        observed = read_unit_diagnostics(
+            source.unit_id,
+            source.assignment.assignment_id,
             delta_root=pipeline.config.delta_root,
             fs=pipeline.config.storage.filesystem(),
-            expected_seal_digest=receipt.seal_digest,
         )
         assert observed is not None
         assert observed.cleanup == "closed"
@@ -127,12 +126,12 @@ def test_flag_op_stderr_captured_in_delivery_diagnostics(
     from pathlib import Path
 
     from artisan.execution.recording.delivery_diagnostics import (
-        read_delivery_diagnostics,
+        read_unit_diagnostics,
     )
     from artisan.orchestration.engine.retained_execution_query import (
         read_retained_execution_membership,
     )
-    from artisan.storage.core.execution_source import ScientificExecutionSource
+    from artisan.storage.core.execution_source import UnitExecutionSource
 
     monkeypatch.setenv(
         "PYTHONPATH",
@@ -170,13 +169,12 @@ def test_flag_op_stderr_captured_in_delivery_diagnostics(
     ]
     assert len(selected) == 1
     source = selected[0]
-    assert isinstance(source, ScientificExecutionSource)
-    receipt = source.plan.receipt
-    observed = read_delivery_diagnostics(
-        receipt.delivery,
+    assert isinstance(source, UnitExecutionSource)
+    observed = read_unit_diagnostics(
+        source.unit_id,
+        source.assignment.assignment_id,
         delta_root=pipeline.config.delta_root,
         fs=pipeline.config.storage.filesystem(),
-        expected_seal_digest=receipt.seal_digest,
     )
     assert observed is not None
     assert observed.cleanup == "closed"

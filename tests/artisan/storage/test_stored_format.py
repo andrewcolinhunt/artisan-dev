@@ -5,8 +5,8 @@ from __future__ import annotations
 from fixtures.stored_format import STORED_MODELS, stored_format_digest, stored_tables
 from pydantic import BaseModel, Field, create_model
 
+from artisan.schemas.execution.retained_result import UnitDoneMarker
 from artisan.storage.core.store_format import STORE_FORMAT_DIGEST
-from artisan.storage.io.retained_plan import RetainedCommitPlan
 
 
 def test_stored_format_matches_its_recorded_digest() -> None:
@@ -20,9 +20,9 @@ def test_stored_format_matches_its_recorded_digest() -> None:
 
 def test_digest_covers_each_model_field_and_table_column() -> None:
     changed = create_model(
-        "RetainedCommitPlan", __base__=RetainedCommitPlan, extra_field=(int, 0)
+        "UnitDoneMarker", __base__=UnitDoneMarker, extra_field=(int, 0)
     )
-    models = [changed if item is RetainedCommitPlan else item for item in STORED_MODELS]
+    models = [changed if item is UnitDoneMarker else item for item in STORED_MODELS]
     assert stored_format_digest(models) != stored_format_digest()
 
     tables = stored_tables()

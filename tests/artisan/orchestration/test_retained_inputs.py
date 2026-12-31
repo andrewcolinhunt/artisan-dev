@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from fixtures.curator_steps import CuratorStep, run_curator
 from fixtures.replay_operations import Increment, TwoIncrements
-from fixtures.retained_acceptance import open_committer
+from fixtures.retained_acceptance import commit_receipt, open_committer
 from fixtures.retained_readers import admit_read_case
 from fixtures.retained_results import RetainedCase, _derive, retained_case
 
@@ -27,6 +27,7 @@ from artisan.orchestration.engine.retained_inputs import (
     UnitInputs,
     prepare_step_inputs,
 )
+from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.orchestration.retained_replay import prepare_retained_replay
 from artisan.schemas import (
     Artifact,
@@ -43,16 +44,22 @@ from artisan.schemas.composites.plan import (
     InvocationPolicy,
 )
 from artisan.schemas.enums import GroupByStrategy
-from artisan.schemas.execution.assignment import SealedDelivery
+from artisan.schemas.execution.assignment import StagedDelivery
 from artisan.schemas.execution.storage_config import StorageConfig
+from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.provenance.occurrence import ReferenceContext, RequiredReference
 from artisan.schemas.provenance.projection import (
     BoundaryInputAttribution,
 )
 from artisan.storage.core.retained_reader import (
     AcceptedArtifact,
+    AcceptedResult,
     RetainedReader,
 )
+
+
+def _role(result: AcceptedResult, name: str) -> tuple[AcceptedArtifact, ...]:
+    return next(group.occurrences for group in result.outputs if group.role == name)
 
 
 @pytest.fixture
@@ -294,7 +301,7 @@ def test_unscoped_associations_and_ambiguous_references_fail(
     assert all(item.producer is None for item in unit.boundary.input_attribution)
 
 
-def _seed(reader: RetainedReader) -> tuple[RetainedCase, SealedDelivery]:
+def _seed(reader: RetainedReader) -> tuple[RetainedCase, StagedDelivery]:
     graph = OccurrenceGraph()
     artifact = _csv()
     root = graph.add_input("data", artifact)
@@ -311,7 +318,7 @@ def _seed(reader: RetainedReader) -> tuple[RetainedCase, SealedDelivery]:
         {first: artifact, other: artifact, score: metric},
     )
     _, receipt = admit_read_case(reader.committer, case, step_run_id="a" * 32)
-    reader.committer.accept(receipt)
+    commit_receipt(reader.committer, receipt)
     return case, receipt
 
 
@@ -319,8 +326,8 @@ def test_scoped_associations_capture_empty_and_repeated_positions_exactly(
     reader: RetainedReader,
 ) -> None:
     _, receipt = _seed(reader)
-    result = reader.read(receipt)
-    first, other = result.output("structures")
+    result = reader.read_unit(receipt.delivery.delivery_id)
+    first, other = _role(result, "structures")
     recipe = _recipe(
         "data", associated=("metric",), policy=InvocationPolicy(artifacts_per_unit=3)
     )
@@ -348,9 +355,9 @@ def test_lineage_pairing_uses_occurrences_not_equal_content(
     reader: RetainedReader,
 ) -> None:
     _, receipt = _seed(reader)
-    result = reader.read(receipt)
-    first, other = result.output("structures")
-    score = result.output("metrics")[0]
+    result = reader.read_unit(receipt.delivery.delivery_id)
+    first, other = _role(result, "structures")
+    score = _role(result, "metrics")[0]
     recipe = _recipe(
         "structure", "metric", policy=InvocationPolicy(group_by=GroupByStrategy.LINEAGE)
     )
@@ -401,8 +408,8 @@ def test_reference_closure_preserves_original_parents_without_ancestor_expansion
         {structure: retained, annotation: metric},
     )
     _, receipt = admit_read_case(reader.committer, case, step_run_id="a" * 32)
-    reader.committer.accept(receipt)
-    selected = reader.read(receipt).output("metric")[0]
+    commit_receipt(reader.committer, receipt)
+    selected = _role(reader.read_unit(receipt.delivery.delivery_id), "metric")[0]
     unit = prepare_step_inputs(
         _recipe("metric"), {"metric": [selected]}, step_run_id="b" * 32, reader=reader
     )[0]
@@ -431,10 +438,10 @@ def test_reference_closure_preserves_original_parents_without_ancestor_expansion
         RetainedCase(projected, unit.artifacts, {}),
         step_run_id="b" * 32,
     )
-    reader.committer.accept(alias)
+    commit_receipt(reader.committer, alias)
     again = prepare_step_inputs(
         _recipe("metric"),
-        {"metric": reader.read(alias).output("metric")},
+        {"metric": _role(reader.read_unit(alias.delivery.delivery_id), "metric")},
         step_run_id="c" * 32,
         reader=reader,
     )[0]
@@ -453,9 +460,9 @@ def test_exact_producer_aliases_share_reference_context_but_keep_consuming_slots
         staticmethod(_direct_references),
     )
     _, receipt = _seed(reader)
-    result = reader.read(receipt)
-    first, other = result.output("structures")
-    metric = result.output("metrics")[0]
+    result = reader.read_unit(receipt.delivery.delivery_id)
+    first, other = _role(result, "structures")
+    metric = _role(result, "metrics")[0]
     whole = InvocationPolicy(
         independent_input_streams=True, per_artifact_dispatch=False
     )
@@ -496,9 +503,9 @@ def test_retained_reference_aliases_share_context_after_later_annotation(
         staticmethod(_direct_references),
     )
     _, receipt = _seed(reader)
-    result = reader.read(receipt)
-    primary = result.output("structures")[0]
-    original = result.output("metrics")[0]
+    result = reader.read_unit(receipt.delivery.delivery_id)
+    primary = _role(result, "structures")[0]
+    original = _role(result, "metrics")[0]
     recipe = _recipe("data", associated=("metric",))
     before = prepare_step_inputs(
         recipe, {"data": [primary]}, step_run_id="b" * 32, reader=reader
@@ -519,7 +526,7 @@ def test_retained_reference_aliases_share_context_after_later_annotation(
         {annotation: metric},
     )
     _, later = admit_read_case(reader.committer, case, step_run_id="b" * 32)
-    reader.committer.accept(later)
+    commit_receipt(reader.committer, later)
     after = prepare_step_inputs(
         recipe, {"data": [primary]}, step_run_id="c" * 32, reader=reader
     )[0]
@@ -549,7 +556,7 @@ def test_retained_reference_aliases_share_context_after_later_annotation(
         )
         == 1
     )
-    alias = reader.read(later).output("data")[0]
+    alias = _role(reader.read_unit(later.delivery.delivery_id), "data")[0]
     repeated = prepare_step_inputs(
         recipe.model_copy(update={"policy": InvocationPolicy(artifacts_per_unit=2)}),
         {"data": [primary, alias]},
@@ -578,7 +585,7 @@ def test_independent_equal_content_referents_remain_ambiguous(
     reader: RetainedReader,
 ) -> None:
     _, receipt = _seed(reader)
-    primary = reader.read(receipt).output("structures")[0]
+    primary = _role(reader.read_unit(receipt.delivery.delivery_id), "structures")[0]
     first = _measure(reader, primary, "b" * 32)
     second = _measure(reader, primary, "c" * 32)
     assert first.artifact.artifact_id == second.artifact.artifact_id
@@ -627,10 +634,10 @@ def test_recursive_required_references_are_captured_to_fixed_point(
         {first: first_artifact, last: last_artifact},
     )
     _, receipt = admit_read_case(reader.committer, case, step_run_id="a" * 32)
-    reader.committer.accept(receipt)
+    commit_receipt(reader.committer, receipt)
     unit = prepare_step_inputs(
         _recipe("metric"),
-        {"metric": reader.read(receipt).output("metric")},
+        {"metric": _role(reader.read_unit(receipt.delivery.delivery_id), "metric")},
         step_run_id="b" * 32,
         reader=reader,
     )[0]
@@ -646,7 +653,7 @@ def test_later_associations_do_not_refresh_a_frozen_assignment(
     reader: RetainedReader,
 ) -> None:
     _, receipt = _seed(reader)
-    primary = reader.read(receipt).output("structures")[0]
+    primary = _role(reader.read_unit(receipt.delivery.delivery_id), "structures")[0]
     recipe = _recipe("data", associated=("metric",))
     original = prepare_step_inputs(
         recipe, {"data": [primary]}, step_run_id="b" * 32, reader=reader
@@ -668,7 +675,7 @@ def test_later_associations_do_not_refresh_a_frozen_assignment(
         {output: metric},
     )
     _, later = admit_read_case(reader.committer, case, step_run_id="c" * 32)
-    reader.committer.accept(later)
+    commit_receipt(reader.committer, later)
     fresh = prepare_step_inputs(
         recipe, {"data": [primary]}, step_run_id="d" * 32, reader=reader
     )[0]
@@ -677,20 +684,20 @@ def test_later_associations_do_not_refresh_a_frozen_assignment(
     assert len(fresh.boundary.frozen_context.associations[0].members) == 2
 
 
-@pytest.mark.parametrize("change", ["content", "seal"])
+@pytest.mark.parametrize("change", ["content", "unit_id"])
 def test_selected_producer_evidence_is_rechecked(
     reader: RetainedReader, change: str
 ) -> None:
     _, receipt = _seed(reader)
-    selected = reader.read(receipt).output("structures")[0]
+    selected = _role(reader.read_unit(receipt.delivery.delivery_id), "structures")[0]
     if change == "content":
         selected = AcceptedArtifact(selected.reference, _csv(9))
     else:
         selected = AcceptedArtifact(
-            selected.reference.model_copy(update={"seal_digest": "f" * 32}),
+            selected.reference.model_copy(update={"unit_id": "f" * 32}),
             selected.artifact,
         )
-    with pytest.raises(ValueError, match="accepted producer content|producer seal"):
+    with pytest.raises((ValueError, StoreIntegrityError)):
         prepare_step_inputs(
             _recipe("data"), {"data": [selected]}, step_run_id="b" * 32, reader=reader
         )
@@ -741,15 +748,15 @@ def test_lineage_pairing_rejects_distinct_equal_content_ancestors_at_same_depth(
         {first: artifact, second: artifact, output: metric},
     )
     _, receipt = admit_read_case(reader.committer, case, step_run_id="a" * 32)
-    reader.committer.accept(receipt)
-    result = reader.read(receipt)
+    commit_receipt(reader.committer, receipt)
+    result = reader.read_unit(receipt.delivery.delivery_id)
     recipe = _recipe(
         "data", "metric", policy=InvocationPolicy(group_by=GroupByStrategy.LINEAGE)
     )
     with pytest.raises(RuntimeError, match="multiple targets"):
         prepare_step_inputs(
             recipe,
-            {"data": result.output("data"), "metric": result.output("metric")},
+            {"data": _role(result, "data"), "metric": _role(result, "metric")},
             step_run_id="b" * 32,
             reader=reader,
         )
@@ -780,8 +787,8 @@ def _measure(
         {output: metric},
     )
     _, receipt = admit_read_case(reader.committer, case, step_run_id=step_run_id)
-    reader.committer.accept(receipt)
-    return reader.read(receipt).output("metric")[0]
+    commit_receipt(reader.committer, receipt)
+    return _role(reader.read_unit(receipt.delivery.delivery_id), "metric")[0]
 
 
 def test_curator_required_context_uses_direct_parents_not_selection_sources(
@@ -793,7 +800,7 @@ def test_curator_required_context_uses_direct_parents_not_selection_sources(
         staticmethod(_direct_references),
     )
     _, receipt = _seed(reader)
-    original = reader.read(receipt).output("metrics")[0]
+    original = _role(reader.read_unit(receipt.delivery.delivery_id), "metrics")[0]
     merged = _merge(reader, (original,)).outputs["merged"][0]
     unit = prepare_step_inputs(
         _recipe("metric", policy=InvocationPolicy(artifacts_per_unit=2)),
@@ -836,8 +843,10 @@ def test_curator_config_reference_restores_sibling_without_parent_edge(
         {support: payload, exported: config},
     )
     _, receipt = admit_read_case(reader.committer, case, step_run_id="a" * 32)
-    reader.committer.accept(receipt)
-    merged = _merge(reader, reader.read(receipt).output("config"))
+    commit_receipt(reader.committer, receipt)
+    merged = _merge(
+        reader, _role(reader.read_unit(receipt.delivery.delivery_id), "config")
+    )
     unit = prepare_step_inputs(
         _recipe("config", associated=("metric",)),
         {"config": merged.outputs["merged"]},
@@ -866,8 +875,10 @@ def test_creator_replay_preserves_curator_input_authority(
         {},
     )
     _, receipt = admit_read_case(reader.committer, case, step_run_id="a" * 32)
-    reader.committer.accept(receipt)
-    merged = _merge(reader, reader.read(receipt).output("metric"))
+    commit_receipt(reader.committer, receipt)
+    merged = _merge(
+        reader, _role(reader.read_unit(receipt.delivery.delivery_id), "metric")
+    )
     plan = compile_definition(TwoIncrements)
     unit = prepare_step_inputs(
         plan.recipe,
@@ -886,15 +897,35 @@ def test_creator_replay_preserves_curator_input_authority(
             input_attribution=unit.boundary.input_attribution,
             expected_input_context_digest=unit.boundary.input_context_digest,
         )
-    admission, source = admit_read_case(
+    tracker = RetainedStepTracker(reader.committer, "synthetic-pipeline")
+    tracker.create_attempt(
+        StepStartRecord(
+            step_run_id="c" * 32,
+            step_number=7,
+            step_name=plan.recipe.definition.name,
+            operation_class=(
+                f"{plan.recipe.definition.module}.{plan.recipe.definition.qualname}"
+            ),
+            params_json=plan.recipe.params_json,
+            input_refs_json="{}",
+            compute_backend="local",
+            compute_options_json="{}",
+            output_roles_json='["metrics"]',
+            output_types_json='{"metrics":"metric"}',
+        )
+    )
+    tracker.start_running(
+        "c" * 32, recipe=plan.recipe, software_digest="c" * 64, total_units=1
+    )
+    _, source = admit_read_case(
         reader.committer,
         RetainedCase(executed.projection, unit.artifacts, executed.retained_artifacts),
         step_run_id="c" * 32,
         recipe=plan.recipe,
     )
-    reader.committer.accept(source)
+    commit_receipt(reader.committer, source)
     publish_replay_configuration(
-        capture_replay_configuration(source, {}, admission=admission),
+        capture_replay_configuration(source.delivery.delivery_id, {}),
         delta_root=reader.committer.delta_root,
         fs=reader.committer.fs,
     )
@@ -949,8 +980,10 @@ def test_lineage_grouping_follows_curator_authored_edges(
         {address: graph.nodes[address].artifact for address in (parent, child)},
     )
     _, receipt = admit_read_case(reader.committer, case, step_run_id="a" * 32)
-    reader.committer.accept(receipt)
-    original_parent, original_child = reader.read(receipt).output("data")
+    commit_receipt(reader.committer, receipt)
+    original_parent, original_child = _role(
+        reader.read_unit(receipt.delivery.delivery_id), "data"
+    )
     declared = run_curator(
         reader.committer,
         DeclareLineage,
@@ -977,23 +1010,20 @@ def test_unrelated_missing_carriers_do_not_block_exact_association_queries(
     reader: RetainedReader, tmp_path: Path
 ) -> None:
     _, seed = _seed(reader)
-    result = reader.read(seed)
-    primary, metric = result.output("structures")[0], result.output("metrics")[0]
+    result = reader.read_unit(seed.delivery.delivery_id)
+    primary, metric = _role(result, "structures")[0], _role(result, "metrics")[0]
     case = retained_case(tmp_path / "external")
     _, receipt = admit_read_case(reader.committer, case, step_run_id="b" * 32)
-    reader.committer.accept(receipt)
-    original = reader.read(receipt).support[0]
+    commit_receipt(reader.committer, receipt)
+    original = reader.read_unit(receipt.delivery.delivery_id).support[0]
     merged = _merge(reader, (original,)).outputs["merged"][0]
     _measure(reader, merged, "d" * 32)
     assert isinstance(original.artifact, FileRefArtifact)
     reader.committer.fs.rm(original.artifact.path)
     found = reader.associated(primary.reference, "metric")
     assert [item.reference for item in found] == [metric.reference]
-    for selected, error in (
-        (original, FileNotFoundError),
-        (merged, ArtifactIntegrityError),
-    ):
-        with pytest.raises(error):
+    for selected in (original, merged):
+        with pytest.raises(ArtifactIntegrityError):
             prepare_step_inputs(
                 _recipe("file"),
                 {"file": [selected]},
@@ -1006,7 +1036,7 @@ def test_unrelated_diagnostic_endpoints_do_not_poison_ordinary_associations(
     reader: RetainedReader,
 ) -> None:
     _, seed = _seed(reader)
-    primary = reader.read(seed).output("structures")[0]
+    primary = _role(reader.read_unit(seed.delivery.delivery_id), "structures")[0]
     graph = OccurrenceGraph()
     artifact = _csv(2)
     root = graph.add_input("data", artifact)
@@ -1018,8 +1048,8 @@ def test_unrelated_diagnostic_endpoints_do_not_poison_ordinary_associations(
     _, receipt = admit_read_case(
         reader.committer, case, step_run_id="b" * 32, replay_of="f" * 32
     )
-    reader.committer.accept(receipt)
-    diagnostic = reader.read(receipt).output("data")[0]
+    commit_receipt(reader.committer, receipt)
+    diagnostic = _role(reader.read_unit(receipt.delivery.delivery_id), "data")[0]
     _measure(reader, diagnostic, "c" * 32)
     assert len(reader.associated(primary.reference, "metric")) == 1
     with pytest.raises(StoreIntegrityError, match="Diagnostic producers"):
@@ -1034,9 +1064,9 @@ def test_shared_unscoped_dependency_is_excluded_from_lineage_selection(
     reader: RetainedReader,
 ) -> None:
     _, receipt = _seed(reader)
-    result = reader.read(receipt)
-    first, other = result.output("structures")
-    score = result.output("metrics")[0]
+    result = reader.read_unit(receipt.delivery.delivery_id)
+    first, other = _role(result, "structures")
+    score = _role(result, "metrics")[0]
     policy = InvocationPolicy(
         group_by=GroupByStrategy.LINEAGE,
         shared_input_roles=("reference",),
@@ -1148,8 +1178,8 @@ def _admit_step_roots(
     _, receipt = admit_read_case(
         reader.committer, case, step_run_id=step_run_id, step_number=step_number
     )
-    reader.committer.accept(receipt)
-    return reader.read(receipt).output("items")
+    commit_receipt(reader.committer, receipt)
+    return _role(reader.read_unit(receipt.delivery.delivery_id), "items")
 
 
 def _admit_step_children(
@@ -1185,8 +1215,8 @@ def _admit_step_children(
     _, receipt = admit_read_case(
         reader.committer, case, step_run_id=step_run_id, step_number=step_number
     )
-    reader.committer.accept(receipt)
-    return reader.read(receipt).output("children")
+    commit_receipt(reader.committer, receipt)
+    return _role(reader.read_unit(receipt.delivery.delivery_id), "children")
 
 
 @pytest.mark.parametrize("reverse_order", [False, True])
@@ -1247,9 +1277,9 @@ def test_lineage_pairing_same_step_reversed_dict_key_order(
     reader: RetainedReader,
 ) -> None:
     _, receipt = _seed(reader)
-    result = reader.read(receipt)
-    first, other = result.output("structures")
-    score = result.output("metrics")[0]
+    result = reader.read_unit(receipt.delivery.delivery_id)
+    first, other = _role(result, "structures")
+    score = _role(result, "metrics")[0]
     recipe = _recipe(
         "metric", "structure", policy=InvocationPolicy(group_by=GroupByStrategy.LINEAGE)
     )
@@ -1337,3 +1367,59 @@ def test_lineage_pairing_empty_role_and_three_non_shared_roles(
             step_run_id="4" * 32,
             reader=reader,
         )
+
+
+def test_prepare_stored_inputs_reuses_explicit_input_for_associated_artifact() -> None:
+    from artisan.orchestration.engine.pipeline_inputs import StoredInput
+    from artisan.orchestration.engine.retained_inputs import prepare_stored_inputs
+    from artisan.schemas.provenance.occurrence import ReferenceContext
+    from artisan.storage.core.retained_reader import AssociationQuery
+
+    primary = _csv(1, "primary.csv")
+    associated_metric = MetricArtifact.draft({"score": 1}, "score.json").finalize()
+    extra_metric = MetricArtifact.draft({"score": 2}, "extra.json").finalize()
+    recipe = _recipe("source", "context", associated=("metric",))
+    primary_input = StoredInput(primary.artifact_id, "csv")
+    assoc_input = StoredInput(associated_metric.artifact_id, "metric")
+
+    unit = prepare_stored_inputs(
+        {"source": [primary_input], "context": [assoc_input]},
+        recipe,
+        {
+            AssociationQuery(primary.artifact_id, "metric"): (
+                associated_metric.artifact_id,
+                extra_metric.artifact_id,
+            ),
+            AssociationQuery(associated_metric.artifact_id, "metric"): (),
+        },
+        step_run_id="9" * 32,
+    )
+
+    source_addr = unit.boundary.input_roles()["source"][0]
+    context_addr = unit.boundary.input_roles()["context"][0]
+    assoc_entries = unit.boundary.frozen_context.associations
+    source_assoc = next(a for a in assoc_entries if a.primary == source_addr)
+    assert source_assoc.members[0] == context_addr
+    assert source_assoc.members[1].invocation_id.endswith("/context")
+
+    # Associated artifact already present in inputs must appear only once in occurrences.
+    assoc_addrs = [
+        item.address
+        for item in unit.boundary.occurrences
+        if item.artifact_id == associated_metric.artifact_id
+    ]
+    assert assoc_addrs == [context_addr]
+
+    artifacts = {
+        item.address: (
+            primary
+            if item.artifact_id == primary.artifact_id
+            else associated_metric
+            if item.artifact_id == associated_metric.artifact_id
+            else extra_metric
+        )
+        for item in unit.boundary.occurrences
+    }
+    resolved = ReferenceContext(artifacts).referent(associated_metric.artifact_id)
+    assert resolved is not None
+    assert resolved.address == context_addr

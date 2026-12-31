@@ -1,4 +1,4 @@
-"""Small admitted results and a separate controller process for recovery tests."""
+"""Small staged results and a separate controller process for crash/recovery tests."""
 
 from __future__ import annotations
 
@@ -14,21 +14,15 @@ from fsspec import AbstractFileSystem
 from artisan.schemas.execution.assignment import (
     AssignmentIdentity,
     DeliveryIdentity,
-    SealedDelivery,
+    StagedDelivery,
     SuccessfulDelivery,
 )
 from artisan.schemas.execution.storage_config import StorageConfig
-from artisan.schemas.provenance.projection import (
-    AcceptedOccurrence,
-    BoundaryProjection,
-    ProjectedOccurrence,
-)
+from artisan.schemas.provenance.projection import BoundaryProjection
 from artisan.storage.core.store_format import initialize_retained_store
-from artisan.storage.io.admission import ProducerVerifier, publish_admission
-from artisan.storage.io.assignment_journal import AssignmentJournal
-from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.retained_seal import stage_retained_result
-from artisan.storage.io.retained_store import initialize_framework_tables
+from artisan.storage.io.admission import admission_directory, stage_unit_inputs
+from artisan.storage.io.retained_commit import RetainedCommitter, StagedUnitCommit
+from artisan.storage.io.retained_seal import load_done_marker, stage_retained_result
 from fixtures.retained_results import RetainedCase, retained_case
 
 
@@ -41,31 +35,15 @@ def open_committer(
 ) -> RetainedCommitter:
     if initialize:
         initialize_retained_store(root, fs)
-    journal = AssignmentJournal(
-        root, fs=fs, storage_options=storage.delta_storage_options()
-    )
-    if initialize:
-        journal.initialize()
     committer = RetainedCommitter(
         root,
         f"{root}/files",
-        journal,
         fs=fs,
         storage_options=storage.delta_storage_options(),
     )
     if initialize:
         committer.initialize()
-        initialize_framework_tables(committer)
     return committer
-
-
-def verify_each_producer(committer: RetainedCommitter) -> ProducerVerifier:
-    """Check every producer against a store state read for that producer alone."""
-
-    def verify(producer: AcceptedOccurrence, boundary: ProjectedOccurrence) -> None:
-        committer.producer_verifier([producer])(producer, boundary)
-
-    return verify
 
 
 def boundary_projection(case: RetainedCase) -> BoundaryProjection:
@@ -88,9 +66,17 @@ def admit_case(
     *,
     kind: str = "file",
     unit_index: int = 0,
-) -> tuple[RetainedCase, SealedDelivery]:
+    pipeline_run_id: str = "synthetic-pipeline",
+    step_number: int = 7,
+) -> tuple[RetainedCase, StagedDelivery]:
     case = retained_case(scratch, kind=kind)
-    return case, admit_prepared_case(committer, case, unit_index=unit_index)
+    return case, admit_prepared_case(
+        committer,
+        case,
+        unit_index=unit_index,
+        pipeline_run_id=pipeline_run_id,
+        step_number=step_number,
+    )
 
 
 def admit_prepared_case(
@@ -99,7 +85,9 @@ def admit_prepared_case(
     *,
     unit_index: int = 0,
     generation: int = 0,
-) -> SealedDelivery:
+    pipeline_run_id: str = "synthetic-pipeline",
+    step_number: int = 7,
+) -> StagedDelivery:
     attempt = case.completion().delivery.attempt.model_copy(
         update={
             "assignment": AssignmentIdentity(
@@ -109,20 +97,20 @@ def admit_prepared_case(
             "generation": generation,
         }
     )
-    reference = publish_admission(
+    staging_root = f"{committer.delta_root}/staging"
+    stage_unit_inputs(
         attempt,
         case.recipe,
         boundary_projection(case),
         case.boundary,
-        step_number=7,
-        delta_root=committer.delta_root,
+        pipeline_run_id=pipeline_run_id,
+        step_number=step_number,
+        admissions_root=f"{staging_root}/admissions",
         files_root=committer.files_root,
         fs=committer.fs,
-        verify_producer=verify_each_producer(committer),
     )
-    committer.journal.admit(attempt, admission_digest=reference.record_digest)
     return stage_retained_result(
-        f"{committer.delta_root}/staging",
+        staging_root,
         SuccessfulDelivery(
             delivery=DeliveryIdentity.new(attempt),
             computation_complete=True,
@@ -131,20 +119,63 @@ def admit_prepared_case(
         ),
         case.projection,
         case.artifacts,
+        pipeline_run_id=pipeline_run_id,
+        step_number=step_number,
         fs=committer.fs,
     )
 
 
+def commit_receipts(
+    committer: RetainedCommitter,
+    receipts: Sequence[StagedDelivery],
+    *,
+    preserve_staging: bool = False,
+) -> int:
+    """Commit one or more staged deliveries through bottom-up Phases 1-5."""
+    fallback_admissions = Path(f"{committer.delta_root}/staging/admissions")
+    batch = []
+    for receipt in receipts:
+        done_path = Path(receipt.done_uri)
+        # done.json sits at <staging_root>/<run>/<step>/unit_<i>/done.json
+        staging_admissions = (
+            done_path.parents[3] / "admissions"
+            if len(done_path.parents) >= 4
+            else fallback_admissions
+        )
+        input_dir: Path | None = None
+        for root in (staging_admissions, fallback_admissions):
+            candidate = Path(admission_directory(root, receipt.delivery.attempt))
+            if (candidate / "admission.json").is_file():
+                input_dir = candidate
+                break
+        batch.append(
+            StagedUnitCommit(
+                done_uri=receipt.done_uri,
+                marker=load_done_marker(receipt.done_uri),
+                input_dir=input_dir,
+            )
+        )
+    return committer.commit_completed_batch(batch, preserve_staging=preserve_staging)
+
+
+def commit_receipt(
+    committer: RetainedCommitter,
+    receipt: StagedDelivery,
+    *,
+    preserve_staging: bool = False,
+) -> int:
+    """Commit a single staged delivery through bottom-up Phases 1-5."""
+    return commit_receipts(committer, [receipt], preserve_staging=preserve_staging)
+
+
 def stop_controller(
     committer: RetainedCommitter,
-    receipts: Sequence[SealedDelivery],
+    receipts: Sequence[StagedDelivery],
     storage: StorageConfig,
-    boundary: str,
+    stage: str,
     table_path: str | None = None,
-    *,
-    unit_index: int = 0,
 ) -> None:
-    """Kill a separate controller as one unit of its group reaches a boundary."""
+    """Kill a separate controller as its batch commit reaches a chosen stage."""
     process = subprocess.run(
         [sys.executable, "-m", "fixtures.retained_acceptance"],
         input=json.dumps(
@@ -152,9 +183,8 @@ def stop_controller(
                 "root": committer.delta_root,
                 "storage": storage.model_dump(),
                 "receipts": [receipt.model_dump(mode="json") for receipt in receipts],
-                "boundary": boundary,
+                "stage": stage,
                 "table_path": table_path,
-                "unit_index": unit_index,
             }
         ),
         text=True,
@@ -170,19 +200,17 @@ def main() -> None:
     request = json.load(sys.stdin)
     storage = StorageConfig.model_validate(request["storage"])
     committer = open_committer(request["root"], storage.filesystem(), storage)
-    stop = (request["boundary"], request["table_path"], request["unit_index"])
+    stop = (request["stage"], request["table_path"])
 
-    def checkpoint(
-        boundary: str, receipt: SealedDelivery, table_path: str | None
-    ) -> None:
-        reached = table_path if boundary == "table" else None
-        unit_index = receipt.delivery.attempt.assignment.unit_index
-        if (boundary, reached, unit_index) == stop:
+    def checkpoint(stage: str, table_path: str | None) -> None:
+        reached = table_path if stop[1] is not None else None
+        if (stage, reached) == stop:
             os._exit(41)
 
     committer._checkpoint = checkpoint
-    committer.accept_group(
-        [SealedDelivery.model_validate(receipt) for receipt in request["receipts"]]
+    commit_receipts(
+        committer,
+        [StagedDelivery.model_validate(receipt) for receipt in request["receipts"]],
     )
     msg = "Requested controller crash boundary was not reached"
     raise RuntimeError(msg)

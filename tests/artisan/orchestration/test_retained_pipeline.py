@@ -21,8 +21,7 @@ from fixtures.composition_operations import (
     structure,
 )
 from fixtures.curator_steps import DynamicCurator, MeasureCSV
-from fixtures.output_references import reused_by
-from fixtures.pipeline_store import pipeline_store, pipeline_tracker, recorded_step
+from fixtures.pipeline_store import pipeline_store, pipeline_tracker
 from fixtures.retained_pipeline import NativePipelineRunner
 from fixtures.store_search import ReadLinks
 from pydantic import Field
@@ -56,7 +55,7 @@ from artisan.orchestration.runners.assignment import (
 )
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.metric import MetricArtifact
-from artisan.schemas.enums import CachePolicy, GroupByStrategy
+from artisan.schemas.enums import CachePolicy, GroupByStrategy, TablePath
 from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.execution.worker_ownership import OwnershipState
@@ -68,11 +67,13 @@ from artisan.schemas.orchestration.step_lifecycle import (
     StepStatus,
 )
 from artisan.schemas.orchestration.step_result import StepResult
+from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.specs.input_models import PostprocessInput, PreprocessInput
 from artisan.schemas.specs.input_spec import InputSpec
 from artisan.schemas.specs.output_spec import OutputSpec
+from artisan.storage.core.fixed_store_view import FixedStoreView
 from artisan.storage.core.retained_reader import AcceptedArtifact
-from artisan.storage.io.retained_read import RetainedReadSnapshot
+from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.utils.command_supervisor import CommandOwnershipError
 
 
@@ -113,7 +114,15 @@ def test_creator_composite_curator_chain_and_cache_keep_exact_sources(
             pipeline_store(pipeline), first.step_run_id
         )
         reused = read_current_step_outputs(pipeline_store(pipeline), cached.step_run_id)
-        assert reused == reused_by(cached.step_run_id, original)
+        assert [g.role for g in reused] == [g.role for g in original]
+        for rg, og in zip(reused, original, strict=True):
+            assert [o.artifact.artifact_id for o in rg.occurrences] == [
+                o.artifact.artifact_id for o in og.occurrences
+            ]
+            assert all(
+                o.reference.accepted_by.step_run_id == cached.step_run_id
+                for o in rg.occurrences
+            )
         merged = read_current_step_outputs(
             pipeline_store(pipeline), selected.step_run_id
         )
@@ -258,7 +267,7 @@ def test_unknown_startup_owner_is_retained_after_future_and_close(
     assert first.status == StepStatus.FAILED
     assert first.cancellation_status == CancellationStatus.UNKNOWN
     if phase != "launch":
-        assert not pipeline_store(pipeline).journal.all_states()
+        assert pipeline_store(pipeline).scan_table(TablePath.UNITS).collect().is_empty()
     assert pipeline.ownership_state() == OwnershipState.UNKNOWN
     later = pipeline.run(Merge, inputs=[]) if empty else pipeline.run(DynamicCurator)
     assert later.status == StepStatus.FAILED
@@ -269,8 +278,18 @@ def test_unknown_startup_owner_is_retained_after_future_and_close(
     previous_requests = owner.close_requests
     pipeline.cancel()
     assert owner.close_requests == previous_requests + 1
-    later_record = recorded_step(pipeline, first.step_run_id).model_copy(
-        update={"step_run_id": "f" * 32}
+    first_state = pipeline_tracker(pipeline).current_state(first.step_run_id)
+    later_record = StepStartRecord(
+        step_run_id="f" * 32,
+        step_number=first_state.step_number,
+        step_name=first_state.step_name,
+        operation_class=first_state.operation_class,
+        params_json=first_state.params_json,
+        input_refs_json=first_state.input_refs_json,
+        compute_backend=first_state.compute_backend,
+        compute_options_json=first_state.compute_options_json,
+        output_roles_json=json.dumps(sorted(first_state.output_roles)),
+        output_types_json=json.dumps(first_state.output_types),
     )
     pipeline_tracker(pipeline).create_attempt(later_record)
     pipeline_tracker(pipeline).transition(
@@ -484,17 +503,26 @@ def test_pipeline_whole_step_policy_run_submit_override_and_resume_audit(
         assert hit.disposition == StepDisposition.CACHE_HIT
         assert hit.error == original.error
         assert len(runner.packs) == pack_count
-        assert read_current_step_outputs(
+        reused_outputs = read_current_step_outputs(
             pipeline_store(reused), hit.step_run_id
-        ) == reused_by(
-            hit.step_run_id,
-            read_current_step_outputs(pipeline_store(pipeline), original.step_run_id),
         )
+        original_outputs = read_current_step_outputs(
+            pipeline_store(pipeline), original.step_run_id
+        )
+        assert [g.role for g in reused_outputs] == [g.role for g in original_outputs]
+        for rg, og in zip(reused_outputs, original_outputs, strict=True):
+            assert [o.artifact.artifact_id for o in rg.occurrences] == [
+                o.artifact.artifact_id for o in og.occurrences
+            ]
+            assert all(
+                o.reference.accepted_by.step_run_id == hit.step_run_id
+                for o in rg.occurrences
+            )
     reused_display = capsys.readouterr().err
     assert "1 succeeded, 1 failed · reused from cache" in reused_display
     assert "synthetic partial failure" in reused_display
     assert (
-        f"Run {pipeline.config.pipeline_run_id} · step attempt {original.step_run_id}"
+        f"Run {reused.config.pipeline_run_id} · step attempt {hit.step_run_id}"
         in reused_display
     )
     assert "First failure observed" not in reused_display
@@ -577,10 +605,16 @@ def test_optional_empty_output_does_not_stop_until_exact_consumer_resolution(
         calls = []
 
         def resolve(
-            read: RetainedReadSnapshot, step_run_id: str, *, recorded: bool
+            committer: RetainedCommitter,
+            step_run_id: str,
+            *,
+            view: FixedStoreView | None = None,
+            recorded: bool = False,
         ) -> StepAttemptOutputs:
             calls.append(step_run_id)
-            return read_exact_step_outputs(read, step_run_id, recorded=recorded)
+            return read_exact_step_outputs(
+                committer, step_run_id, view=view, recorded=recorded
+            )
 
         monkeypatch.setattr(
             "artisan.orchestration.engine.pipeline_inputs.read_exact_step_outputs",

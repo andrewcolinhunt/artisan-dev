@@ -29,7 +29,7 @@ from artisan.orchestration.runners.assignment import (
 from artisan.schemas.execution.assignment import (
     AssignmentAttempt,
     DeliveryIdentity,
-    SealedDelivery,
+    StagedDelivery,
     SuccessfulDelivery,
 )
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
@@ -57,7 +57,7 @@ class NativeSoftware:
 @dataclass(frozen=True)
 class NativeHandle:
     attempt: AssignmentAttempt
-    future: Future[SealedDelivery]
+    future: Future[StagedDelivery]
     _diagnostics: list[DeliveryDiagnostics] = field(
         default_factory=list, repr=False, compare=False, kw_only=True
     )
@@ -66,7 +66,7 @@ class NativeHandle:
     def worker_owner(self) -> WorkerOwner | None:
         return None
 
-    def result(self, timeout: float | None = None) -> SealedDelivery:
+    def result(self, timeout: float | None = None) -> StagedDelivery:
         return self.future.result(timeout=timeout)
 
     def delivery_diagnostics(self) -> DeliveryDiagnostics | None:
@@ -149,7 +149,7 @@ class BaseNativeRunner:
 
     def _invoke(
         self, assignment: AdmittedAssignment, dispatch: AssignmentDispatch
-    ) -> SealedDelivery:
+    ) -> StagedDelivery:
         delivery = DeliveryIdentity.new(assignment.admission.attempt)
         try:
             return self._deliver(assignment, dispatch, delivery)
@@ -167,7 +167,7 @@ class BaseNativeRunner:
         assignment: AdmittedAssignment,
         dispatch: AssignmentDispatch,
         delivery: DeliveryIdentity,
-    ) -> SealedDelivery:
+    ) -> StagedDelivery:
         context = WorkerExecutionContext.from_dispatch(assignment, dispatch)
         fs = LocalFileSystem()
         with (
@@ -192,12 +192,21 @@ class BaseNativeRunner:
                 read_beyond_inputs=store is not None and store.read_beyond_inputs,
             )
             if isinstance(result, StreamedResult):
-                return stage_streamed_result(staging_root, successful, result, fs=fs)
+                return stage_streamed_result(
+                    staging_root,
+                    successful,
+                    result,
+                    pipeline_run_id=captured.record.pipeline_run_id,
+                    step_number=captured.record.step_number,
+                    fs=fs,
+                )
             return stage_retained_result(
                 staging_root,
                 successful,
                 result.projection,
                 result.retained_artifacts,
+                pipeline_run_id=captured.record.pipeline_run_id,
+                step_number=captured.record.step_number,
                 fs=fs,
                 metadata=result.metadata,
             )

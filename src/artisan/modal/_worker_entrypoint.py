@@ -5,8 +5,6 @@ The worker executes this file directly with isolated stdlib Python.
 
 from __future__ import annotations
 
-import ctypes
-import hashlib
 import json
 import os
 import shutil
@@ -19,7 +17,8 @@ from typing import Any
 PIXI = Path("/usr/local/bin/artisan-pixi")
 ENTRYPOINT = Path("/opt/artisan/image-inputs/worker-entrypoint.py")
 CONFIG = Path("/opt/artisan/image-inputs/worker-activation.json")
-ACTIVATION_MARKER = "_ARTISAN_MODAL_ACTIVATION"
+MAX_ACTIVATION_BYTES = 8 * 1024 * 1024
+PRESERVED_PREFIXES = ("MODAL_", "CUDA_", "NVIDIA_")
 CONTROL_NAMES = frozenset(
     {
         "_ARTISAN_COMMAND_SOCKET",
@@ -71,82 +70,62 @@ def _configuration(encoded: bytes) -> dict[str, Any]:
     if manifest.is_symlink() or not manifest.is_file():
         msg = "Prepared worker activation manifest is unavailable"
         raise ValueError(msg)
-    if not PIXI.is_file() or not ENTRYPOINT.is_file():
+    if not PIXI.is_file():
         msg = "Prepared worker activation launcher is unavailable"
         raise ValueError(msg)
     return config
 
 
-def _activation_command(config: Mapping[str, Any], descriptor: int) -> list[str]:
+def _shell_hook_command(config: Mapping[str, Any]) -> list[str]:
     return [
         str(PIXI),
-        "run",
+        "shell-hook",
+        "--json",
         "--as-is",
         "--offline",
         "--no-config",
-        "--executable",
-        "--manifest-path",
+        "-m",
         str(Path(config["workspace"]) / config["manifest_name"]),
         "-e",
         config["environment"],
-        sys.executable,
-        "-I",
-        "-B",
-        "-S",
-        str(ENTRYPOINT),
-        "--capture-environment",
-        str(descriptor),
     ]
 
 
-def _anonymous_descriptor() -> int:
-    # Some qualified Python builds omit os.memfd_create; the pinned Linux libc
-    # exposes the same API. No disk-backed or named-file fallback is permitted.
-    create = ctypes.CDLL(None, use_errno=True).memfd_create
-    create.argtypes = (ctypes.c_char_p, ctypes.c_uint)
-    create.restype = ctypes.c_int
-    descriptor = create(b"artisan-worker-activation", 0x0001)  # MFD_CLOEXEC
-    if descriptor < 0:
-        message = "Anonymous worker activation capture failed"
-        raise OSError(ctypes.get_errno(), message)
-    return int(descriptor)
-
-
-def _activated_bytes(config: Mapping[str, Any], original: Mapping[str, str]) -> bytes:
-    descriptor = _anonymous_descriptor()
-    with os.fdopen(descriptor, "w+b") as capture:
-        result = subprocess.run(
-            _activation_command(config, descriptor),
-            env=dict(original),
-            pass_fds=(descriptor,),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-            timeout=30,
-        )
-        if result.returncode:
-            message = "Canonical worker activation failed"
-            raise RuntimeError(message)
-        if os.fstat(descriptor).st_size > 8 * 1024 * 1024:
-            message = "Worker activation environment exceeds its startup bound"
-            raise ValueError(message)
-        capture.seek(0)
-        return capture.read()
+def _shell_hook_bytes(config: Mapping[str, Any], original: Mapping[str, str]) -> bytes:
+    result = subprocess.run(
+        _shell_hook_command(config),
+        env=dict(original),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        check=False,
+        timeout=30,
+    )
+    if result.returncode:
+        message = "Canonical worker activation failed"
+        raise RuntimeError(message)
+    if len(result.stdout) > MAX_ACTIVATION_BYTES:
+        message = "Worker activation environment exceeds its startup bound"
+        raise ValueError(message)
+    return result.stdout
 
 
 def _environment(
     config: Mapping[str, Any], original: Mapping[str, str]
 ) -> dict[str, str]:
     try:
-        payload = json.loads(_activated_bytes(config, original))
+        payload = json.loads(_shell_hook_bytes(config, original))
     except (UnicodeDecodeError, json.JSONDecodeError):
         message = "Invalid Pixi activation response"
         raise ValueError(message) from None
     if not isinstance(payload, dict):
         message = "Invalid Pixi activation response"
         raise ValueError(message)
-    environment: dict[str, str] = {}
-    for key, value in payload.items():
+    hook_vars = payload.get("environment_variables")
+    if not isinstance(hook_vars, dict):
+        message = "Invalid Pixi activation response"
+        raise ValueError(message)
+    environment = dict(original)
+    for key, value in hook_vars.items():
         if (
             not isinstance(key, str)
             or not key
@@ -159,34 +138,23 @@ def _environment(
             raise ValueError(msg)
         environment[key] = value
     for key in set(original) | set(environment):
-        if key.startswith("MODAL_") or key in CONTROL_NAMES:
-            if key in original:
-                environment[key] = original[key]
-            else:
-                environment.pop(key, None)
+        if key in original and (
+            key.startswith(PRESERVED_PREFIXES) or key in CONTROL_NAMES
+        ):
+            environment[key] = original[key]
+        elif key not in original and (key.startswith("MODAL_") or key in CONTROL_NAMES):
+            environment.pop(key, None)
     for key in STRIPPED_CALLBACK_NAMES:
         environment.pop(key, None)
     return environment
 
 
-def verify_activation(expected: bytes) -> str:
-    """Require the measured startup wrapper before accepting this image."""
-    encoded = CONFIG.read_bytes()
-    digest = hashlib.sha256(encoded).hexdigest()
-    if encoded != expected or os.environ.get(ACTIVATION_MARKER) != digest:
-        msg = "Canonical worker startup activation was not established"
-        raise ValueError(msg)
-    _configuration(encoded)
-    return digest
-
-
 def main(arguments: list[str]) -> None:
-    """Apply canonical activation and exec the unchanged SDK Python argv."""
+    """Apply Pixi activation and exec the unchanged SDK Python argv."""
     if not arguments or arguments[0] != str(CONFIG) or len(arguments) < 2:
         msg = "Worker startup requires its fixed configuration and SDK argv"
         raise ValueError(msg)
-    encoded = CONFIG.read_bytes()
-    config = _configuration(encoded)
+    config = _configuration(CONFIG.read_bytes())
     environment = _environment(config, os.environ)
     command = arguments[1:]
     executable = shutil.which(command[0], path=environment.get("PATH", os.defpath))
@@ -196,13 +164,8 @@ def main(arguments: list[str]) -> None:
     if executable is None or Path(executable).resolve() != interpreter.resolve():
         msg = "SDK command must use the captured worker interpreter"
         raise ValueError(msg)
-    environment[ACTIVATION_MARKER] = hashlib.sha256(encoded).hexdigest()
     os.execve(executable, command, environment)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--capture-environment":
-        with os.fdopen(int(sys.argv[2]), "wb") as capture:
-            capture.write(json.dumps(dict(os.environ)).encode())
-    else:
-        main(sys.argv[1:])
+    main(sys.argv[1:])

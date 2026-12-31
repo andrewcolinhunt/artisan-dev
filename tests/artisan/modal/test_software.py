@@ -64,7 +64,7 @@ def test_verification_measures_provider_before_trusted_local_science(
         software, "verify_modal_runtime", lambda value: seen.append(value)
     )
     monkeypatch.setattr(
-        software, "verify_modal_function", lambda value: seen.append(value)
+        software, "verify_modal_image_id", lambda value: seen.append(value)
     )
     monkeypatch.setattr(
         PreparedLocalBindings, "verify", lambda self, _plan: seen.append(self)
@@ -73,7 +73,7 @@ def test_verification_measures_provider_before_trusted_local_science(
     selected.verify(plan)
     assert seen == [
         image.startup.runtime,
-        selected.function,
+        selected.function.image_id,
         selected.local,
     ]
     assert selected.software_cacheable
@@ -99,14 +99,8 @@ def test_verification_measures_provider_before_trusted_local_science(
                 update={
                     "layout": image.startup.layout.model_copy(
                         update={
-                            "pixi_sha256": "9" * 64,
                             "worker_entrypoint_sha256": "8" * 64,
                         }
-                    ),
-                    "launcher": replace(
-                        image.startup.launcher,
-                        pixi_sha256="9" * 64,
-                        system_env_sha256="7" * 64,
                     ),
                 }
             ),
@@ -141,7 +135,7 @@ def test_actual_provider_mismatch_cannot_be_hidden_by_controller_digest(
     monkeypatch.setattr(software, "verify_modal_runtime", Mock())
     monkeypatch.setattr(
         software,
-        "verify_modal_function",
+        "verify_modal_image_id",
         Mock(side_effect=ValueError("actual image differs")),
     )
     entered = Mock()
@@ -182,8 +176,6 @@ def test_software_accepts_in_process_and_remote_callbacks_and_rejects_mismatches
     import hashlib
 
     image, _, _ = prepared
-    witness = image.startup.layout.witness
-    assert witness is not None
     function = ModalFunctionRuntime(
         image_id=image.image_id,
         milli_cpu=1000,
@@ -200,7 +192,7 @@ def test_software_accepts_in_process_and_remote_callbacks_and_rejects_mismatches
         DataTransformer, called_operations={"gen": CalledOperation(DataGenerator)}
     ).recipe.called_operations[0]
 
-    # In-process command callback requires command witness.
+    # In-process command callback binds cleanly on the parent image.
     valid_in_process = ModalSoftware(
         image,
         PreparedLocalBindings(
@@ -209,37 +201,13 @@ def test_software_accepts_in_process_and_remote_callbacks_and_rejects_mismatches
             PIXI,
             Path("/usr/bin/env"),
             image.startup.launcher,
-            command_witness=witness,
             called_operations=(InProcessCalledOperation(contract=command_contract),),
         ),
         function,
     )
     assert valid_in_process.local.called_operations[0].route == "in_process"
 
-    with pytest.raises(ValueError, match="witness differs"):
-        ModalSoftware(
-            image,
-            replace(valid_in_process.local, command_witness=None),
-            function,
-        )
-
-    witnessless_image = image.model_copy(
-        update={
-            "startup": image.startup.model_copy(
-                update={
-                    "layout": image.startup.layout.model_copy(update={"witness": None})
-                }
-            )
-        }
-    )
-    with pytest.raises(ValueError, match="measured command witness"):
-        ModalSoftware(
-            witnessless_image,
-            replace(valid_in_process.local, command_witness=None),
-            function,
-        )
-
-    # Native in-process callback requires no command witness.
+    # Native in-process callback binds cleanly on the parent image.
     valid_native = ModalSoftware(
         image,
         PreparedLocalBindings(
@@ -252,7 +220,7 @@ def test_software_accepts_in_process_and_remote_callbacks_and_rejects_mismatches
         ),
         function,
     )
-    assert valid_native.local.command_witness is None
+    assert valid_native.local.called_operations[0].route == "in_process"
 
     # External marker requires exact 1:1 RemoteModalCalledOperation match.
     payload_bytes = b"sealed-callee-bytes"
@@ -271,7 +239,6 @@ def test_software_accepts_in_process_and_remote_callbacks_and_rejects_mismatches
         app_name="sample-cb-" + "0" * 20,
         image_digest=image.digest,
         base_image=image.base_image,
-        builder_version=image.builder_version,
         function=function,
         runtime=image.startup.runtime,
         callee_software_digest=callee_digest,

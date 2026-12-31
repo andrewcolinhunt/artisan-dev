@@ -21,7 +21,6 @@ _PUBLIC_MODULES = {
     "artisan.composites.examples",
     "artisan.execution",
     "artisan.execution.progress",
-    "artisan.inspection",
     "artisan.modal",
     "artisan.operations.base",
     "artisan.operations.curator",
@@ -40,7 +39,6 @@ _PUBLIC_MODULES = {
     "artisan.storage.external_access",
     "artisan.utils",
     "artisan.visualization",
-    "artisan_mcp",
 }
 
 
@@ -131,9 +129,7 @@ def _artisan_modules(source: str) -> Iterator[tuple[str, int]]:
 
 
 def _is_artisan_module(module: str) -> bool:
-    return module in {"artisan", "artisan_mcp"} or module.startswith(
-        ("artisan.", "artisan_mcp.")
-    )
+    return module == "artisan" or module.startswith("artisan.")
 
 
 @pytest.mark.parametrize(
@@ -350,7 +346,7 @@ def test_canonical_skills_are_discoverable_and_portable(tmp_path: Path) -> None:
             if target.startswith("references/")
         ]
         references_dir = copied / "references"
-        if skill_name == "pipeline-operate" or references_dir.is_dir():
+        if references_dir.is_dir():
             assert ref_links, (
                 f"Skill {skill_name!r} must carry its referenced instructions."
             )

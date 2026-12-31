@@ -194,6 +194,10 @@ def test_ambiguous_and_corrupt_bindings_are_errors_not_missing_images(
     with pytest.raises(ValueError, match="Invalid JSON") as corrupt:
         lookup_image(worker, (tool,), package_names=(), cache_root=tmp_path)
     assert not isinstance(corrupt.value, MissingPreparedImage)
+    # Valid JSON from an older incompatible binding schema is ignored as a cache miss.
+    duplicate.write_text('{"builder_version": "2025.06", "legacy": true}')
+    selected = lookup_image(worker, (tool,), package_names=(), cache_root=tmp_path)
+    assert selected.image == image
 
 
 def test_exact_target_set_matching_disambiguates_worker_and_tool_images(
@@ -292,112 +296,24 @@ def test_exact_target_set_matching_disambiguates_worker_and_tool_images(
     )
 
 
-def _image_with_builder(
-    image: PreparedModalImage, builder_digest: str
-) -> PreparedModalImage:
-    source = EnvironmentSource.model_validate(
-        {
-            **image.startup.worker.source.model_dump(),
-            "files": [{"path": "example.py", "sha256": "a" * 64}],
-            "packages": [
-                {
-                    "root": ".",
-                    "name": "example",
-                    "version": "1.0",
-                    "files": ["example.py"],
-                    "payloads": [{"path": "example.py", "source": "example.py"}],
-                    "scan_roots": ["example.py"],
-                    "membership_sha256": "a" * 64,
-                }
-            ],
-        }
-    )
-    environment = ImageEnvironment(
-        source=source,
-        wheels=(
-            DerivedWheel(
-                name="example",
-                version="1.0",
-                source_root=".",
-                source_digest=source.digest,
-                builder_digest=builder_digest,
-                filename="example-1.0-py3-none-any.whl",
-                sha256="b" * 64,
-            ),
-        ),
-        is_worker=True,
-    )
-    layout = image.startup.layout.model_copy(
-        update={"worker_source": source.digest, "environments": (environment,)}
-    )
-    startup = ImageStartup(
-        layout=layout,
-        targets=(
-            PreparedNativeEnvironment(
-                source=source,
-                wheels=environment.wheels,
-                platform="linux-64",
-                workspace=environment.workspace,
-                prefix=environment.prefix,
-                compatibility=image.startup.worker.compatibility,
-            ),
-        ),
-        launcher=image.startup.launcher,
-        runtime=image.startup.runtime,
-        activation_sha256=hashlib.sha256(layout.activation_config()).hexdigest(),
-    )
-    return image.model_copy(update={"startup": startup})
-
-
-def test_builder_recipe_changes_require_new_image_without_overwriting_old_target(
-    prepared: tuple[PreparedModalImage, Environment, Environment],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    image, worker, _ = prepared
-    first = _image_with_builder(image, "c" * 64)
-    old_record = publish_image(first, cache_root=tmp_path)
-    monkeypatch.setattr(image_store, "verify_container_source", lambda *_args: None)
-    monkeypatch.setattr(image_store, "wheel_builder_digest", lambda _platform: "c" * 64)
-    assert (
-        lookup_image(worker, (), package_names=(), cache_root=tmp_path).image == first
-    )
-
-    monkeypatch.setattr(image_store, "wheel_builder_digest", lambda _platform: "d" * 64)
-    with pytest.raises(MissingPreparedImage, match="prepare explicitly"):
-        lookup_image(worker, (), package_names=(), cache_root=tmp_path)
-
-    second = _image_with_builder(image, "d" * 64)
-    assert publish_image(second, cache_root=tmp_path) != old_record
-    assert (
-        lookup_image(worker, (), package_names=(), cache_root=tmp_path).image == second
-    )
-    assert PreparedModalImage.model_validate_json(old_record.read_bytes()) == first
-
-
 def test_lookup_image_hits_cached_modal_image_across_readme_edits(
     prepared: tuple[PreparedModalImage, Environment, Environment],
     tmp_path: Path,
 ) -> None:
+    from artisan.execution.environments.local_packages import source_tree_fingerprint
     from artisan.execution.environments.source import (
         capture_environment_source,
         read_environment_inputs,
     )
-    from artisan.execution.environments.source_membership import source_membership
-    from artisan.orchestration.runner_api import wheel_builder_digest
-    from artisan.schemas.execution.prepared_environment import (
-        LocalPackageSource,
-        SourcePayload,
-    )
+    from artisan.schemas.execution.prepared_environment import LocalPackageSource
 
     image, _, _ = prepared
     src = tmp_path / "modal-pkg"
     (src / "src/demo").mkdir(parents=True)
-    (src / ".gitignore").write_text("__pycache__/\n")
     (src / "src/demo/__init__.py").write_text("VALUE = 1\n")
     (src / "README.md").write_text("# Modal package README v1\n")
     (src / "pyproject.toml").write_text(
-        '[build-system]\nrequires=["hatchling==1.31.0"]\nbuild-backend="hatchling.build"\n'
+        '[build-system]\nrequires=["hatchling"]\nbuild-backend="hatchling.build"\n'
         '[project]\nname="demo"\nversion="0.1.0"\nreadme="README.md"\n'
         'requires-python=">=3.12"\n'
         '[tool.hatch.build.targets.wheel]\npackages=["src/demo"]\n'
@@ -422,21 +338,17 @@ def test_lookup_image_hits_cached_modal_image_across_readme_edits(
         root=".",
         name="demo",
         version="0.1.0",
-        files=(".gitignore", "src/demo/__init__.py"),
-        payloads=(
-            SourcePayload(path="demo/__init__.py", source="src/demo/__init__.py"),
+        top_level_modules=("demo",),
+        source_fingerprint=source_tree_fingerprint(
+            src, ignored_readme="README.md", exclude_root_manifest=True
         ),
-        scan_roots=("src/demo",),
-        membership_sha256=source_membership(src, ("src/demo",)),
-        readme_placeholder="README.md",
+        ignored_readme="README.md",
     )
     source = capture_environment_source(inputs, (pkg,)).source
     wheel = DerivedWheel(
         name="demo",
         version="0.1.0",
         source_root=".",
-        source_digest="a" * 64,
-        builder_digest=wheel_builder_digest("linux-64"),
         filename="demo-0.1.0-py3-none-any.whl",
         sha256="b" * 64,
     )

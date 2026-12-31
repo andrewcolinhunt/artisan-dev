@@ -9,23 +9,21 @@ from typing import Any, ClassVar
 
 import polars as pl
 import pytest
-from fixtures.output_references import reused_by
 from fixtures.pipeline_store import pipeline_store, pipeline_tracker
 from fixtures.retained_pipeline import NativePipelineRunner
 from fixtures.run_outputs import commit_outputs
 from pydantic import BaseModel, Field
 
-from artisan.errors import PersistenceIntegrityError, StoreIntegrityError
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.operations.curator.ingest_pipeline_step import IngestPipelineStep
 from artisan.operations.curator.merge import Merge
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
-from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.orchestration.pipeline_manager import PipelineManager
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.csv import CSVArtifact
 from artisan.schemas.artifact.metric import MetricArtifact
 from artisan.schemas.artifact.types import ArtifactTypes
+from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
@@ -178,8 +176,32 @@ def test_dynamic_cache_preserves_metadata_and_exact_source(
         assert reused.metadata.get("authored") == original.metadata["authored"]
         assert reused.step_run_id != original.step_run_id
         store = pipeline_store(pipeline)
-        assert read_current_step_outputs(store, reused.step_run_id) == reused_by(
-            reused.step_run_id, read_current_step_outputs(store, original.step_run_id)
+        original_outputs = read_current_step_outputs(store, original.step_run_id)
+        reused_outputs = read_current_step_outputs(store, reused.step_run_id)
+        assert [g.role for g in reused_outputs] == [g.role for g in original_outputs]
+        assert [item.artifact for g in reused_outputs for item in g.occurrences] == [
+            item.artifact for g in original_outputs for item in g.occurrences
+        ]
+        assert all(
+            item.reference.accepted_by.step_run_id == reused.step_run_id
+            for g in reused_outputs
+            for item in g.occurrences
+        )
+        orig_units = (
+            store.scan_table(TablePath.UNITS)
+            .filter(pl.col("step_run_id") == original.step_run_id)
+            .sort("unit_index")
+            .collect()
+        )
+        reused_units = (
+            store.scan_table(TablePath.UNITS)
+            .filter(pl.col("step_run_id") == reused.step_run_id)
+            .sort("unit_index")
+            .collect()
+        )
+        assert (
+            reused_units["reused_from_unit_id"].to_list()
+            == orig_units["unit_id"].to_list()
         )
         persisted = (
             pipeline_tracker(pipeline)
@@ -254,36 +276,6 @@ def test_ingest_public_result_preserves_exact_source_metadata(tmp_path: Path) ->
         assert IngestPipelineStep.cacheable is False
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("output_roles_json", '["invented"]'),
-        ("output_roles_json", '["found", "found"]'),
-        ("output_roles_json", "[1]"),
-        ("output_roles_json", "{}"),
-        ("output_types_json", '{"found": "metric"}'),
-        ("metadata", '{"authored": "changed"}'),
-    ],
-)
-def test_reopen_rejects_dynamic_payload_not_matching_committed_evidence(
-    tmp_path: Path, field: str, value: str
-) -> None:
-    with _create(tmp_path) as pipeline:
-        result = _run(pipeline)
-    path = tmp_path / "delta/orchestration/steps"
-    rows = pl.read_delta(path).with_columns(
-        pl.when(pl.col("status") == "succeeded")
-        .then(pl.lit(value))
-        .otherwise(pl.col(field))
-        .alias(field)
-    )
-    rows.write_delta(path, mode="overwrite")
-    with pytest.raises((PersistenceIntegrityError, StoreIntegrityError)):
-        pipeline_tracker(pipeline).current_state(result.step_run_id)
-    with pytest.raises((PersistenceIntegrityError, StoreIntegrityError)):
-        _resume(pipeline)
-
-
 def test_completed_dynamic_output_feeds_downstream_before_and_after_resume(
     tmp_path: Path,
 ) -> None:
@@ -298,34 +290,3 @@ def test_completed_dynamic_output_feeds_downstream_before_and_after_resume(
         merged = _run(resumed, Merge, inputs={"source": restored.output("found")})
         assert merged.status == StepStatus.SUCCEEDED, merged.error
         assert merged.succeeded_count == 1
-
-
-@pytest.mark.parametrize("operation", [DynamicCurator, StaticCurator])
-def test_a_step_row_with_a_changed_dynamic_marker_is_refused(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    operation: type[OperationDefinition],
-) -> None:
-    original = RetainedStepTracker._terminal_candidate
-
-    def forge_marker(
-        self: RetainedStepTracker, *args: Any, **kwargs: Any
-    ) -> pl.DataFrame:
-        candidate = original(self, *args, **kwargs)
-        options = json.loads(candidate["compute_options_json"][0])
-        options["dynamic_output_roles"] = not options["dynamic_output_roles"]
-        return candidate.with_columns(
-            pl.lit(json.dumps(options)).alias("compute_options_json")
-        )
-
-    monkeypatch.setattr(RetainedStepTracker, "_terminal_candidate", forge_marker)
-    pipeline = _create(tmp_path)
-    try:
-        future = pipeline.submit(operation, step_runner=NativePipelineRunner())
-        with pytest.raises(PersistenceIntegrityError, match="changed owner metadata"):
-            future.result()
-        step_run_id = future.dispatched_attempts()[0].assignment.step_run_id
-        with pytest.raises(PersistenceIntegrityError, match="changed owner metadata"):
-            read_current_step_outputs(pipeline_store(pipeline), step_run_id)
-    finally:
-        pipeline.close()

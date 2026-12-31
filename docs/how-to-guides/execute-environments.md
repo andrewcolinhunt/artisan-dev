@@ -52,25 +52,21 @@ traversal and no symlinks) and choose the packaging approach that matches each
 dependency:
 
 1. **First-party adapters and Python wrappers (`{ path = "." }`):** declare a
-   local source package beneath the manifest root that satisfies Artisan's
-   static Hatch profile: `build-system.requires` specifying `hatchling`
-   compatible with `1.31.0`, static `project.name` and `project.version`,
-   explicit `packages` or `only-include`, no `..` in `force-include`, no `/`
-   or `\` in `license-files`, an in-root `.gitignore` (even empty) whenever any
-   parent directory has a `.gitignore` so Hatchling `1.31.0` stops at the
-   package root and reproduces identical file selection in isolated builds, and
-   no `[pypi-options] no-build = true` (which Pixi 0.83.0 rejects on local
-   directory packages). Artisan builds deterministic derived wheels on demand
-   instead of committing prebuilt wrapper `.whl` files.
+   standard PEP 517 local source package (`hatchling`, `setuptools`, `flit`,
+   `maturin`, `scikit-build-core`, `uv_build`, etc.) beneath the manifest root
+   with static `project.name` and no `[pypi-options] no-build = true` (which
+   Pixi rejects on local directory packages). Artisan builds local wheels on
+   demand with `uv build --wheel` and hashes their semantic contents instead of
+   committing prebuilt wrapper `.whl` files.
 2. **Third-party or patched wheels shared across independent operations:**
    prefer PyPI or conda-forge, or publish immutable wheels to a static PEP 503
    simple index and declare `{ version = "==...", index = "https://<host>/simple/<channel>/" }`.
-   In Pixi 0.83.0, index-resolved packages record a top-level `sha256:` entry
-   in `pixi.lock` that Pixi cryptographically verifies on download and honors
-   under `PIXI_OFFLINE=true`. By contrast, Pixi 0.83.0 ignores `#sha256=`
-   fragments on direct archive URLs (`direct+https://`) during lock and
-   install. Each operation keeps its own `pixi.toml` and `pixi.lock` with
-   independent cache keys and no duplicated wheel binaries.
+   Pixi records a top-level `sha256:` entry in `pixi.lock` for index-resolved
+   packages that it verifies on download and honors under `PIXI_OFFLINE=true`.
+   By contrast, Pixi ignores `#sha256=` fragments on direct archive URLs
+   (`direct+https://`) during lock and install. Each operation keeps its own
+   `pixi.toml` and `pixi.lock` with independent cache keys and no duplicated
+   wheel binaries.
 3. **Coupled operation families sharing a local wheel:** use one shared
    `pixi.toml` and `pixi.lock` with named `[environments]` and a sibling wheel
    directory beneath that manifest root. During preparation, Artisan captures
@@ -101,13 +97,11 @@ worker_env = Environment.from_pixi(
 ```
 
 Each entry in `extra_packages` must be an explicit absolute directory path
-without `..` or symlinks containing a minimal static Hatchling `1.31.0`
-`pyproject.toml` (and a local `.gitignore` if the directory sits inside a
-parent repository):
+without `..` or symlinks containing a standard PEP 517 `pyproject.toml`:
 
 ```toml
 [build-system]
-requires = ["hatchling==1.31.0"]
+requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
@@ -128,10 +122,10 @@ Artisan validates every overlay against the locked base environment:
   must already be satisfied in the base `pixi.lock` (or by a sibling overlay),
   and `[project.optional-dependencies]` is unsupported. Give the package its own
   standalone `pixi.lock` when it introduces new third-party libraries.
-- **Portable hashing and Modal layer reuse:** overlay files map to
+- **Portable hashing and Modal layer reuse:** overlay packages map to
   `.artisan-overlays/<canonical-name>` inside `EnvironmentSource` with zero host
-  paths in `EnvironmentSource.digest`, build into deterministic wheels installed
-  via `--no-index --no-deps --no-compile`, and on Modal live solely in the top
+  paths in `EnvironmentSource.digest`, build via `uv build --wheel` and install
+  via `uv pip install --no-deps`, and on Modal live solely in the top
   `copy=True` `worker-code` layer so editing overlay code reuses cached
   `tool_dirs` and `worker-deps` layers.
 - **No base `.pixi/envs/` mutation:** driver-imported overlay modules (for
@@ -229,19 +223,16 @@ because a program can be in either place.
 
 Software identity comes from `EnvironmentSource` sliced hashing: the selected
 environment and platform slices of the manifest and lockfile, referenced source
-files and build inputs, and narrowed `source_membership()` covering
-`pyproject.toml`, configured package scan roots, `.gitignore`/`.hgignore`, and
-Hatch `license-files`. Declared `project.readme` files are materialized as empty
-placeholders when building local wheels, so editing a README does not invalidate
-prepared targets unless that file is also packaged into the wheel (`packages`,
-`only-include`, `force-include`, or `license-files`) or listed in
-`[tool.dexterity-artisan.environment] assets`. Edits to unrelated Pixi
-environments, tasks, platforms, TOML comments, lint/docs/dev tool sections, or
-unrelated repository-root directories (such as `docs/`, `tests/`, or
-`scripts/`) also do not invalidate prepared targets. Unselected local directory
-packages in a shared lockfile still require static Hatch metadata for Pixi's
-whole-workspace lock check. Changes to tracked inputs require preparation of a
-new target. Submissions already resolved keep their selected target.
+files and assets, local package source-tree fingerprints, and semantic wheel
+digests (skipping `*.pyc`, `RECORD`, volatile `WHEEL` generator headers, and
+`METADATA` long descriptions). Editing an unpackaged `project.readme` does not
+invalidate prepared targets or cached steps unless that file is also packaged
+into the built wheel (for example as package data or a license file) or listed
+in `[tool.dexterity-artisan.environment] assets`. Edits to unrelated Pixi
+environments, tasks, platforms, TOML comments, or lint/docs/dev tool sections
+also do not invalidate prepared targets. Changes to tracked inputs require
+preparation of a new target. Submissions already resolved keep their selected
+target.
 
 Artisan trusts completed managed installations. It does not hash installed
 package files or an entire Apptainer image during normal execution. Do not edit

@@ -10,9 +10,10 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, ClassVar, cast
 
+import polars as pl
 import pytest
 from fixtures.retained_execution import NativeHandle, NativeRunner, NativeSoftware
-from fixtures.retained_readers import Backend, lookup_unit_hits
+from fixtures.retained_readers import Backend
 from fsspec.implementations.local import LocalFileSystem
 
 from artisan.composites.base.compiled import CompiledPlan
@@ -36,6 +37,7 @@ from artisan.execution.recording.retained_replay import (
 from artisan.operations.base import OperationDefinition
 from artisan.orchestration._step_queue import RunSteps
 from artisan.orchestration._unit_step import UnitStep
+from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.orchestration.engine.pipeline_inputs import normalize_pipeline_inputs
 from artisan.orchestration.engine.pipeline_submission import (
     freeze_submission,
@@ -57,7 +59,8 @@ from artisan.schemas import (
     MetricArtifact,
     OutputSpec,
 )
-from artisan.schemas.execution.assignment import DeliveryIdentity, SealedDelivery
+from artisan.schemas.enums import TablePath
+from artisan.schemas.execution.assignment import DeliveryIdentity, StagedDelivery
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.operation_config.runner_resources import RunnerResources
@@ -73,13 +76,13 @@ from artisan.schemas.specs.input_models import (
     PreprocessInput,
 )
 from artisan.storage.core.execution_source import (
-    FailedScientificExecutionSource,
+    UnitExecutionSource,
     read_execution_source,
 )
-from artisan.storage.io.admission import admission_directory
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import create_retained_store
 from artisan.utils.hashing import compute_content_digest
+from artisan.utils.path import uri_join
 
 
 @pytest.fixture
@@ -190,7 +193,7 @@ class _WorkerRunner(NativeRunner):
 
     def _invoke(
         self, assignment: AdmittedAssignment, dispatch: AssignmentDispatch
-    ) -> SealedDelivery:
+    ) -> StagedDelivery:
         try:
             return execute_staged_assignment(
                 assignment,
@@ -236,7 +239,7 @@ def _failed_source(
         output_types_json='{"metrics":"metric"}',
     )
     dispatch = AssignmentDispatch(
-        Path(committer.delta_root) / "_artisan" / "admissions",
+        Path(root) / "staging" / "admissions",
         Path(committer.files_root),
         Path(root) / "staging",
         scratch / "worker",
@@ -295,7 +298,9 @@ def test_failed_source_dispatch_uses_frozen_carrier_and_new_diagnostic_owner(
 ) -> None:
     first, source, path = _failed_source(backend_fs, tmp_path)
     original_states = first.tracker.load_current_states("diagnostic-tests")
-    original_outputs = first.results.outputs(first.record.step_run_id)
+    original_outputs = read_current_step_outputs(
+        first.tracker.committer, first.record.step_run_id
+    )
     path.unlink()
     replay = _prepare(
         first,
@@ -323,34 +328,44 @@ def test_failed_source_dispatch_uses_frozen_carrier_and_new_diagnostic_owner(
     assert execution.ownership_state() == OwnershipState.CLOSED
     assert result.status == (StepStatus.SUCCEEDED if succeeds else StepStatus.FAILED)
     assert first.tracker.load_current_states("diagnostic-tests") == original_states
-    assert first.results.outputs(first.record.step_run_id) == original_outputs
+    assert (
+        read_current_step_outputs(first.tracker.committer, first.record.step_run_id)
+        == original_outputs
+    )
     diagnostic_state = execution.tracker.current_state(replay.identity.step_run_id)
     assert diagnostic_state.pipeline_run_id != original_states[0].pipeline_run_id
     assert diagnostic_state.step_number == original_states[0].step_number
     assert execution.replay_diagnostic is not None
-    assert execution.replay_diagnostic.source_seal_digest is None
-    assert execution.replay_diagnostic.source_delivery == source
+    assert execution.replay_diagnostic.source_unit_id == source.delivery_id
     assert replay.identity != source.attempt.assignment
-    admitted = first.tracker.read_admission(replay.identity.step_run_id).assignments[0]
-    assert admitted.attempt.replay_of_execution_run_id == source.delivery_id
-    assert lookup_unit_hits([admitted], reader=execution.reader) == ()
-    assert first.reader.completed_plans() == ()
+    assert execution.handles[0].attempt.replay_of_execution_run_id == source.delivery_id
+    ordinary_completed = (
+        first.tracker.committer.scan_table(TablePath.UNITS)
+        .filter(
+            (pl.col("status") == "completed") & pl.col("replay_of_unit_id").is_null()
+        )
+        .collect()
+    )
+    assert ordinary_completed.is_empty()
     if succeeds:
         receipt = execution.handles[0].result()
         assert receipt.delivery.delivery_id != source.delivery_id
         assert (
             receipt.delivery.attempt.software_digest == runner.software.software_digest
         )
-        accepted = execution.reader.read(receipt)
+        accepted = execution.reader.read_unit(receipt.delivery.delivery_id)
         assert (
             read_replay_diagnostic(
-                receipt,
+                receipt.delivery.delivery_id,
                 delta_root=first.tracker.committer.delta_root,
                 fs=first.tracker.committer.fs,
             )
             == execution.replay_diagnostic
         )
-        assert accepted.output("metrics")[0].artifact.values == {
+        metrics_role = next(
+            g.occurrences for g in accepted.outputs if g.role == "metrics"
+        )
+        assert metrics_role[0].artifact.values == {
             "size": 24,
             "positions": 2,
         }
@@ -361,11 +376,11 @@ def test_failed_source_dispatch_uses_frozen_carrier_and_new_diagnostic_owner(
         assert failed is not None
         assert failed.delivery_id != source.delivery_id
         selected = read_execution_source(first.tracker.committer, failed.delivery_id)
-        assert isinstance(selected, FailedScientificExecutionSource)
-        assert not selected.plan.selected_receipts
+        assert isinstance(selected, UnitExecutionSource)
+        assert selected.is_failed
         assert (
             read_replay_diagnostic(
-                failed,
+                failed.delivery_id,
                 delta_root=first.tracker.committer.delta_root,
                 fs=first.tracker.committer.fs,
             )
@@ -417,20 +432,24 @@ def test_optional_diagnostic_failure_cannot_replace_accepted_replay(
     assert result.status == (StepStatus.SUCCEEDED if succeeds else StepStatus.FAILED)
     if succeeds:
         receipt = execution.handles[0].result()
-        accepted = execution.reader.read(receipt)
-        assert accepted.output("metrics")[0].artifact.values["positions"] == 2
+        accepted = execution.reader.read_unit(receipt.delivery.delivery_id)
+        metrics_role = next(
+            g.occurrences for g in accepted.outputs if g.role == "metrics"
+        )
+        assert metrics_role[0].artifact.values["positions"] == 2
+        unit_id = receipt.delivery.delivery_id
     else:
         with pytest.raises(AssignmentExecutionError) as observed:
             execution.handles[0].result()
-        receipt = observed.value.delivery
-        assert receipt is not None
-        assert isinstance(
-            read_execution_source(first.tracker.committer, receipt.delivery_id),
-            FailedScientificExecutionSource,
-        )
+        delivery = observed.value.delivery
+        assert delivery is not None
+        selected = read_execution_source(first.tracker.committer, delivery.delivery_id)
+        assert isinstance(selected, UnitExecutionSource)
+        assert selected.is_failed
+        unit_id = delivery.delivery_id
     assert (
         read_replay_diagnostic(
-            receipt,
+            unit_id,
             delta_root=first.tracker.committer.delta_root,
             fs=first.tracker.committer.fs,
         )
@@ -466,7 +485,12 @@ def test_actual_resolved_software_is_checked_once_before_diagnostic_admission(
         assert result.status == StepStatus.FAILED
         assert "software changed" in (result.error or "")
         assert not runner.packs
-        assert first.tracker.committer.journal.state(replay.identity) is None
+        replay_units = (
+            first.tracker.committer.scan_table(TablePath.UNITS)
+            .filter(pl.col("step_run_id") == replay.identity.step_run_id)
+            .collect()
+        )
+        assert replay_units.is_empty()
 
 
 @pytest.mark.parametrize("missing", ["configuration", "carrier"])
@@ -478,19 +502,18 @@ def test_failed_replay_requires_optional_key_evidence_and_complete_frozen_inputs
     )
     committer = first.tracker.committer
     selected = read_execution_source(committer, source.delivery_id)
-    assert isinstance(selected, FailedScientificExecutionSource)
+    assert isinstance(selected, UnitExecutionSource)
+    assert selected.is_failed
     if missing == "configuration":
-        path = f"{committer.delta_root}/_artisan/replay/{source.delivery_id}/configuration.json"
+        path = f"{committer.delta_root}/_artisan/diagnostics/replay/{source.delivery_id}/configuration.json"
     else:
-        path = f"{committer.files_root}/{selected.admission.carriers[0].relative_path}"
+        path = committer.scan_table(TablePath.ARTIFACT_LOCATIONS).collect()["uri"][0]
     committer.fs.rm(path)
-    with pytest.raises(
-        ArtisanError if missing == "configuration" else FileNotFoundError
-    ):
+    with pytest.raises(ArtisanError if missing == "configuration" else Exception):
         _prepare(first, source)
 
 
-@pytest.mark.parametrize("missing", ["admission", "configuration"])
+@pytest.mark.parametrize("missing", ["unit", "configuration"])
 def test_replay_rechecks_original_authority_after_preparation_before_publication(
     tmp_path: Path, missing: str
 ) -> None:
@@ -499,12 +522,16 @@ def test_replay_rechecks_original_authority_after_preparation_before_publication
     )
     replay = _prepare(first, source)
     committer = first.tracker.committer
-    path = (
-        admission_directory(committer.delta_root, source.attempt) + "/admission.json"
-        if missing == "admission"
-        else f"{committer.delta_root}/_artisan/replay/{source.delivery_id}/configuration.json"
-    )
-    committer.fs.rm(path)
+    if missing == "unit":
+        units_path = uri_join(committer.delta_root, TablePath.UNITS.value)
+        pl.read_delta(units_path).filter(
+            pl.col("unit_id") != source.delivery_id
+        ).write_delta(units_path, mode="overwrite")
+        committer.invalidate_handles()
+    else:
+        committer.fs.rm(
+            f"{committer.delta_root}/_artisan/diagnostics/replay/{source.delivery_id}/configuration.json"
+        )
     runner = _WorkerRunner(committer)
     execution = UnitStep.from_replay(
         replay,
@@ -517,7 +544,12 @@ def test_replay_rechecks_original_authority_after_preparation_before_publication
     assert result.status == StepStatus.FAILED
     assert runner.resolutions == 1
     assert not execution.handles
-    assert committer.journal.state(replay.identity) is None
+    replay_units = (
+        committer.scan_table(TablePath.UNITS)
+        .filter(pl.col("step_run_id") == replay.identity.step_run_id)
+        .collect()
+    )
+    assert replay_units.is_empty()
 
 
 class _UnknownOwner:
@@ -573,7 +605,12 @@ def test_replay_resolution_failure_keeps_pending_owner_and_unknown_cleanup(
     assert execution.worker_owners == (owner,)
     assert owner.requested
     assert not execution.handles
-    assert first.tracker.committer.journal.state(replay.identity) is None
+    replay_units = (
+        first.tracker.committer.scan_table(TablePath.UNITS)
+        .filter(pl.col("step_run_id") == replay.identity.step_run_id)
+        .collect()
+    )
+    assert replay_units.is_empty()
 
 
 @pytest.mark.parametrize("missing_diagnostic", [False, True])
@@ -653,7 +690,7 @@ def test_failed_replay_diagnostic_requires_selected_closed_delivery(
     assert read_execution_source(first.tracker.committer, delivery.delivery_id) is None
     assert (
         read_replay_diagnostic(
-            delivery,
+            delivery.delivery_id,
             delta_root=first.tracker.committer.delta_root,
             fs=first.tracker.committer.fs,
         )

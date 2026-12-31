@@ -343,7 +343,6 @@ def _check_startup_state(selected: Sequence[str], purpose: str) -> None:
         ):
             msg = f"Application {name} still has pending registrations for {purpose}"
             error = ApplicationRegistrationError(msg)
-            error.envelope.recovery_hint = "RETRY_LATER"
             error.envelope.hint = "Retry after the other application import finishes."
             raise error
     for failed in _failed_imports.copy():

@@ -1,10 +1,8 @@
 """Public registry surface: ``list_operations``, ``describe``, ``examples``.
 
-These three calls back the MCP server's
-``artisan_list_operations`` / ``artisan_describe_operation`` /
-``artisan_examples`` tools. The registry self-populates as a side effect
-of importing op modules; callers may invoke
-``artisan.registry.discover()`` for explicit module loading and attribution.
+The registry self-populates as a side effect of importing op modules; callers
+may invoke ``artisan.registry.discover()`` for explicit module loading and
+attribution.
 """
 
 from __future__ import annotations
@@ -105,8 +103,6 @@ def describe(
                     f"Operation {cls.name!r} is a {cls._kind()}, not a composite; "
                     "params compilation applies only to composites in describe()"
                 ),
-                hint="Use describe_retention() or --retention with --params to validate parameters for non-composite operations.",
-                recovery_hint="CHECK_INPUT",
             )
         return cls.to_metadata(params=params)
     return cls.to_metadata()
@@ -145,5 +141,4 @@ def _lookup_definition(name: str) -> RegisteredDefinition:
         message=f"Unknown operation: {name!r}",
         field="name",
         suggestions=suggest(name, registered),
-        recovery_hint="CHECK_INPUT",
     )

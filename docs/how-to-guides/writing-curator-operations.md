@@ -245,9 +245,9 @@ When `runtime_defined_inputs=True`, set `inputs` to an empty dict `{}` — input
 role names are provided by the caller at pipeline construction time. You do not
 need an `InputRole` enum in this case.
 
-When `outputs` is non-empty, you must define an `OutputRole(StrEnum)` inner
-class whose values match the `outputs` dict keys. The framework validates this
-match at class definition time.
+When `outputs` is non-empty, you may define an optional `OutputRole(StrEnum)`
+inner class whose values match the `outputs` dict keys. When declared, the
+framework validates this match at class definition time.
 
 For curator input and output validation:
 
@@ -768,7 +768,7 @@ etc.).
 
 | Problem | Cause | Fix |
 |---------|-------|-----|
-| `TypeError: must define OutputRole` | Missing `OutputRole(StrEnum)` inner class | Add enum with values matching `outputs` keys |
+| `TypeError: OutputRole values must match outputs keys` | Declared `OutputRole(StrEnum)` values diverge from `outputs` keys | Match `OutputRole` values to `outputs` keys (or omit `OutputRole`) |
 | `NotImplementedError` from `execute_curator` | Forgot to override the method | Implement `execute_curator` on your subclass |
 | Empty `inputs` dict | Input role name mismatch | Check that `pipeline.run(inputs={...})` keys match what the operation expects |
 | `ArtifactResult` with invalid drafts | Missing required content or inconsistent identity | Validate the draft's content; the framework supplies an omitted pipeline origin |

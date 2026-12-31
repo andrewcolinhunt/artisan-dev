@@ -53,10 +53,11 @@ most one per isolated callback entry.
 
 ## Define a reviewable contract
 
-Declare `name`, matching role enums and typed input/output specs, then parameters
-and lifecycle methods. Role enum values must match the spec keys. Parameters
-belong in a nested Pydantic `Params` model and matching `params` field; document
-them with field descriptions or an Attributes section. Omit both when unnecessary.
+Declare `name`, typed input/output specs (with optional `InputRole`/`OutputRole`
+`StrEnum`s, validated against spec keys when declared), then parameters and
+lifecycle methods. Parameters belong in a nested Pydantic `Params` model and
+matching `params` field; document them with field descriptions or an Attributes
+section. Omit both when unnecessary.
 
 For each output, decide whether it is required and which parent roles it uses.
 Creators and artifact-producing curators declare `derives_from` explicitly:
@@ -136,15 +137,16 @@ application distribution. `name=` selects a named Pixi environment. A declaratio
 performs no installation. Choose the packaging tier that fits the dependency:
 
 1. **First-party adapters and Python wrappers:** declare `{ path = "." }` (or a
-   subdirectory under the manifest root) using Artisan's static Hatch profile so
-   Artisan builds deterministic derived wheels on demand instead of committing
-   prebuilt wrapper `.whl` files.
+   subdirectory under the manifest root) using any standard PEP 517 backend
+   (`hatchling`, `setuptools`, `flit`, `maturin`, `scikit-build-core`,
+   `uv_build`, etc.) so Artisan builds local wheels on demand with `uv` instead
+   of committing prebuilt wrapper `.whl` files.
 2. **Third-party or patched wheels shared across independent operations:** prefer
    PyPI or conda-forge, or host immutable wheels behind a static PEP 503 simple
    index and declare `{ version = "==...", index = "https://<host>/simple/<channel>/" }`.
-   Pixi 0.83.0 records and verifies a top-level `sha256:` entry in `pixi.lock`
-   for index-resolved packages (including offline), whereas `#sha256=` fragments
-   on `direct+https://` URLs are ignored during lock and install.
+   Pixi records and verifies a top-level `sha256:` entry in `pixi.lock` for
+   index-resolved packages (including offline), whereas `#sha256=` fragments on
+   `direct+https://` URLs are ignored during lock and install.
 3. **Coupled operation families sharing a local wheel:** share one `pixi.toml`
    and `pixi.lock` with named `[environments]` and a sibling wheel directory
    beneath that manifest root. Artisan materializes unselected local `.whl`
@@ -154,15 +156,11 @@ performs no installation. Choose the packaging tier that fits the dependency:
 See [environments and hygiene](references/environments-and-hygiene.md).
 
 `EnvironmentSource` hashes only the selected environment and platform slices
-(`selected_manifest_sha256`, `selected_lock_sha256`) and narrows
-`source_membership()` to declared package roots. Unselected Pixi environments,
-tasks, and platforms, lint/docs/dev tool sections, TOML comments, unrelated
-repository-root directories (`docs/`, `tests/`, `scripts/`), and `project.readme`
-edits (when not packaged into the wheel or listed in `assets`) do not invalidate
-caches; `.gitignore`/`.hgignore` and Hatch `license-files` remain tracked for
-wheel soundness. Two build requirements still apply: unselected local directory
-packages present in a shared lockfile must keep static Hatch metadata for
-canonical lock validation (or be replaced with an ordinary wheel), and custom
+(`selected_manifest_sha256`, `selected_lock_sha256`), declared assets and
+activation scripts, local package source fingerprints, and semantic wheel
+digests. Unselected Pixi environments, tasks, and platforms, lint/docs/dev tool
+sections, TOML comments, and unpackaged `project.readme` edits (when not
+packaged into the wheel or listed in `assets`) do not invalidate caches. Custom
 Modal `base_image` overrides must provide `git` when any locked environment
 contains `git+` PyPI dependencies.
 

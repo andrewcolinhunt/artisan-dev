@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 
-from artisan.execution.environments.command_witness import prepare_command_witness
 from artisan.execution.environments.container_runtime import (
     ApptainerRuntime,
     DockerRuntime,
@@ -34,7 +33,6 @@ def main() -> None:
     )
     source = Environment.from_pixi(Path(__file__).parent / "source/pyproject.toml")
     docker = DockerRuntime(Path("/usr/bin/docker"))
-    prepare_command_witness(root)
     oci = prepare_oci_environment(
         source, cache_root=root, docker=docker, base_image=args.base_image
     )

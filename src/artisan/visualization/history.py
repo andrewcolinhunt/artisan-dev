@@ -6,21 +6,20 @@ import difflib
 import json
 import os
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import polars as pl
 from pydantic_core import to_jsonable_python
 
-from artisan.errors import ArtisanError, ErrorCode
+from artisan.errors import ArtisanError, ErrorCode, StoreIntegrityError
+from artisan.schemas.composites.plan import DefinitionIdentity, ExecutionRecipe
+from artisan.schemas.enums import TablePath
+from artisan.schemas.orchestration.step_lifecycle import StepStatus
 
 if TYPE_CHECKING:
-    from artisan.schemas.composites.plan import DefinitionIdentity, ExecutionRecipe
     from artisan.schemas.execution.storage_config import StorageConfig
     from artisan.schemas.orchestration.step_state import StepState
-    from artisan.schemas.provenance.projection import ProjectedOccurrence
-    from artisan.storage.io.retained_read import RetainedReadSnapshot
-    from artisan.storage.io.step_result_plan import StepResultPlan
+    from artisan.storage.core.fixed_store_view import FixedStoreView
 
 _SCHEMA: dict[str, pl.DataType | type[pl.DataType]] = {
     "pipeline_run_id": pl.String,
@@ -41,16 +40,6 @@ _SCHEMA: dict[str, pl.DataType | type[pl.DataType]] = {
 }
 
 
-@dataclass(frozen=True)
-class _Output:
-    """One accepted output and the step attempt that first executed it."""
-
-    role: str
-    item: ProjectedOccurrence
-    executed_by: str
-    produced: bool
-
-
 def read_history(
     store: str | os.PathLike[str],
     *,
@@ -64,78 +53,43 @@ def read_history(
     files_root: str | None = None,
     storage: StorageConfig | None = None,
 ) -> pl.DataFrame:
-    """List the accepted outputs of every run with the settings behind them.
-
-    Each run contributes the current attempt at each of its steps, so content
-    that several runs produced appears once for each. Steps that are not
-    finished successfully add no rows. Filters combine with AND.
-
-    ``params``, ``called_params`` and ``other_settings`` hold settings as
-    recorded, so their names can differ between versions of an operation.
-    Compare all three before calling two settings equal. They do not cover
-    installed software. Redacted values stay redacted.
-
-    Args:
-        store: Delta root of one store.
-        pipeline_run_id: Exact run ID.
-        run_name: Pipeline name given to the run. Replays have none.
-        operation: Full import path or class name.
-        step_name: Exact step name.
-        artifact_type: Artifact type of the outputs.
-        artifact_ids: Artifact IDs of the outputs.
-        params: Required values of the step's own top-level parameters. Numbers
-            match by value, and booleans match only booleans. A nested value
-            must be complete, as recorded: a model such as ``Criterion`` is
-            recorded with every field, so a partial dictionary matches nothing.
-        files_root: Managed carrier root. Local stores default to sibling files.
-        storage: Storage configuration for the store.
-
-    Returns:
-        One row per run, step, role and artifact, with columns
-        ``pipeline_run_id``, ``run_name``, ``step_number``, ``step_name``,
-        ``step_run_id``, ``operation``, ``params`` (JSON text of the step's own
-        parameters), ``called_params`` (JSON text listing each inner call's
-        ``path``, ``operation`` and fixed ``params``; null without inner
-        calls), ``other_settings`` (JSON text of every other recorded setting
-        of the step and its calls, such as versions, tools and grouping),
-        ``role``, ``artifact_type``, ``artifact_id``, ``produced`` (False when
-        the step passed an input through; True for a stored artifact that a
-        custom curator returned without receiving it), ``reused_from`` (the run that first
-        executed it, null if this run did) and ``finished_at``.
-
-    Raises:
-        ArtisanError: A name in ``params`` that no step matching the other step
-            filters records.
-        StoreIntegrityError: Required evidence is missing or inconsistent.
-    """
+    """List the accepted outputs of every run with the settings behind them."""
+    from artisan.storage.core.fixed_store_view import FixedStoreView
     from artisan.storage.core.step_history import read_step_history
     from artisan.storage.io.retained_store import open_configured_store
 
     committer = open_configured_store(
         os.fspath(store), files_root=files_root, storage=storage
     )
-    with committer._read_snapshot() as read:
-        _, attempts = read_step_history(read)
-        names = {
-            state.pipeline_run_id: state.run_name
-            for state in attempts
-            if state.run_name is not None
-        }
-        steps = [
-            state
-            for state in _current_steps(attempts)
-            if pipeline_run_id in (None, state.pipeline_run_id)
-            and run_name in (None, names.get(state.pipeline_run_id))
-            and step_name in (None, state.step_name)
-            and operation
-            in (None, state.operation_class, state.operation_class.rsplit(".", 1)[-1])
-        ]
-        if params:
-            steps = _steps_with_params(steps, to_jsonable_python(dict(params)))
-        run_of = {state.step_run_id: state.pipeline_run_id for state in attempts}
-        rows = [
-            row for state in steps for row in _step_rows(read, state, names, run_of)
-        ]
+    view = FixedStoreView(committer, committer.capture_snapshot())
+    _, attempts = read_step_history(view)
+    names = {
+        state.pipeline_run_id: state.run_name
+        for state in attempts
+        if state.run_name is not None
+    }
+    steps = [
+        state
+        for state in _current_steps(attempts)
+        if pipeline_run_id in (None, state.pipeline_run_id)
+        and run_name in (None, names.get(state.pipeline_run_id))
+        and step_name in (None, state.step_name)
+        and operation
+        in (None, state.operation_class, state.operation_class.rsplit(".", 1)[-1])
+    ]
+    if params:
+        steps = _steps_with_params(steps, to_jsonable_python(dict(params)))
+
+    # Map unit_id -> pipeline_run_id for reuse attribution in one scan.
+    units_runs = dict(
+        view.scan_raw(TablePath.UNITS)
+        .select("unit_id", "pipeline_run_id")
+        .collect()
+        .iter_rows()
+    )
+    rows = [
+        row for state in steps for row in _step_rows(view, state, names, units_runs)
+    ]
     frame = pl.DataFrame(rows, schema=_SCHEMA)
     if artifact_type is not None:
         frame = frame.filter(pl.col("artifact_type") == artifact_type)
@@ -166,7 +120,6 @@ def _steps_with_params(
                 error_type="validation",
                 field=f"params.{name}",
                 suggestions=difflib.get_close_matches(name, known),
-                recovery_hint="CHECK_INPUT",
             )
     return [
         state
@@ -191,21 +144,18 @@ def _same_value(recorded: Any, wanted: Any) -> bool:
 
 
 def _step_rows(
-    read: RetainedReadSnapshot,
+    view: FixedStoreView,
     state: StepState,
     names: Mapping[str, str],
-    run_of: Mapping[str, str],
+    units_runs: Mapping[str, str],
 ) -> Iterator[dict[str, Any]]:
     """Yield one row per role and artifact of a successfully finished step."""
-    from artisan.orchestration.engine.retained_artifact_query import _accepted_source
-    from artisan.schemas.orchestration.step_lifecycle import StepStatus
-    from artisan.storage.io.step_result_plan import StepResultPlan
-
     if state.status not in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}:
         return
-    source = _accepted_source(read, state)
-    plan = read.completed_control_plan(f"step_result:{state.step_run_id}")
-    assert isinstance(plan, StepResultPlan)
+    if not state.recipe_json:
+        msg = f"Completed step {state.step_run_id} lacks a persisted ExecutionRecipe"
+        raise StoreIntegrityError(msg)
+    recipe = ExecutionRecipe.model_validate_json(state.recipe_json)
     step = {
         "pipeline_run_id": state.pipeline_run_id,
         "run_name": names.get(state.pipeline_run_id),
@@ -214,54 +164,67 @@ def _step_rows(
         "step_run_id": state.step_run_id,
         "operation": state.operation_class,
         "params": state.params_json,
-        "called_params": called_params(plan.admission.recipe),
-        "other_settings": recipe_settings(plan.admission.recipe),
+        "called_params": called_params(recipe),
+        "other_settings": recipe_settings(recipe),
         "finished_at": state.timestamp,
     }
+    settled_units = (
+        view.scan_raw(TablePath.UNITS)
+        .filter(
+            (pl.col("step_run_id") == state.step_run_id)
+            & pl.col("status").is_in(["completed", "reused"])
+        )
+        .select("unit_id", "reused_from_unit_id")
+        .collect()
+    )
+    if settled_units.is_empty():
+        return
+    reused_by_unit = dict(settled_units.iter_rows())
+    unit_ids = list(reused_by_unit)
+    occ_df = (
+        view.scan_raw(TablePath.PROVENANCE_OCCURRENCES)
+        .filter(pl.col("unit_id").is_in(unit_ids))
+        .select(
+            "unit_id", "kind", "role", "occurrence_key", "artifact_id", "artifact_type"
+        )
+        .collect()
+    )
+    boundary_keys = {
+        (uid, okey)
+        for uid, kind, _role, okey, _aid, _atype in occ_df.iter_rows()
+        if kind in {"input", "context"}
+    }
     rows: dict[tuple[str, str], dict[str, Any]] = {}
-    for output in _outputs(read, state, source):
-        executed_in = run_of[output.executed_by]
+    for uid, kind, role, okey, artifact_id, artifact_type in occ_df.iter_rows():
+        if kind != "output" or role is None:
+            continue
+        origin_uid = reused_by_unit[uid]
+        executed_in = (
+            units_runs.get(origin_uid, state.pipeline_run_id)
+            if origin_uid is not None
+            else state.pipeline_run_id
+        )
         reused_from = None if executed_in == state.pipeline_run_id else executed_in
-        key = output.role, output.item.artifact_id
+        produced = (uid, okey) not in boundary_keys
+        key = (role, artifact_id)
         row = rows.get(key)
         if row is None:
             rows[key] = step | {
-                "role": output.role,
-                "artifact_type": output.item.artifact_type,
-                "artifact_id": output.item.artifact_id,
-                "produced": output.produced,
+                "role": role,
+                "artifact_type": artifact_type,
+                "artifact_id": artifact_id,
+                "produced": produced,
                 "reused_from": reused_from,
             }
             continue
-        # Equal content from several units: this run's own work takes priority.
-        row["produced"] = row["produced"] or output.produced
+        row["produced"] = row["produced"] or produced
         if reused_from is None:
             row["reused_from"] = None
     yield from rows.values()
 
 
-def _outputs(
-    read: RetainedReadSnapshot, state: StepState, source: StepResultPlan
-) -> Iterator[_Output]:
-    from artisan.orchestration.engine.retained_artifact_query import _source_exports
-
-    deliveries = {
-        receipt.delivery.delivery_id: (
-            receipt.delivery.attempt.assignment.step_run_id,
-            read.projection_metadata(receipt).boundary_addresses(),
-        )
-        for receipt in source.selected_receipts
-    }
-    for reference, role, item in _source_exports(read, state):
-        executed_by, passed_through = deliveries[reference.delivery_id]
-        yield _Output(role, item, executed_by, item.address not in passed_through)
-
-
 def recipe_settings(recipe: ExecutionRecipe) -> str:
-    """Serialize everything the recipe's cache identity covers but parameters.
-
-    ``params`` and ``called_params`` hold the parameters left out here.
-    """
+    """Serialize everything the recipe's cache identity covers but parameters."""
     return _settings_json(
         _without_keys(
             recipe.model_dump(mode="json"), {"params_json", "fixed_params_json"}
@@ -300,7 +263,6 @@ def _inner_calls(
         yield from _inner_calls(call.recipe, path)
     for called in recipe.called_operations:
         path = (*parents, called.key)
-        # The parent can supply any unfixed field on each call.
         yield _call_entry(path, called.definition, called.fixed_params_json)
         if called.composite_recipe is not None:
             yield from _inner_calls(called.composite_recipe, path)

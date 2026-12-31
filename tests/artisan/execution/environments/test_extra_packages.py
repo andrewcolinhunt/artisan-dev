@@ -13,21 +13,20 @@ from unittest.mock import patch
 import pytest
 from fixtures.prepared_layout import write_prepared_environment
 
-from artisan.execution.environments import _wheel_builder, container_source, native
-from artisan.execution.environments.native import (
-    _NATIVE_LOOKUP_CACHE,
-    lookup_native_environment,
-)
-from artisan.execution.environments.observed_sources import observed_editable_sources
-from artisan.execution.environments.pixi import native_platform
-from artisan.execution.environments.source import (
-    read_environment_inputs,
-    relative_path,
-)
-from artisan.execution.environments.source_membership import (
+from artisan.execution.environments import container_source, native
+from artisan.execution.environments.local_packages import (
+    build_local_packages,
     package_root,
     source_matches,
     verify_current_source,
+)
+from artisan.execution.environments.native import lookup_native_environment
+from artisan.execution.environments.observed_sources import observed_editable_sources
+from artisan.execution.environments.pixi import native_platform
+from artisan.execution.environments.source import (
+    capture_environment_source,
+    read_environment_inputs,
+    relative_path,
 )
 from artisan.execution.runtime_compatibility import (
     capture_runtime_compatibility,
@@ -48,7 +47,6 @@ from artisan.schemas.execution.prepared_environment import (
     NATIVE_OVERLAY_DIRECTORY,
     LocalPackageSource,
     PreparedNativeEnvironment,
-    SourcePayload,
     is_overlay_root,
     overlay_root_for,
 )
@@ -61,7 +59,7 @@ def _write_base_env(root: Path, *, with_local_pkg: bool = True) -> Path:
     if with_local_pkg:
         (root / "pyproject.toml").write_text(
             '[project]\nname="base-app"\nversion="0.2.0"\nrequires-python=">=3.12"\n'
-            '[build-system]\nrequires=["hatchling==1.31.0"]\nbuild-backend="hatchling.build"\n'
+            '[build-system]\nrequires=["hatchling"]\nbuild-backend="hatchling.build"\n'
             '[tool.hatch.build.targets.wheel]\npackages=["src/base_app"]\n'
             '[tool.pixi.workspace]\nname="base-app"\nplatforms=["linux-64"]\n'
         )
@@ -139,7 +137,7 @@ def _write_overlay(
     (root / module_name).mkdir(parents=True, exist_ok=True)
     deps_toml = json.dumps(dependencies or [])
     (root / "pyproject.toml").write_text(
-        '[build-system]\nrequires=["hatchling==1.31.0"]\nbuild-backend="hatchling.build"\n'
+        '[build-system]\nrequires=["hatchling"]\nbuild-backend="hatchling.build"\n'
         f'[project]\nname="{dist_name}"\nversion="{version}"\n'
         f'requires-python="{requires_python}"\ndependencies={deps_toml}\n'
         f"{extra_pyproject}"
@@ -187,10 +185,8 @@ def test_reserved_overlay_directory_cannot_be_used_as_ordinary_input() -> None:
             root=f"{NATIVE_OVERLAY_DIRECTORY}/wrong-name",
             name="my-exp",
             version="0.1.0",
-            files=("pyproject.toml",),
-            payloads=(SourcePayload(path="a.py", source="pyproject.toml"),),
-            scan_roots=("my_exp",),
-            membership_sha256="a" * 64,
+            top_level_modules=("my_exp",),
+            source_fingerprint="a" * 64,
         )
 
 
@@ -435,15 +431,13 @@ def test_real_hatchling_overlay_zero_host_paths_invalidation_and_modal_layer_sta
     assert (ctx_v2 / "worker-code.tar.xz").read_bytes() != v1_code_bytes
 
 
-def test_native_lookup_cache_tracks_overlay_edits_and_separates_cache_keys(
+def test_native_lookup_tracks_overlay_edits_and_separates_declarations(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     if sys.platform != "linux" or platform.machine() != "x86_64":
         pytest.skip("Real Hatchling builder check requires Linux x86-64")
 
-    _NATIVE_LOOKUP_CACHE.clear()
     platform_name = native_platform()
-    builder_cache = LocalRunner().cache_root
     base_manifest = _write_base_env(tmp_path / "base", with_local_pkg=False)
     overlay_dir = _write_overlay(
         tmp_path / "exp_cache_test",
@@ -457,17 +451,13 @@ def test_native_lookup_cache_tracks_overlay_edits_and_separates_cache_keys(
 
     # Populate synthetic completed native binding for the overlay environment.
     inputs = read_environment_inputs(decl_overlay, platform=platform_name)
-    build_source = _wheel_builder.capture_build_source(
-        inputs, cache_root=builder_cache, selected_platform=platform_name
-    )
-    build_workspace = tmp_path / "build"
-    build_source.captured.write(build_workspace)
-    wheels, _ = _wheel_builder.build_wheels(build_source, build_workspace)
+    built = build_local_packages(inputs, output_dir=tmp_path / "wheels")
+    captured = capture_environment_source(inputs, built.sources)
     target = write_prepared_environment(
         env_cache,
         inputs,
-        build_source.captured,
-        wheels=wheels,
+        captured,
+        wheels=built.wheels,
         platform=platform_name,
     )
 
@@ -477,12 +467,11 @@ def test_native_lookup_cache_tracks_overlay_edits_and_separates_cache_keys(
         patch("subprocess.Popen", side_effect=AssertionError("subprocess")),
     ):
         assert lookup_native_environment(decl_overlay, cache_root=env_cache) == target
-        # Second lookup hits the in-process stat snapshot cache.
         assert lookup_native_environment(decl_overlay, cache_root=env_cache) == target
         # Base declaration without extra_packages does NOT match the overlay target.
         with pytest.raises(ValueError, match="prepare explicitly"):
             lookup_native_environment(decl_plain, cache_root=env_cache)
-        # Editing a file inside the overlay invalidates the cached snapshot and lookup.
+        # Editing a file inside the overlay invalidates lookup.
         (overlay_dir / "exp_cache_test/__init__.py").write_text("VALUE = 2\n")
         with pytest.raises(ValueError, match="prepare explicitly"):
             lookup_native_environment(decl_overlay, cache_root=env_cache)
@@ -495,7 +484,6 @@ def test_driver_ownership_and_modal_compatibility_without_installing_overlay(
         pytest.skip("Real Hatchling builder check requires Linux x86-64")
 
     platform_name = native_platform()
-    builder_cache = LocalRunner().cache_root
     base_manifest = _write_base_env(tmp_path / "base", with_local_pkg=False)
     overlay_dir = _write_overlay(
         tmp_path / "uninstalled_exp",
@@ -510,12 +498,10 @@ def test_driver_ownership_and_modal_compatibility_without_installing_overlay(
     )
     decl = Environment.from_pixi(base_manifest, extra_packages=(overlay_dir,))
     inputs = read_environment_inputs(decl, platform=platform_name)
-    build_source = _wheel_builder.capture_build_source(
-        inputs, cache_root=builder_cache, selected_platform=platform_name
-    )
+    built = build_local_packages(inputs, output_dir=tmp_path / "wheels")
+    captured = capture_environment_source(inputs, built.sources)
     workspace = tmp_path / "prepared_workspace"
-    build_source.captured.write(workspace)
-    wheels, _ = _wheel_builder.build_wheels(build_source, workspace)
+    captured.write(workspace)
     base_compat = capture_runtime_compatibility()
     worker_compat = base_compat.model_copy(
         update={
@@ -533,9 +519,9 @@ def test_driver_ownership_and_modal_compatibility_without_installing_overlay(
         }
     )
     target = PreparedNativeEnvironment(
-        source=build_source.captured.source,
+        source=captured.source,
         platform=platform_name,
-        wheels=wheels,
+        wheels=built.wheels,
         compatibility=worker_compat,
         workspace=workspace,
         prefix=workspace / ".pixi/envs/default",
@@ -670,10 +656,10 @@ def test_overlay_with_readme_preserves_digest_worker_deps_and_dependency_key(
     )
     v1_source = v1_inputs.captured.source
     assert v1_source.placeholders == ()
-    assert v1_source.readme_placeholders == (
-        ".artisan-overlays/exp-readme/README.md",
-        "README.md",
-    )
+    assert {pkg.root: pkg.ignored_readme for pkg in v1_source.packages} == {
+        ".": "README.md",
+        ".artisan-overlays/exp-readme": "README.md",
+    }
     v1_deps_cmds = container_source.write_worker_deps_payload(
         v1_inputs, ctx_v1, workspace=Path("/opt/artisan/worker")
     )
@@ -687,7 +673,6 @@ def test_overlay_with_readme_preserves_digest_worker_deps_and_dependency_key(
     v1_code_cmds = container_source.write_worker_code_payload(
         v1_inputs, ctx_v1, workspace=Path("/opt/artisan/worker")
     )
-    v1_code_bytes = (ctx_v1 / "worker-code.tar.xz").read_bytes()
     v1_env_inputs = read_environment_inputs(decl_overlay, platform=platform_name)
     v1_dep_key = _dependency_key(
         v1_source,
@@ -696,7 +681,7 @@ def test_overlay_with_readme_preserves_digest_worker_deps_and_dependency_key(
     )
     assert v1_dep_key == base_dep_key
 
-    # 3. Edit both base and overlay READMEs: digest, lookup, deps, and code tarballs stay identical!
+    # 3. Edit both base and overlay READMEs: digest, semantic wheels, lookup, and deps stay identical!
     (base_dir / "README.md").write_text("# Base README v2\n\nExtra docs.\n")
     (overlay_dir / "README.md").write_text("# Overlay README v2\n\nMore prose.\n")
     v2_env_inputs = read_environment_inputs(decl_overlay, platform=platform_name)
@@ -719,7 +704,6 @@ def test_overlay_with_readme_preserves_digest_worker_deps_and_dependency_key(
         v2_inputs, ctx_v2, workspace=Path("/opt/artisan/worker")
     )
     assert v2_code_cmds == v1_code_cmds
-    assert (ctx_v2 / "worker-code.tar.xz").read_bytes() == v1_code_bytes
     v2_dep_key = _dependency_key(
         v2_inputs.captured.source,
         _select_dependency_inputs(v2_env_inputs, v2_inputs.captured.source),

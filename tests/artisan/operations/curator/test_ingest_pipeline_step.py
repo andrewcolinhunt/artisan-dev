@@ -10,7 +10,7 @@ from deltalake import DeltaTable
 from fixtures.run_outputs import commit_outputs
 from pydantic import ValidationError
 
-from artisan.errors import StoreIntegrityError
+from artisan.errors import ArtifactIntegrityError
 from artisan.operations.curator.ingest_pipeline_step import IngestPipelineStep
 from artisan.schemas.artifact.csv import CSVArtifact
 from artisan.schemas.artifact.metric import MetricArtifact
@@ -241,5 +241,5 @@ def test_ingest_missing_typed_content_fails_before_success(
     assert table.to_pyarrow_table().column("artifact_id").to_pylist() == [
         artifacts[1].artifact_id
     ]
-    with pytest.raises(StoreIntegrityError, match="missing artifacts/csvs rows"):
+    with pytest.raises(ArtifactIntegrityError, match="missing from the store"):
         _execute(_operation(tmp_path))

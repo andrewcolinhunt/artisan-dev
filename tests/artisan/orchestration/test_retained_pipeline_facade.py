@@ -19,7 +19,7 @@ from fixtures.retained_pipeline import NativePipelineRunner
 
 from artisan.errors import PersistenceIntegrityError, StoreIntegrityError
 from artisan.orchestration import pipeline_manager as module
-from artisan.orchestration.engine.retained_step_results import RetainedStepResults
+from artisan.orchestration.engine.pipeline_recovery import recover_pipeline_results
 from artisan.orchestration.pipeline_manager import PipelineManager
 from artisan.orchestration.runners.assignment import AssignmentLaunchError
 from artisan.schemas.enums import TablePath
@@ -262,7 +262,6 @@ def test_latest_pending_and_failed_attempt_masks_older_success_and_declarations(
 
 def test_finalize_surfaces_closed_controller_failure_instead_of_prior_success(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     pipeline = _pipeline(tmp_path)
     pipeline.run(Transform, inputs={"structure": [structure(0)]})
@@ -270,15 +269,18 @@ def test_finalize_surfaces_closed_controller_failure_instead_of_prior_success(
     class Interrupted(BaseException):
         pass
 
-    def fail(self: RetainedStepResults, checkpoint: str) -> None:
-        if checkpoint == "plan":
+    def fail(stage: str, _table_path: str | None) -> None:
+        if stage == "phase4_units":
             msg = "controller interrupted before terminal selection"
             raise Interrupted(msg)
 
-    monkeypatch.setattr(RetainedStepResults, "_checkpoint", fail)
-    future = pipeline.submit(Transform, inputs={"structure": [structure(2)]})
-    with pytest.raises(Interrupted, match="controller interrupted"):
-        future.result(5)
+    pipeline._committer._checkpoint = fail
+    try:
+        future = pipeline.submit(Transform, inputs={"structure": [structure(2)]})
+        with pytest.raises(Interrupted, match="controller interrupted"):
+            future.result(5)
+    finally:
+        pipeline._committer._checkpoint = None
     assert pipeline.ownership_state() == OwnershipState.CLOSED
     assert len(pipeline) == 1
     for _ in range(2):
@@ -497,42 +499,45 @@ def test_forgotten_pipeline_releases_sink_without_claiming_worker_cleanup(
 
 
 def test_future_status_and_get_step_share_terminal_authority(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     class InterruptedPublication(BaseException):
         pass
 
-    def interrupt_before_completion(
-        results: RetainedStepResults, checkpoint: str
-    ) -> None:
-        if checkpoint == "terminal":
+    def interrupt_before_completion(stage: str, _table_path: str | None) -> None:
+        if stage == "phase4_units":
             raise InterruptedPublication
 
     pipeline = _pipeline(tmp_path)
-    with monkeypatch.context() as patch:
-        patch.setattr(RetainedStepResults, "_checkpoint", interrupt_before_completion)
+    pipeline._committer._checkpoint = interrupt_before_completion
+    try:
         future = pipeline.submit(Transform, inputs={"structure": [structure(0)]})
         with pytest.raises(InterruptedPublication):
             future.result(timeout=30)
+    finally:
+        pipeline._committer._checkpoint = None
 
     assert future.status == StepStatus.RUNNING
     with pytest.raises(ValueError, match="not ready"):
         pipeline.get_step(future.step_number)
 
-    tracker = pipeline_tracker(pipeline)
     step_run_id = future.output("structure").source.step_run_id
-    expected = RetainedStepResults(tracker).recover(step_run_id)
+    recovered = recover_pipeline_results(
+        pipeline._committer,
+        pipeline_run_id=pipeline.config.pipeline_run_id,
+        staging_root=pipeline.config.staging_root,
+    )
+    expected = next(state for state in recovered if state.step_run_id == step_run_id)
     assert (
         future.status == pipeline.get_step(future.step_number).status == expected.status
     )
     assert pipeline.finalize()["overall_success"]
 
-    steps = uri_join(tracker.committer.delta_root, TablePath.STEPS.value)
+    steps = uri_join(pipeline._committer.delta_root, TablePath.STEPS.value)
     rows = pl.read_delta(steps)
-    rows.filter(pl.col("logical_commit_id").is_null()).write_delta(
-        steps, mode="overwrite"
-    )
-    with pytest.raises(StoreIntegrityError, match="missing"):
+    pl.concat([rows, rows.tail(1)]).write_delta(steps, mode="overwrite")
+    pipeline._committer.invalidate_handles()
+    with pytest.raises(StoreIntegrityError, match="state_sequence"):
         _ = future.status
-    with pytest.raises(StoreIntegrityError, match="missing"):
+    with pytest.raises(StoreIntegrityError, match="state_sequence"):
         pipeline.get_step(future.step_number)

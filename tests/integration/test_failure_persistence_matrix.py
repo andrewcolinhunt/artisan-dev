@@ -281,7 +281,7 @@ def test_cancelled_steps_report_the_reasons_that_were_stored(
 def test_unqualified_command_exit_does_not_claim_scientific_failure(
     pipeline_env: dict[str, str],
 ) -> None:
-    """A command without the prepared exit witness remains infrastructure evidence."""
+    """A command without exit classification remains infrastructure evidence."""
     from artisan.orchestration.engine.retained_execution_query import (
         read_retained_execution_membership,
     )
@@ -305,10 +305,13 @@ def test_unqualified_command_exit_does_not_claim_scientific_failure(
     assert "Command failed with exit code 1" in failure["error"]
     _assert_short_error(pipeline_env, 0)
     (attempt,) = future.dispatched_attempts()
-    decision = pipeline_store(pipeline).journal.state(attempt.assignment)
-    assert decision is not None
-    assert decision.cancelled
-    assert decision.winner is None
+    units = pl.read_delta(
+        str(Path(pipeline_env["delta_root"]) / "orchestration/units")
+    ).filter(
+        (pl.col("step_run_id") == attempt.assignment.step_run_id)
+        & (pl.col("unit_index") == attempt.assignment.unit_index)
+    )
+    assert units["status"].to_list() == ["cancelled"]
 
 
 @pytest.mark.parametrize(

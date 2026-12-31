@@ -11,7 +11,6 @@ import hashlib
 import importlib
 import importlib.metadata
 import json
-import os
 import shutil
 import signal
 import sys
@@ -245,7 +244,6 @@ def main() -> int:
     previous = signal.signal(signal.SIGALRM, _expire)
     started = time.monotonic()
     signal.setitimer(signal.ITIMER_REAL, 900)
-    os.environ["MODAL_IMAGE_BUILDER_VERSION"] = "2025.06"
     try:
         run_group(
             args.case,

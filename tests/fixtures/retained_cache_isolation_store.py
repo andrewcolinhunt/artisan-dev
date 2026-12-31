@@ -11,12 +11,16 @@ from artisan.execution.recording.delivery_diagnostics import (
     publish_delivery_diagnostics,
 )
 from artisan.schemas import CSVArtifact, MetricArtifact
+from artisan.schemas.execution.assignment import AssignmentAttempt, DeliveryIdentity
 from artisan.schemas.execution.command_record import CommandRecording
 from artisan.schemas.execution.delivery_diagnostics import (
     DeliveryDiagnostics,
     InvocationDiagnostic,
 )
-from artisan.storage.core.retained_reader import RetainedReader
+from artisan.storage.core.execution_source import (
+    read_execution_source,
+    reconstruct_unit_input_boundary,
+)
 from fixtures.retained_inspection import commit_inspection_attempt, inspection_store
 
 
@@ -37,18 +41,27 @@ class CacheIsolationStore:
 
 
 def observe_execution(root: Path, execution_id: str, duration: float = 2.0) -> None:
-    """Publish explicit optional measurements bound to the actual accepted seal."""
+    """Publish explicit optional measurements bound to the actual accepted unit."""
     committer = inspection_store(root)
-    plan = next(
-        item
-        for item in RetainedReader(committer).completed_plans()
-        if item.receipt.delivery.delivery_id == execution_id
+    source = read_execution_source(committer, execution_id)
+    assert source is not None
+    boundary = reconstruct_unit_input_boundary(committer, source)
+    attempt = AssignmentAttempt(
+        assignment=source.assignment,
+        attempt=0,
+        generation=0,
+        recipe_digest=source.recipe.digest,
+        software_digest=source.software_digest,
+        software_cacheable=source.software_cacheable,
+        input_context_digest=boundary.input_context_digest,
+        match_key=source.match_key,
+        replay_of_execution_run_id=source.replay_of_unit_id,
     )
+    delivery = DeliveryIdentity(attempt=attempt, delivery_id=source.unit_id)
     publish_delivery_diagnostics(
         DeliveryDiagnostics(
             timestamp_start=datetime(2024, 1, 1, tzinfo=UTC),
-            delivery=plan.receipt.delivery,
-            seal_digest=plan.receipt.seal_digest,
+            delivery=delivery,
             outcome="success",
             cleanup="closed",
             duration_seconds=duration,

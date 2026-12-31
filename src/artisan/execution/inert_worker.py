@@ -15,19 +15,19 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from artisan.execution.assignment_reply import AssignmentReply, AssignmentReplyContext
 from artisan.execution.local_call import InertWorkerCall
-from artisan.execution.unit_command_gate import UnitCommandGate
 from artisan.execution.worker_directory import worker_directory_scope
 from artisan.execution.worker_reply import execute_call_directory
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.worker_ownership import OwnershipState
-from artisan.utils._command_supervisor import CLEANUP_SECONDS
 from artisan.utils.command_supervisor import (
+    CLEANUP_SECONDS,
     CommandOwnershipError,
+    CommandScope,
     reject_nested_native_scope,
 )
 
 _lease = threading.Lock()
-_retained: list[tuple[UnitCommandGate, Path | None]] = []
+_retained: list[tuple[CommandScope, Path | None]] = []
 _UNKNOWN = "Worker cleanup could not be confirmed; its lease and scratch are retained"
 _INFRASTRUCTURE = "Worker infrastructure failed before producing a typed reply"
 _CANCELLED = "Worker call cancelled after confirmed cleanup"
@@ -43,7 +43,7 @@ class InertCallControl:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        self._owner = UnitCommandGate()
+        self._owner = CommandScope()
         self._used = False
         self._active = False
         self._deadline: float | None = None
@@ -191,10 +191,10 @@ def execute_inert_call(
             transport.mkdir()
             worker.mkdir()
             if not control._cancelled():
-                call.write(transport, sensitive_values=(gate.secret,))
+                call.write(transport)
                 with worker_directory_scope(worker, preserve_working=preserve_working):
                     if not control._cancelled():
-                        reply = execute_call_directory(transport, attachment=gate)
+                        reply = execute_call_directory(transport, scope=gate)
             if reply is not None:
                 unknown, ownership_diagnostics = _reply_unknown(
                     reply, call.reply_context
@@ -262,7 +262,7 @@ def execute_inert_call(
 
 
 def _finish(
-    owner: UnitCommandGate, *, failed: bool, deadline: float
+    owner: CommandScope, *, failed: bool, deadline: float
 ) -> tuple[bool, BaseException | None]:
     cleanup_error: BaseException | None = None
     if failed:

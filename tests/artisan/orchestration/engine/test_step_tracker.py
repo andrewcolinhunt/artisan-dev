@@ -7,12 +7,17 @@ from pathlib import Path
 
 import polars as pl
 import pytest
-from fixtures.candidate_outputs import prepare_scientific
-from fixtures.retained_readers import lookup_step_hit
+from fixtures.candidate_outputs import (
+    lookup_prepared_step_hit,
+    prepare_scientific,
+    publish_prepared_step,
+)
+from fixtures.retained_acceptance import commit_receipt
 from fixtures.retained_results import retained_case
 
 from artisan.errors import PersistenceIntegrityError, StoreIntegrityError
 from artisan.orchestration.engine.retained_run_status import list_retained_runs
+from artisan.orchestration.engine.retained_step_results import StepUnitFailure
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.enums import CachePolicy
 from artisan.schemas.execution.storage_config import StorageConfig
@@ -24,9 +29,7 @@ from artisan.schemas.orchestration.step_lifecycle import (
 )
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
-from artisan.storage.core.step_history import read_step_attempt, validate_step_history
 from artisan.storage.io.retained_store import create_retained_store
-from artisan.storage.io.step_result_plan import StepUnitFailure
 
 
 def _tracker(root: Path, pipeline_run_id: str = "run") -> RetainedStepTracker:
@@ -82,7 +85,7 @@ def _result(
     raise AssertionError(status)
 
 
-def test_create_attempt_is_pending_and_idempotent(tmp_path) -> None:
+def test_create_attempt_is_pending_and_idempotent(tmp_path: Path) -> None:
     tracker = _tracker(tmp_path)
     record = _record()
     first = tracker.create_attempt(record)
@@ -92,7 +95,7 @@ def test_create_attempt_is_pending_and_idempotent(tmp_path) -> None:
     assert pl.read_delta(str(tmp_path / "orchestration/steps")).height == 1
 
 
-def test_stale_transition_fails_closed(tmp_path) -> None:
+def test_stale_transition_fails_closed(tmp_path: Path) -> None:
     tracker = _tracker(tmp_path)
     tracker.create_attempt(_record())
     tracker.transition("a" * 32, StepStatus.PENDING, StepStatus.RUNNING)
@@ -100,68 +103,16 @@ def test_stale_transition_fails_closed(tmp_path) -> None:
         tracker.transition("a" * 32, StepStatus.PENDING, StepStatus.SKIPPED)
 
 
-def test_terminal_result_must_name_current_attempt(tmp_path) -> None:
-    tracker = _tracker(tmp_path)
-    tracker.create_attempt(_record())
-    tracker.transition("a" * 32, StepStatus.PENDING, StepStatus.RUNNING)
-
-    with pytest.raises(PersistenceIntegrityError, match="current step attempt"):
-        tracker.prepare_terminal_candidate(
-            "a" * 32,
-            StepStatus.RUNNING,
-            StepStatus.SUCCEEDED,
-            step_spec_id="b" * 32,
-            result=_result(step_run_id="c" * 32),
-        )
-
-
-def test_terminal_candidate_reuses_explicit_history_without_reopening(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    tracker = _tracker(tmp_path)
-    tracker.create_attempt(_record())
-    tracker.transition("a" * 32, StepStatus.PENDING, StepStatus.RUNNING)
-    with tracker.committer._read_snapshot() as read:
-        history = read_step_attempt(read, "a" * 32)
-
-    def unexpected_read(*args: object, **kwargs: object) -> None:
-        msg = "Explicit finite evidence must not reopen lifecycle I/O"
-        raise AssertionError(msg)
-
-    monkeypatch.setattr(tracker.committer, "_read_snapshot", unexpected_read)
-    terminal = tracker._terminal_candidate(
-        "a" * 32,
-        StepStatus.RUNNING,
-        StepStatus.SUCCEEDED,
-        step_spec_id="f" * 32,
-        result=_result(),
-        history=history,
-    )
-    assert terminal["state_sequence"].to_list() == [2]
-    assert terminal["status"].to_list() == ["succeeded"]
-    with pytest.raises(PersistenceIntegrityError, match="another step"):
-        tracker._terminal_candidate(
-            "b" * 32,
-            StepStatus.RUNNING,
-            StepStatus.SUCCEEDED,
-            step_spec_id="f" * 32,
-            result=_result(step_run_id="b" * 32),
-            history=history,
-        )
-
-
-def test_cancellation_snapshots_do_not_change_lifecycle(tmp_path) -> None:
+def test_cancellation_snapshots_do_not_change_lifecycle(tmp_path: Path) -> None:
     tracker = _tracker(tmp_path)
     tracker.create_attempt(_record())
     tracker.transition("a" * 32, StepStatus.PENDING, StepStatus.RUNNING)
     requested = tracker.record_cancellation(
         "a" * 32,
-        StepStatus.RUNNING,
         CancellationAcknowledgement(CancellationStatus.REQUESTED),
     )
     confirmed = tracker.record_cancellation(
         "a" * 32,
-        StepStatus.RUNNING,
         CancellationAcknowledgement(CancellationStatus.CONFIRMED, "stopped"),
     )
     terminal = tracker.transition(
@@ -176,194 +127,53 @@ def test_cancellation_snapshots_do_not_change_lifecycle(tmp_path) -> None:
     assert terminal.state_sequence == 4
 
 
-def test_cancelled_transition_requires_persisted_confirmation(tmp_path) -> None:
+def test_conflicting_maximum_sequence_is_rejected(tmp_path: Path) -> None:
     tracker = _tracker(tmp_path)
     tracker.create_attempt(_record())
-
-    with pytest.raises(
-        PersistenceIntegrityError,
-        match="previously persisted acknowledgement",
-    ):
-        tracker.transition(
-            "a" * 32,
-            StepStatus.PENDING,
-            StepStatus.CANCELLED,
-            result=_result(StepStatus.CANCELLED),
-        )
-
-
-@pytest.mark.parametrize("write", ["create", "transition", "cancel"])
-def test_row_decided_before_another_writer_is_refused(
-    tmp_path, monkeypatch: pytest.MonkeyPatch, write: str
-) -> None:
-    tracker, other = _tracker(tmp_path), _tracker(tmp_path, "other")
-    if write != "create":
-        tracker.create_attempt(_record())
-    write_row = tracker._write_row
-
-    def write_after_another_writer(row, steps) -> None:
-        other.create_attempt(_record("b" * 32))
-        write_row(row, steps)
-
-    monkeypatch.setattr(tracker, "_write_row", write_after_another_writer)
-    with pytest.raises(StoreIntegrityError, match="Another process changed the store"):
-        if write == "create":
-            tracker.create_attempt(_record())
-        elif write == "transition":
-            tracker.transition("a" * 32, StepStatus.PENDING, StepStatus.RUNNING)
-        else:
-            tracker.record_cancellation(
-                "a" * 32,
-                StepStatus.PENDING,
-                CancellationAcknowledgement(CancellationStatus.REQUESTED),
-            )
-
-    rows = pl.read_delta(str(tmp_path / "orchestration/steps"))
-    assert rows["state_sequence"].to_list() == [0] * (1 if write == "create" else 2)
-
-
-def test_conflicting_maximum_sequence_is_rejected(tmp_path) -> None:
-    tracker = _tracker(tmp_path)
-    tracker.create_attempt(_record())
-    current = tracker.current_state("a" * 32)
-    row = tracker._state_to_row(current)
-    row.update(status="running", timestamp=datetime.now(UTC))
-    tracker._write_row(row, tracker.committer._snapshot("orchestration/steps"))
-    with pytest.raises(PersistenceIntegrityError, match="conflicting snapshots"):
+    path = str(tmp_path / "orchestration/steps")
+    rows = pl.read_delta(path)
+    duplicate = rows.with_columns(
+        pl.lit("running").alias("status"),
+        pl.lit(datetime.now(UTC)).alias("timestamp"),
+    )
+    pl.concat([rows, duplicate]).write_delta(path, mode="overwrite")
+    tracker.committer.invalidate_handles()
+    with pytest.raises(StoreIntegrityError, match="repeats a state_sequence"):
         tracker.current_state("a" * 32)
 
 
-def test_reader_rejects_combined_status_and_cancellation_change(tmp_path) -> None:
+def test_reader_rejects_illegal_status_transition(tmp_path: Path) -> None:
     tracker = _tracker(tmp_path)
     tracker.create_attempt(_record())
     current = tracker.current_state("a" * 32)
     row = tracker._state_to_row(current)
     row.update(
-        status="cancelled",
+        status="succeeded",
         state_sequence=1,
-        cancellation_status="confirmed",
-        output_roles_json="[]",
-        output_types_json="{}",
         timestamp=datetime.now(UTC),
     )
-    tracker._write_row(row, tracker.committer._snapshot("orchestration/steps"))
-
-    with pytest.raises(PersistenceIntegrityError, match="cannot change status"):
+    tracker.committer.append_step_row(row)
+    with pytest.raises(StoreIntegrityError, match="Invalid step transition"):
         tracker.current_state("a" * 32)
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("output_roles_json", '["other"]'),
-        ("output_types_json", '{"other":"metric"}'),
-    ],
-)
-def test_reader_rejects_changed_output_contract(
-    tmp_path, field: str, value: str
-) -> None:
+def test_reader_rejects_cleared_cancellation_status(tmp_path: Path) -> None:
     tracker = _tracker(tmp_path)
     tracker.create_attempt(_record())
-    tracker.transition("a" * 32, StepStatus.PENDING, StepStatus.RUNNING)
-    rows = pl.read_delta(str(tmp_path / "orchestration/steps")).with_columns(
-        pl.when(pl.col("status") == "running")
-        .then(pl.lit(value))
-        .otherwise(pl.col(field))
-        .alias(field)
-    )
-    rows.write_delta(str(tmp_path / "orchestration/steps"), mode="overwrite")
-
-    with pytest.raises(PersistenceIntegrityError, match="changed output contract"):
-        tracker.current_state("a" * 32)
-
-
-def test_legacy_completed_status_is_rejected(tmp_path) -> None:
-    tracker = _tracker(tmp_path)
-    tracker.create_attempt(_record("a" * 32))
-    rows = pl.read_delta(str(tmp_path / "orchestration/steps"))
-    rows = rows.with_columns(pl.lit("completed").alias("status"))
-    rows.write_delta(str(tmp_path / "orchestration/steps"), mode="overwrite")
-    with pytest.raises(PersistenceIntegrityError, match="legacy status"):
-        tracker.load_current_states("run")
-
-
-@pytest.mark.parametrize("marker", [1, 0, "true", None, [], {}])
-def test_dynamic_output_marker_requires_boolean(tmp_path, marker) -> None:
-    import json
-
-    tracker = _tracker(tmp_path)
-    record = _record().model_copy(
-        update={
-            "compute_options_json": json.dumps({"dynamic_output_roles": marker}),
-            "output_roles_json": "[]",
-            "output_types_json": "{}",
-        }
-    )
-    with pytest.raises(PersistenceIntegrityError, match="Boolean"):
-        tracker.create_attempt(record)
-
-
-def test_dynamic_output_marker_rejects_static_declaration(tmp_path) -> None:
-    tracker = _tracker(tmp_path)
-    record = _record().model_copy(
-        update={
-            "compute_options_json": '{"dynamic_output_roles": true}',
-        }
-    )
-    with pytest.raises(PersistenceIntegrityError, match="contradicts declared outputs"):
-        tracker.create_attempt(record)
-
-
-@pytest.mark.parametrize("new_marker", [False, True])
-def test_dynamic_output_marker_cannot_change_during_attempt(
-    tmp_path, new_marker
-) -> None:
-    import json
-
-    tracker = _tracker(tmp_path)
-    record = _record().model_copy(
-        update={
-            "compute_options_json": json.dumps(
-                {"dynamic_output_roles": not new_marker}
-            ),
-            "output_roles_json": "[]",
-            "output_types_json": "{}",
-        }
-    )
-    tracker.create_attempt(record)
-    tracker.transition(record.step_run_id, StepStatus.PENDING, StepStatus.RUNNING)
-    path = str(tmp_path / "orchestration/steps")
-    pl.read_delta(path).with_columns(
-        pl.when(pl.col("status") == "running")
-        .then(pl.lit(json.dumps({"dynamic_output_roles": new_marker})))
-        .otherwise(pl.col("compute_options_json"))
-        .alias("compute_options_json")
-    ).write_delta(path, mode="overwrite")
-    with pytest.raises(PersistenceIntegrityError, match="changed owner metadata"):
-        tracker.current_state(record.step_run_id)
-
-
-def test_unmarked_empty_declaration_retains_static_history_contract(tmp_path) -> None:
-    tracker = _tracker(tmp_path)
-    record = _record().model_copy(
-        update={
-            "output_roles_json": "[]",
-            "output_types_json": "{}",
-        }
-    )
-    tracker.create_attempt(record)
-    tracker.transition(record.step_run_id, StepStatus.PENDING, StepStatus.RUNNING)
-    candidate = tracker.prepare_terminal_candidate(
+    tracker.record_cancellation(
         "a" * 32,
-        StepStatus.RUNNING,
-        StepStatus.SUCCEEDED,
-        step_spec_id="b" * 32,
-        result=_result(),
+        CancellationAcknowledgement(CancellationStatus.REQUESTED),
     )
-    with tracker.committer._read_snapshot() as read:
-        history = read_step_attempt(read, "a" * 32).rows.sort("state_sequence")
-    with pytest.raises(PersistenceIntegrityError, match="changed output contract"):
-        validate_step_history([*history.to_dicts(), candidate.row(0, named=True)])
+    current = tracker.current_state("a" * 32)
+    row = tracker._state_to_row(current)
+    row.update(
+        cancellation_status=None,
+        state_sequence=2,
+        timestamp=datetime.now(UTC),
+    )
+    tracker.committer.append_step_row(row)
+    with pytest.raises(StoreIntegrityError, match="cannot be cleared"):
+        tracker.current_state("a" * 32)
 
 
 @pytest.mark.parametrize(
@@ -375,27 +185,34 @@ def test_selected_results_preserve_status_counts_and_terminal_idempotency(
 ) -> None:
     committer = _tracker(tmp_path).committer
     case = retained_case(tmp_path / "payload", kind="alias")
-    results, admission, receipts = prepare_scientific(committer, case, count=2)
+    results, prepared, receipts = prepare_scientific(committer, case, count=2)
     succeeded = {StepStatus.SUCCEEDED: 2, StepStatus.PARTIAL: 1, StepStatus.FAILED: 0}[
         status
     ]
     for receipt in receipts[:succeeded]:
-        committer.accept(receipt)
-    result = results.publish_step_result(
-        admission.step_run_id,
+        commit_receipt(committer, receipt)
+    result = publish_prepared_step(
+        results,
+        prepared,
         failures={i: StepUnitFailure(error="unit failed") for i in range(succeeded, 2)},
     )
     assert result.status is status
     assert (result.succeeded_count, result.failed_count) == (succeeded, 2 - succeeded)
-    assert results.recover(admission.step_run_id) == result
-    state = results.tracker.current_state(admission.step_run_id)
+    state = results.tracker.current_state(prepared.step_run_id)
+    assert state.to_step_result() == result
     assert state.status is status
     assert state.state_sequence == 2
+    assert (
+        results.tracker.transition(
+            prepared.step_run_id, StepStatus.RUNNING, status, result=result
+        )
+        == state
+    )
     rows = pl.read_delta(str(tmp_path / "orchestration/steps")).sort("state_sequence")
     assert rows["status"].to_list() == ["pending", "running", status.value]
     with pytest.raises(PersistenceIntegrityError, match="already"):
         results.tracker.transition(
-            admission.step_run_id,
+            prepared.step_run_id,
             StepStatus.RUNNING,
             StepStatus.CANCELLED,
             result=_result(StepStatus.CANCELLED),
@@ -405,29 +222,31 @@ def test_selected_results_preserve_status_counts_and_terminal_idempotency(
 def test_cache_policy_selects_newest_eligible_completed_result(tmp_path: Path) -> None:
     committer = _tracker(tmp_path).committer
     case = retained_case(tmp_path / "payload", kind="alias")
-    first, admission, receipts = prepare_scientific(committer, case, count=2)
+    first, prepared_first, receipts = prepare_scientific(committer, case, count=2)
     for receipt in receipts:
-        committer.accept(receipt)
-    first.publish_step_result(admission.step_run_id)
-    second, admission, receipts = prepare_scientific(
+        commit_receipt(committer, receipt)
+    publish_prepared_step(first, prepared_first)
+    second, prepared_second, receipts = prepare_scientific(
         committer, case, step_run_id="b" * 32, count=2
     )
-    committer.accept(receipts[0])
-    second.publish_step_result(
-        admission.step_run_id, failures={1: StepUnitFailure(error="unit failed")}
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(
+        second, prepared_second, failures={1: StepUnitFailure(error="unit failed")}
     )
-    current, admission, _ = prepare_scientific(
+    current, prepared_current, _ = prepare_scientific(
         committer, case, step_run_id="d" * 32, count=2
     )
-    strict = lookup_step_hit(current, admission.step_run_id, CachePolicy.ALL_SUCCEEDED)
-    partial = lookup_step_hit(
-        current, admission.step_run_id, CachePolicy.STEP_COMPLETED
+    strict = lookup_prepared_step_hit(
+        current, prepared_current, CachePolicy.ALL_SUCCEEDED
+    )
+    partial = lookup_prepared_step_hit(
+        current, prepared_current, CachePolicy.STEP_COMPLETED
     )
     assert strict is not None
     assert partial is not None
-    assert strict.source.result.step_run_id == "a" * 32
-    assert partial.source.result.step_run_id == "b" * 32
-    assert partial.source.result.status is StepStatus.PARTIAL
+    assert strict.source_state.step_run_id == "a" * 32
+    assert partial.source_state.step_run_id == "b" * 32
+    assert partial.source_state.status is StepStatus.PARTIAL
 
 
 def test_run_rollup_keeps_first_pending_time_and_active_end(tmp_path: Path) -> None:
@@ -446,6 +265,7 @@ def test_run_rollup_keeps_first_pending_time_and_active_end(tmp_path: Path) -> N
         .otherwise(pl.col("timestamp"))
         .alias("timestamp")
     ).write_delta(path, mode="overwrite")
+    tracker.committer.invalidate_handles()
     row = list_retained_runs(tracker.committer).row(0, named=True)
     assert row["started_at"] == pending_at
     assert row["last_status"] == "running"

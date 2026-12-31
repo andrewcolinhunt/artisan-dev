@@ -13,14 +13,7 @@ locked development environment. It copies source files only; it never copies an
 installed environment. The resulting `source/pixi.toml` defines `worker`, `tool-a`
 and `tool-b`; explicitly lock that manifest with the qualified Pixi release,
 then call `prepare_native_environment` for each declaration using an owned cache
-root. Explicitly call `prepare_command_witness(cache_root)` for the command
-launcher capability. Save the returned worker binding outside the prepared workspace.
-
-The Linux x86_64 command witness uses a bundled, locked Pixi compiler and sysroot
-during explicit preparation. It records the build environment, selected compiler
-inputs, build recipe and resulting static binary. Lookup and execution verify the
-existing binary without requiring the build environment. Tool environments do not
-need Python to run the witness.
+root. Save the returned worker binding outside the prepared workspace.
 
 Preparation downloads and installs software. Select an owned location with enough
 space for all prefixes and configure task-owned Pixi and uv caches when shared

@@ -85,7 +85,6 @@ def sanitize_error_envelope(
     framework = {
         "error_type",
         "code",
-        "recovery_hint",
         "operation_name",
         "step_name",
         "logical_commit_id",
@@ -94,7 +93,7 @@ def sanitize_error_envelope(
         "verified_tables",
         "staging_objects",
     }
-    diagnostics = {"message", "field", "hint", "suggestions", "doc_uri", "traceback"}
+    diagnostics = {"message", "field", "hint", "suggestions", "traceback"}
     clean = {}
     for key, value in envelope.items():
         if key in framework:

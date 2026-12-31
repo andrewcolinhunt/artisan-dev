@@ -8,7 +8,9 @@ readers. The core reader, ``inspect_pipeline``, CLI ``artisan status``, and MCP
 
 from __future__ import annotations
 
+import os
 from datetime import date, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, Field
@@ -28,6 +30,7 @@ if TYPE_CHECKING:
 
     from artisan.schemas.execution.storage_config import StorageConfig
     from artisan.schemas.orchestration.step_state import StepState
+    from artisan.storage._retained_publication import PublicationExport
 
 
 class RunStepStatus(BaseModel):
@@ -192,7 +195,7 @@ def format_step_progress(step: RunStepStatus) -> str:
 
 
 def run_status(
-    delta_root: str,
+    delta_root: PublicationExport | str | os.PathLike[str],
     pipeline_run_id: str,
     *,
     files_root: str | None = None,
@@ -200,11 +203,14 @@ def run_status(
 ) -> RunStatus:
     """Assemble the current status of one pipeline run.
 
-    Each call verifies the current lifecycle, control and output count evidence.
-    Only tables needed for that proof are opened.
+    Accepts a live store root, a ``PublicationExport`` instance, or a path to
+    a publication export directory. Each call verifies the current lifecycle,
+    control and output count evidence. Only tables needed for that proof are
+    opened.
 
     Args:
-        delta_root: Root path for Delta Lake tables.
+        delta_root: Live Delta root path, a ``PublicationExport`` instance, or
+            a directory path containing a publication export.
         pipeline_run_id: The run to describe.
         files_root: Managed carrier root. Required for nonlocal/custom storage.
         storage: Storage configuration for cloud backends. Defaults to
@@ -218,11 +224,29 @@ def run_status(
         StoreIntegrityError: The store or selected lifecycle evidence is incomplete.
         DeltaError: The Delta reader cannot decode a table's transaction log.
     """
-    from artisan.orchestration.engine.retained_run_status import retained_run_status
-    from artisan.storage.io.retained_store import bind_configured_store
+    from fsspec.implementations.local import LocalFileSystem
 
+    from artisan.orchestration.engine.publication_runs import publication_run_status
+    from artisan.orchestration.engine.retained_run_status import retained_run_status
+    from artisan.storage._retained_publication import PublicationExport
+    from artisan.storage.io.retained_store import (
+        bind_configured_store,
+        require_local_storage,
+    )
+    from artisan.storage.publication import is_publication_export
+
+    if isinstance(delta_root, PublicationExport):
+        return publication_run_status(delta_root, pipeline_run_id)
+    root = os.fspath(delta_root)
+    require_local_storage(
+        storage,
+        roots=(root,) if files_root is None else (root, str(files_root)),
+    )
+    if is_publication_export(root):
+        local_path = Path(LocalFileSystem._strip_protocol(root))
+        return publication_run_status(PublicationExport(local_path), pipeline_run_id)
     return retained_run_status(
-        bind_configured_store(delta_root, files_root=files_root, storage=storage),
+        bind_configured_store(root, files_root=files_root, storage=storage),
         pipeline_run_id,
     )
 

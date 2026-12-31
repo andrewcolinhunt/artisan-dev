@@ -49,7 +49,7 @@ def command_router() -> PreparedExecuteRouter:
         pixi=Path("unused-test-launcher"),
         system_env=Path("/usr/bin/env"),
         runtime_env={},
-        command_environment=lambda _root, _witness: environment,
+        command_environment=lambda _root: environment,
     )
 
 

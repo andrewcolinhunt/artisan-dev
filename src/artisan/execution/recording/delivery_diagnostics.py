@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import time
-from array import array
 from collections.abc import Callable, Iterator
 from concurrent.futures import CancelledError
 from contextlib import ExitStack, contextmanager, suppress
@@ -23,7 +22,7 @@ from artisan.execution.recording.durable import (
 )
 from artisan.execution.recording.tool_output import _read_tool_output
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.schemas.execution.assignment import DeliveryIdentity, SealedDelivery
+from artisan.schemas.execution.assignment import DeliveryIdentity, StagedDelivery
 from artisan.schemas.execution.command_record import CommandRecording
 from artisan.schemas.execution.delivery_diagnostics import (
     MAX_DIAGNOSTIC_BYTES,
@@ -78,7 +77,7 @@ class DeliveryRecorder:
         self.gpu_host = gpu_host
         self.execution_resources = execution_resources
         self.invocations: list[InvocationDiagnostic] = []
-        self.receipt: SealedDelivery | None = None
+        self.receipt: StagedDelivery | None = None
         self.cleanup: Literal["closed", "unknown"] = "unknown"
         self.omitted = 0
         self._bytes = 0
@@ -153,7 +152,7 @@ class DeliveryRecorder:
             command_recording=commands.snapshot()
             if closed
             else CommandRecording.unavailable(),
-            tool_output=_sanitize_text(log, commands) if log is not None else None,
+            tool_output=commands.sanitize(log) if log is not None else None,
             phase=failure.phase
             if isinstance(failure, AssignmentExecutionError)
             else None,
@@ -195,10 +194,10 @@ class DeliveryRecorder:
                     "command_recording": self.redactor.sanitize_recording(
                         item.command_recording
                     ),
-                    "tool_output": _sanitize_text(item.tool_output, self.redactor)
+                    "tool_output": self.redactor.sanitize(item.tool_output)
                     if item.tool_output is not None
                     else None,
-                    "error": _bounded_message(_sanitize_text(item.error, self.redactor))
+                    "error": _bounded_message(self.redactor.sanitize(item.error))
                     if item.error is not None
                     else None,
                 }
@@ -221,7 +220,6 @@ class DeliveryRecorder:
         return DeliveryDiagnostics(
             delivery=delivery,
             timestamp_start=self.timestamp_start,
-            seal_digest=self.receipt.seal_digest if self.receipt is not None else None,
             outcome=outcome,
             cleanup=self.cleanup,
             duration_seconds=time.perf_counter() - started,
@@ -257,50 +255,6 @@ def _bounded_message(text: str) -> str:
     if len(text) > MAX_DIAGNOSTIC_MESSAGE:
         return text[: MAX_DIAGNOSTIC_MESSAGE - len(_RIGHT_CUT)] + _RIGHT_CUT
     return text
-
-
-def _sanitize_text(text: str, recorder: CommandRecorder) -> str:
-    """Redact whole values and fragments crossing an explicitly bounded edge."""
-    left, right = text.startswith(_LEFT_CUT), text.endswith(_RIGHT_CUT)
-    body = text.removeprefix(_LEFT_CUT).removesuffix(_RIGHT_CUT)
-    values = recorder.sensitive_values
-    start = (
-        max((_suffix_prefix_overlap(value, body) for value in values), default=0)
-        if left
-        else 0
-    )
-    removed = (
-        max((_suffix_prefix_overlap(body, value) for value in values), default=0)
-        if right
-        else 0
-    )
-    body = (
-        ("<redacted>" if start else "")
-        + recorder.sanitize(body[start : max(start, len(body) - removed)])
-        + ("<redacted>" if removed else "")
-    )
-    return (_LEFT_CUT if left else "") + body + (_RIGHT_CUT if right else "")
-
-
-def _suffix_prefix_overlap(left: str, right: str) -> int:
-    """Find the longest suffix/prefix match in linear time and bounded memory."""
-    size = min(len(left), len(right))
-    if not size:
-        return 0
-    pattern = right[:size]
-    prefix = array("I", [0]) * size
-    matched = 0
-    for index in range(1, size):
-        while matched and pattern[index] != pattern[matched]:
-            matched = prefix[matched - 1]
-        matched += pattern[index] == pattern[matched]
-        prefix[index] = matched
-    matched = 0
-    for character in left[-size:]:
-        while matched and (matched == size or character != pattern[matched]):
-            matched = prefix[matched - 1]
-        matched += character == pattern[matched]
-    return matched
 
 
 @contextmanager
@@ -402,7 +356,6 @@ def read_delivery_diagnostics(
     *,
     delta_root: str,
     fs: AbstractFileSystem,
-    expected_seal_digest: str | None = None,
 ) -> DeliveryDiagnostics | None:
     """Read exact diagnostic ownership; absent evidence is not command-free success."""
     assert_retained_store(delta_root, fs)
@@ -421,10 +374,56 @@ def read_delivery_diagnostics(
         raise StoreIntegrityError(msg) from None
     if (
         diagnostic.delivery != delivery
-        or (
-            expected_seal_digest is not None
-            and diagnostic.seal_digest != expected_seal_digest
-        )
+        or canonical_json_bytes(diagnostic.model_dump(mode="json")) != encoded
+    ):
+        msg = "Delivery diagnostics differ from their exact owner or canonical encoding"
+        raise StoreIntegrityError(msg)
+    return diagnostic
+
+
+def read_unit_diagnostics(
+    unit_id: str,
+    assignment_id: str,
+    *,
+    delta_root: str,
+    fs: AbstractFileSystem,
+) -> DeliveryDiagnostics | None:
+    """Read DeliveryDiagnostics for one unit_id / assignment_id, or None if absent."""
+    assert_retained_store(delta_root, fs)
+    fast = uri_join(
+        delta_root,
+        "_artisan",
+        "diagnostics",
+        assignment_id,
+        "0",
+        "0",
+        unit_id,
+        "execution.json",
+    )
+    path: str | None = fast if fs.exists(fast) else None
+    if path is None:
+        base = uri_join(delta_root, "_artisan", "diagnostics", assignment_id)
+        if fs.exists(base):
+            matches = sorted(
+                fs.glob(uri_join(base, "*", "*", unit_id, "execution.json"))
+            )
+            if matches:
+                path = matches[-1]
+    if path is None:
+        return None
+    with fs.open(path, "rb", cache_type="none") as stream:
+        encoded = stream.read(MAX_DIAGNOSTIC_BYTES + 1)
+    if len(encoded) > MAX_DIAGNOSTIC_BYTES:
+        msg = "Delivery diagnostics exceed their byte limit"
+        raise StoreIntegrityError(msg)
+    try:
+        diagnostic = DeliveryDiagnostics.model_validate_json(encoded)
+    except ValueError:
+        msg = "Delivery diagnostics are malformed"
+        raise StoreIntegrityError(msg) from None
+    if (
+        diagnostic.delivery.delivery_id != unit_id
+        or diagnostic.delivery.attempt.assignment.assignment_id != assignment_id
         or canonical_json_bytes(diagnostic.model_dump(mode="json")) != encoded
     ):
         msg = "Delivery diagnostics differ from their exact owner or canonical encoding"

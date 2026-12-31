@@ -25,8 +25,7 @@ from artisan.orchestration.runner_api import (
 
 
 @pytest.fixture
-def submitted(monkeypatch: pytest.MonkeyPatch) -> ModalCall:
-    monkeypatch.setattr(transport, "verify_worker_activation", Mock())
+def submitted() -> ModalCall:
     payload = b"\x80opaque live pickle bytes\xff"
     header = WorkerTransportHeader(
         compatibility=RuntimeCompatibility.model_validate(
@@ -90,7 +89,7 @@ def test_transport_preserves_binary_payload_and_exchanges_only_closed_result(
         transport, "verify_modal_runtime", lambda expected: seen.append(expected)
     )
     monkeypatch.setattr(
-        transport, "verify_modal_function", lambda expected: seen.append(expected)
+        transport, "verify_modal_image_id", lambda expected: seen.append(expected)
     )
     result = InertCallResult(
         entry_id=uuid4(),
@@ -110,7 +109,7 @@ def test_transport_preserves_binary_payload_and_exchanges_only_closed_result(
         assert call == submitted.inert()
         assert working_root == transport.WORKING_ROOT
         assert preserve_working
-        assert seen == [submitted.runtime, submitted.function]
+        assert seen == [submitted.runtime, submitted.function.image_id]
         return result
 
     monkeypatch.setattr(transport, "execute_inert_call", execute)
@@ -139,13 +138,13 @@ def test_changed_payload_rejects_before_platform_or_live_entry(
 
 @pytest.mark.parametrize(
     "phase",
-    ["verify_worker_activation", "verify_modal_runtime", "verify_modal_function"],
+    ["verify_modal_runtime", "verify_modal_image_id"],
 )
 def test_platform_mismatch_rejects_before_live_entry(
     submitted: ModalCall, monkeypatch: pytest.MonkeyPatch, phase: str
 ) -> None:
     monkeypatch.setattr(transport, "verify_modal_runtime", Mock())
-    monkeypatch.setattr(transport, "verify_modal_function", Mock())
+    monkeypatch.setattr(transport, "verify_modal_image_id", Mock())
     monkeypatch.setattr(
         transport, phase, Mock(side_effect=ValueError("mismatched runtime"))
     )
@@ -166,7 +165,7 @@ def test_sdk_cancellation_is_not_converted_into_a_return_value(
         pass
 
     monkeypatch.setattr(transport, "verify_modal_runtime", Mock())
-    monkeypatch.setattr(transport, "verify_modal_function", Mock())
+    monkeypatch.setattr(transport, "verify_modal_image_id", Mock())
     monkeypatch.setattr(
         transport, "execute_inert_call", Mock(side_effect=InputCancellation)
     )

@@ -40,10 +40,6 @@ def allocation(
     devices: tuple[str, ...] | None = None,
     driver_version: str = "test-driver",
     device_models: tuple[str, ...] = ("NVIDIA A10G",),
-    libcuda_sha256: str = "a" * 64,
-    nvidia_smi_sha256: str = "b" * 64,
-    ptxjit_sha256: str = "c" * 64,
-    shell_sha256: str = "d" * 64,
 ) -> NativeGPUAllocation:
     return NativeGPUAllocation.model_validate(
         {
@@ -51,22 +47,7 @@ def allocation(
             "driver": {
                 "driver_version": driver_version,
                 "device_models": list(device_models),
-                "libcuda_sha256": libcuda_sha256,
-                "nvidia_smi_sha256": nvidia_smi_sha256,
             },
-            "libraries": [
-                {
-                    "name": "libcuda.so.1",
-                    "path": "/driver/libcuda.so.1",
-                    "sha256": libcuda_sha256,
-                },
-                {
-                    "name": "libnvidia-ptxjitcompiler.so.1",
-                    "path": "/driver/libnvidia-ptxjitcompiler.so.1",
-                    "sha256": ptxjit_sha256,
-                },
-            ],
-            "shell_sha256": shell_sha256,
         }
     )
 
@@ -172,7 +153,6 @@ def test_resolve_performs_zero_gpu_probes_and_caches_by_canonical_gpu(
     expected_cpu_payload = json.dumps(
         {
             "base_image": cpu.image.base_image,
-            "builder_version": cpu.image.builder_version,
             "runtime": cpu.image.startup.runtime.model_dump(mode="json"),
             "selection": cpu.local.scientific_software_digest(),
         },
@@ -227,9 +207,8 @@ def test_gpu_preflight_rejects_before_any_unpickle(
         }
     )
     for name in (
-        "verify_worker_activation",
         "verify_modal_runtime",
-        "verify_modal_function",
+        "verify_modal_image_id",
     ):
         monkeypatch.setattr(transport, name, Mock())
     code = Mock(side_effect=ValueError("changed code") if phase == "code" else None)
@@ -252,7 +231,7 @@ def test_gpu_software_rechecks_actual_driver_before_creator(
 ) -> None:
     selected_software = selected(prepared[0])
     monkeypatch.setattr(software, "verify_modal_runtime", Mock())
-    monkeypatch.setattr(software, "verify_modal_function", Mock())
+    monkeypatch.setattr(software, "verify_modal_image_id", Mock())
     monkeypatch.setattr(
         software,
         "capture_worker_gpu",
@@ -342,14 +321,8 @@ def test_worker_accepts_allowed_canonical_gpu_classes_and_records_execution_reso
         device_models=(worker_model,),
     )
     monkeypatch.setattr(gpu, "capture_native_gpu", lambda _: worker_alloc)
-    loader = Mock()
-    monkeypatch.setattr(gpu, "verify_native_gpu_loader", loader)
-    monkeypatch.setattr(
-        "artisan.execution.local_assignment.verify_native_gpu_loader", Mock()
-    )
 
     assert gpu.capture_worker_gpu(1, expected_gpu_type=gpu_type) == worker_alloc
-    loader.assert_called_once_with(worker_alloc)
 
     modal_software = selected(prepared[0], gpu_count=1, gpu_type=gpu_type)
     assignment = SimpleNamespace(inputs={}, context_artifacts={}, step_number=None)
@@ -394,8 +367,6 @@ def test_worker_rejects_mismatched_gpu_class_or_count(
     )
     actual_alloc = allocation(devices=actual_devices, device_models=actual_models)
     monkeypatch.setattr(gpu, "capture_native_gpu", lambda _: actual_alloc)
-    loader = Mock()
-    monkeypatch.setattr(gpu, "verify_native_gpu_loader", loader)
 
     with pytest.raises(GPUProfileMismatchError) as caught:
         gpu.capture_worker_gpu(expected_count, expected_gpu_type=gpu_type)
@@ -403,4 +374,3 @@ def test_worker_rejects_mismatched_gpu_class_or_count(
     assert caught.value.observed_host == actual_alloc.observed_host()
     assert "GPU-" not in str(caught.value)
     assert "/driver/" not in str(caught.value)
-    loader.assert_not_called()

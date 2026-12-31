@@ -375,8 +375,7 @@ settings = table.join(
 
 This finds settings from any run in the store. If equal content was made with
 different settings, each set appears as its own row. From the command line, use
-`artisan inspect run query_history` and `artisan inspect run project_lineage`
-with a `--request` file.
+`artisan provenance <artifact_id> --delta-root ...` for neighborhood walks.
 
 ### Inspect a limited neighborhood
 

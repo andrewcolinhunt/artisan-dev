@@ -20,9 +20,9 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 from artisan.errors import ArtisanError, ErrorCode
 from artisan.utils.command_supervisor import (
-    ManagedCommand,
-    attachment_sensitive_values,
-    command_attachment,
+    CommandScope,
+    ManagedProcess,
+    command_scope,
     scope_command_observer,
 )
 from artisan.utils.configuration_secrets import sensitive_environment
@@ -164,7 +164,6 @@ class ExternalToolError(ArtisanError):
             code=ErrorCode.OP_EXECUTE_FAILED,
             error_type="compute",
             message=message,
-            recovery_hint="RETRY_LATER" if return_code == -1 else "REPORT_TO_USER",
         )
         self.message = message
         self.command = command
@@ -275,11 +274,9 @@ def run_command(
     Raises:
         ExternalToolError: On non-zero exit.
     """
-    with command_attachment() as attachment:
+    with command_scope() as scope:
         sensitive_values = (
             *sensitive_values,
-            *attachment_sensitive_values(),
-            attachment["secret"],
             *sensitive_environment(
                 getattr(environment, "env", {}), getattr(environment, "public_env", ())
             ).values(),
@@ -292,7 +289,7 @@ def run_command(
             environment, cmd, launch.argv, cwd, sensitive_values
         )
         result = _run_managed(
-            attachment,
+            scope,
             launch,
             cwd,
             log_path,
@@ -360,7 +357,7 @@ def _log_ends_with_newline(log_path: str) -> bool:
 
 
 def _run_managed(
-    attachment: dict[str, str],
+    scope: CommandScope,
     launch: _PreparedCommandLaunch,
     cwd: str | None,
     log_path: str | None,
@@ -369,19 +366,19 @@ def _run_managed(
     *,
     streaming: bool,
 ) -> subprocess.CompletedProcess[str]:
-    """Drain worker-owned pipes while the dedicated owner retains command identity."""
+    """Drain subprocess pipes while the per-command helper retains process ownership."""
     from contextlib import nullcontext
 
     attempt = observation.begin()
     try:
-        command = ManagedCommand(
-            attachment,
+        command = ManagedProcess(
             launch.argv,
             launch.env,
             cwd,
             merged=streaming,
             external=launch.external,
             docker_create=launch.docker_create,
+            scope=scope,
         )
         attempt.launch_seconds = command.launch_seconds
     except BaseException:

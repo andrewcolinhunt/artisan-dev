@@ -35,7 +35,7 @@ def _execute(
         pixi=Path("unused-test-launcher"),
         system_env=Path("/usr/bin/env"),
         runtime_env={},
-        command_environment=lambda _root, _witness: (
+        command_environment=lambda _root: (
             IdentityCommandEnvironment() if environment is None else environment
         ),
     )

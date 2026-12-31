@@ -11,8 +11,8 @@ from pathlib import Path
 from typing import Any, ClassVar
 from uuid import uuid4
 
+import polars as pl
 import pytest
-from fixtures.retained_acceptance import verify_each_producer
 from fsspec.implementations.local import LocalFileSystem
 from pydantic import BaseModel, Field
 
@@ -43,18 +43,24 @@ from artisan.schemas import (
     PreprocessInput,
     ToolSpec,
 )
+from artisan.schemas.composites.plan import ExecutionRecipe
+from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.assignment import (
     AssignmentAttempt,
     AssignmentIdentity,
     DeliveryIdentity,
     SuccessfulDelivery,
 )
-from artisan.schemas.execution.step_admission import StepAdmission
 from artisan.schemas.orchestration.step_lifecycle import CancellationAcknowledgement
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.storage import ArtifactStore, export_publication
-from artisan.storage.io.admission import publish_admission
+from artisan.storage.core.execution_source import (
+    read_execution_source,
+    reconstruct_unit_input_boundary,
+)
+from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.io.repair import repair_store
+from artisan.storage.io.retained_commit import ReusedUnitCommit
 from artisan.storage.io.retained_seal import stage_retained_result
 from artisan.storage.io.retained_store import open_configured_store
 
@@ -396,97 +402,70 @@ def test_abandon_every_blocking_case_unblock_resume_and_publication(
         )
         assert trans_full.status == StepStatus.SUCCEEDED
 
-    comm2 = open_configured_store(str(delta2))
+    comm2 = open_configured_store(str(delta2), writer="seed-crashed")
     tracker2 = RetainedStepTracker(comm2, run2)
-    opts2 = tracker2.current_state(gen2.step_run_id).compute_options_json
-    orig_admission = tracker2.read_admission(trans_full.step_run_id)
-    assert len(orig_admission.assignments) == 4
+    orig_state = tracker2.current_state(trans_full.step_run_id)
+    assert orig_state.recipe_json is not None
+    orig_recipe = ExecutionRecipe.model_validate_json(orig_state.recipe_json)
+    orig_unit_rows = (
+        comm2.scan_table(TablePath.UNITS)
+        .filter(pl.col("step_run_id") == trans_full.step_run_id)
+        .sort("unit_index")
+        .collect()
+    )
+    assert orig_unit_rows.height == 4
 
-    # Build a new RUNNING attempt with the exact same 4 units' admissions, accepting units 0 and 1
-    # and leaving units 2 and 3 unfinished (simulating a driver crash after 2/4 completed).
+    # Build a new RUNNING attempt with units 0 and 1 reused and units 2 and 3 unsettled
+    # (simulating a driver crash after 2/4 completed).
     crashed_step_id = uuid4().hex
     tracker2.create_attempt(
         StepStartRecord(
             step_run_id=crashed_step_id,
             step_number=2,
             step_name="data_transformer",
-            operation_class=f"{orig_admission.recipe.definition.module}.{orig_admission.recipe.definition.qualname}",
-            params_json=orig_admission.recipe.params_json,
+            operation_class=orig_state.operation_class,
+            params_json=orig_state.params_json,
             input_refs_json="{}",
             compute_backend="local",
-            compute_options_json=opts2,
-            output_roles_json=json.dumps(
-                sorted(o.role for o in orig_admission.recipe.outputs)
-            ),
-            output_types_json=json.dumps(
-                {o.role: o.artifact_type for o in orig_admission.recipe.outputs}
-            ),
+            compute_options_json=orig_state.compute_options_json,
+            output_roles_json=json.dumps(sorted(orig_state.output_roles)),
+            output_types_json=json.dumps(orig_state.output_types),
         )
     )
-    from artisan.storage.io.admission import capture_admission
-
-    new_refs = []
-    for idx, old_ref in enumerate(orig_admission.assignments):
-        with capture_admission(
-            old_ref,
-            delta_root=comm2.delta_root,
-            files_root=comm2.files_root,
-            fs=comm2.fs,
-            verify_producer=verify_each_producer(comm2),
-        ) as cap:
-            att = AssignmentAttempt(
-                assignment=AssignmentIdentity(
-                    step_run_id=crashed_step_id, unit_index=idx
-                ),
-                attempt=0,
-                generation=0,
-                recipe_digest=old_ref.attempt.recipe_digest,
-                software_digest=old_ref.attempt.software_digest,
-                software_cacheable=old_ref.attempt.software_cacheable,
-                input_context_digest=old_ref.attempt.input_context_digest,
-                match_key=old_ref.attempt.match_key,
-            )
-            ref = publish_admission(
-                att,
-                cap.record.recipe,
-                cap.record.boundary,
-                cap.artifacts,
-                step_number=2,
-                delta_root=comm2.delta_root,
-                files_root=comm2.files_root,
-                fs=comm2.fs,
-                verify_producer=verify_each_producer(comm2),
-            )
-            comm2.journal.admit(att, admission_digest=ref.record_digest)
-            new_refs.append(ref)
-
-    tracker2.admit(
-        StepAdmission(
-            step_run_id=crashed_step_id,
-            step_number=2,
-            recipe=orig_admission.recipe,
-            software_digest=orig_admission.software_digest,
-            assignments=tuple(new_refs),
-        )
+    tracker2.start_running(
+        crashed_step_id,
+        recipe=orig_recipe,
+        software_digest=orig_state.software_digest,
+        total_units=4,
     )
-    # Mark units 0 and 1 as reused/accepted before crash; leave units 2 and 3 running.
-    from functools import partial
 
-    from artisan.storage.cache.retained_reuse import verify_cache_source
-    from artisan.storage.core.retained_reader import RetainedReader
-
-    reader2 = RetainedReader(comm2)
-    orig_plans = {
-        p.receipt.delivery.attempt.assignment.unit_index: p.receipt
-        for p in reader2.completed_plans()
-        if p.receipt.delivery.attempt.assignment.step_run_id == trans_full.step_run_id
-    }
+    reuses: list[ReusedUnitCommit] = []
+    orig_unit_ids = orig_unit_rows["unit_id"].to_list()
     for idx in (0, 1):
-        comm2.journal.reuse(
-            new_refs[idx],
-            orig_plans[idx],
-            verify_source=partial(verify_cache_source, reader=reader2),
+        src = read_execution_source(comm2, orig_unit_ids[idx])
+        assert src is not None
+        boundary = reconstruct_unit_input_boundary(comm2, src)
+        ident = AssignmentIdentity(step_run_id=crashed_step_id, unit_index=idx)
+        reuses.append(
+            ReusedUnitCommit(
+                unit_id=uuid4().hex,
+                pipeline_run_id=run2,
+                step_run_id=crashed_step_id,
+                step_number=2,
+                unit_index=idx,
+                match_key=src.match_key,
+                recipe_digest=src.recipe.digest,
+                software_digest=src.software_digest,
+                software_cacheable=src.software_cacheable,
+                source_unit_id=src.unit_id,
+                target_boundary=boundary,
+                assignment_id=ident.assignment_id,
+                input_roles=src.input_roles,
+                output_roles=src.output_roles,
+            )
         )
+    comm2.commit_reused_batch(reuses)
+    comm2.close()
 
     # Confirm resume is blocked before abandonment.
     with pytest.raises(PersistenceIntegrityError):
@@ -522,9 +501,12 @@ def test_abandon_every_blocking_case_unblock_resume_and_publication(
     assert cli_res["fenced_units"] == 2
     assert cli_res["preserved_units"] == 2
 
-    # Late worker seal for fenced unit 2 must be permanently rejected!
-    with comm2._read_snapshot() as snap2:
-        orig_proj_2 = reader2._read(orig_plans[2], snap2).projection
+    # Late worker done.json for fenced unit 2 must be ignored by repair and resume!
+    comm2 = open_configured_store(str(delta2))
+    reader2 = RetainedReader(comm2)
+    orig_src_2 = read_execution_source(comm2, orig_unit_ids[2])
+    assert orig_src_2 is not None
+    orig_proj_2 = reader2.read_unit(orig_unit_ids[2]).projection
     store2 = ArtifactStore(str(delta2))
     boundary_2 = orig_proj_2.boundary_addresses()
     non_boundary_2 = {
@@ -532,35 +514,53 @@ def test_abandon_every_blocking_case_unblock_resume_and_publication(
         for occ in orig_proj_2.occurrences
         if occ.address not in boundary_2
     }
-    late_receipt = stage_retained_result(
+    late_attempt = AssignmentAttempt(
+        assignment=AssignmentIdentity(step_run_id=crashed_step_id, unit_index=2),
+        attempt=0,
+        generation=0,
+        recipe_digest=orig_src_2.recipe.digest,
+        software_digest=orig_src_2.software_digest,
+        software_cacheable=orig_src_2.software_cacheable,
+        input_context_digest=orig_proj_2.input_context_digest,
+        match_key=orig_src_2.match_key,
+    )
+    stage_retained_result(
         str(staging2),
         SuccessfulDelivery(
-            delivery=DeliveryIdentity.new(new_refs[2].attempt),
+            delivery=DeliveryIdentity.new(late_attempt),
             computation_complete=True,
             cleanup_complete=True,
             read_beyond_inputs=False,
         ),
         orig_proj_2,
         non_boundary_2,
+        pipeline_run_id=run2,
+        step_number=2,
         fs=comm2.fs,
         artifact_fs=comm2.fs,
     )
-    with pytest.raises(StoreIntegrityError):
-        comm2.accept(late_receipt)
-
-    # Store inspection reports zero unresolved items (ignoring orphan staging seal in a clean staging dir)
-    clean_staging2 = tmp_path / "c2_staging_clean"
-    clean_staging2.mkdir()
     rep2 = repair_store(
-        delta_root=str(delta2), staging_root=str(clean_staging2), fs=LocalFileSystem()
+        delta_root=str(delta2),
+        staging_root=str(staging2),
+        fs=LocalFileSystem(),
+        apply=True,
     )
     assert not rep2.blocking
     assert not rep2.unresolved
+    unit2_statuses = (
+        comm2.scan_table(TablePath.UNITS)
+        .filter(
+            (pl.col("step_run_id") == crashed_step_id) & (pl.col("unit_index") == 2)
+        )
+        .collect()["status"]
+        .to_list()
+    )
+    assert unit2_statuses == ["cancelled"]
 
     # Resume succeeds and re-submitting works cleanly (reusing cached units)!
     with PipelineManager.resume(
         str(delta2),
-        str(clean_staging2),
+        str(staging2),
         pipeline_run_id=run2,
         default_step_runner=_SerialNativePipelineRunner(),
         display=False,
@@ -585,7 +585,7 @@ def test_abandon_every_blocking_case_unblock_resume_and_publication(
     ) as pipe3:
         run3 = pipe3.config.pipeline_run_id
         gen3 = pipe3.run(DataGenerator, params={"count": 1, "seed": 5})
-    comm3 = open_configured_store(str(delta3))
+    comm3 = open_configured_store(str(delta3), writer="seed-unknown")
     tracker3 = RetainedStepTracker(comm3, run3)
     opts3 = tracker3.current_state(gen3.step_run_id).compute_options_json
     unk_step_id = uuid4().hex
@@ -606,12 +606,10 @@ def test_abandon_every_blocking_case_unblock_resume_and_publication(
     tracker3.transition(unk_step_id, StepStatus.PENDING, StepStatus.RUNNING)
     tracker3.record_cancellation(
         unk_step_id,
-        StepStatus.RUNNING,
         CancellationAcknowledgement(CancellationStatus.REQUESTED),
     )
     tracker3.record_cancellation(
         unk_step_id,
-        StepStatus.RUNNING,
         CancellationAcknowledgement(CancellationStatus.UNKNOWN, "cleanup timed out"),
     )
     from artisan.schemas.orchestration.step_result import StepResult
@@ -629,6 +627,7 @@ def test_abandon_every_blocking_case_unblock_resume_and_publication(
             error="cleanup timed out",
         ),
     )
+    comm3.close()
 
     # Resume AND export_publication MUST fail before resolution.
     with pytest.raises(PersistenceIntegrityError):
@@ -652,16 +651,12 @@ def test_abandon_every_blocking_case_unblock_resume_and_publication(
         ab3.cancellation_status == CancellationStatus.UNKNOWN
     )  # Never fabricated CONFIRMED!
 
-    # Repair inspection classifies as abandoned (not unknown_owner, unresolved == False).
+    # Repair inspection reports no unresolved items once ownership is resolved.
     rep3 = repair_store(
         delta_root=str(delta3), staging_root=str(staging3), fs=LocalFileSystem()
     )
     assert not rep3.blocking
     assert not rep3.unresolved
-    assert any(
-        item.evidence_id == f"step:{unk_step_id}" and item.classification == "abandoned"
-        for item in rep3.items
-    )
 
     # Resume now succeeds!
     with PipelineManager.resume(
@@ -677,9 +672,8 @@ def test_abandon_every_blocking_case_unblock_resume_and_publication(
     # PublicationExport succeeds, preserves cancellation_status="unknown", exports sanitized resolution, zero cloud IDs!
     pub3 = export_publication(ArtifactStore(str(delta3)), tmp_path / "pub3", redact=())
     pub_manifest = pub3.metadata()
-    assert pub_manifest.runs is not None
-    assert len(pub_manifest.runs.ownership_resolutions) == 1
-    assert pub_manifest.runs.ownership_resolutions[0].step_run_id == unk_step_id
+    assert len(pub_manifest.ownership_resolutions) == 1
+    assert pub_manifest.ownership_resolutions[0].step_run_id == unk_step_id
     assert "fc-secret123456" not in pub_manifest.model_dump_json()
     pub_st3 = publication_run_status(pub3, run3)
     assert pub_st3.steps[1].cancellation_status == CancellationStatus.UNKNOWN

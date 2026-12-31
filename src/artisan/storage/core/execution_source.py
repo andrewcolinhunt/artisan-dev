@@ -1,122 +1,161 @@
-"""Resolve an explicit execution selector to its original completed authority."""
+"""Resolve an explicit execution_run_id (unit_id) from orchestration tables."""
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 
 import polars as pl
 
 from artisan.errors import StoreIntegrityError
-from artisan.schemas.execution.admission import AdmissionRecord
-from artisan.schemas.execution.step_admission import ADMISSION_DIGEST
-from artisan.storage.io.admission import read_admission_record
+from artisan.schemas.composites.plan import ExecutionRecipe
+from artisan.schemas.enums import TablePath
+from artisan.schemas.execution.assignment import AssignmentIdentity
+from artisan.schemas.orchestration.step_state import StepState
+from artisan.schemas.provenance.projection import BoundaryProjection
+from artisan.storage.core.provenance_rows import frames_to_projection
+from artisan.storage.core.step_history import find_step_attempt
 from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.retained_metadata import (
-    read_terminal_metadata,
-)
-from artisan.storage.io.retained_plan import RetainedCommitPlan
-from artisan.storage.io.retained_read import RetainedReadSnapshot
-from artisan.storage.io.step_admission import read_step_admission
-from artisan.storage.io.step_result_plan import (
-    CurrentStepUnits,
-    StepResultPlan,
-    StepUnitResolution,
-)
 
 
 @dataclass(frozen=True)
-class ScientificExecutionSource:
-    """An accepted delivery and its exact required recipe and input metadata."""
+class UnitExecutionSource:
+    """A completed or failed unit resolved directly from units + steps + provenance."""
 
-    plan: RetainedCommitPlan
-    admission: AdmissionRecord
+    unit_id: str
+    pipeline_run_id: str
+    step_run_id: str
+    step_number: int
+    unit_index: int
+    status: str  # "completed" | "failed"
+    recipe: ExecutionRecipe
+    software_digest: str
+    software_cacheable: bool
+    read_beyond_inputs: bool
+    match_key: str | None
+    replay_of_unit_id: str | None
+    input_roles: tuple[str, ...]
+    output_roles: tuple[str, ...]
+    error: str | None
+    duration_seconds: float | None
+    step_state: StepState
 
+    @property
+    def assignment(self) -> AssignmentIdentity:
+        return AssignmentIdentity(
+            step_run_id=self.step_run_id, unit_index=self.unit_index
+        )
 
-@dataclass(frozen=True)
-class FailedScientificExecutionSource:
-    """A closed failed delivery selected by a completed, fenced terminal unit."""
-
-    plan: StepResultPlan
-    unit: StepUnitResolution
-    admission: AdmissionRecord
-
-
-type ExecutionSource = ScientificExecutionSource | FailedScientificExecutionSource
+    @property
+    def is_failed(self) -> bool:
+        return self.status == "failed"
 
 
 def read_execution_source(
     committer: RetainedCommitter, execution_run_id: str
-) -> ExecutionSource | None:
-    """Resolve an execution ID without hydration or recovery.
+) -> UnitExecutionSource | None:
+    """Resolve an execution_run_id (unit_id) from orchestration/units and steps.
 
-    Reused results retain their original source identifier. Step IDs, unclaimed
-    seals and incomplete selections are not execution sources. Explicit source
-    selection may inspect diagnostic results, but grants no replay or cache
-    eligibility. Optional logs and replay configuration are read separately;
-    absent diagnostics cannot invalidate this required metadata.
+    Only originally executed units (status in {"completed", "failed"} with
+    reused_from_unit_id is None) are execution sources.
     """
     if not execution_run_id:
-        message = "Execution source selection requires an explicit execution ID"
-        raise ValueError(message)
-    with committer._read_snapshot() as snapshot:
-        return _read_execution_source(snapshot, execution_run_id)
-
-
-def _read_execution_source(
-    snapshot: RetainedReadSnapshot, execution_run_id: str
-) -> ExecutionSource | None:
-    """Resolve an exact source within one caller-owned metadata read."""
-    committer = snapshot.committer
-    candidates: list[
-        RetainedCommitPlan | tuple[StepResultPlan, StepUnitResolution]
-    ] = []
-    owners = snapshot.controls.filter(pl.col("state") == "complete")[
-        "logical_commit_id"
-    ]
-    for owner in owners:
-        plan = snapshot.completed_control_plan(owner)
-        if isinstance(plan, RetainedCommitPlan):
-            if plan.receipt.delivery.delivery_id == execution_run_id:
-                candidates.append(plan)
-        elif isinstance(plan, StepResultPlan) and isinstance(
-            plan.selection, CurrentStepUnits
-        ):
-            candidates.extend(
-                (plan, unit)
-                for unit in plan.selection.units
-                if unit.failed_delivery is not None
-                and unit.failed_delivery.delivery_id == execution_run_id
-            )
-    if not candidates:
-        return None
-    if len(candidates) != 1:
-        message = "Execution ID identifies multiple completed source owners"
-        raise StoreIntegrityError(message)
-    selected = candidates[0]
-    if isinstance(selected, tuple):
-        plan, unit = selected
-        terminal = read_terminal_metadata(snapshot, plan)
-        if terminal.metadata.get(ADMISSION_DIGEST) != plan.admission.digest:
-            msg = "Failed execution terminal changed its finite admission"
-            raise StoreIntegrityError(msg)
-        admitted = read_step_admission(
-            plan.step_run_id,
-            plan.admission.digest,
-            delta_root=committer.delta_root,
-            fs=committer.fs,
+        msg = "Execution source selection requires an explicit execution ID"
+        raise ValueError(msg)
+    rows = (
+        committer.scan_table(TablePath.UNITS)
+        .filter(
+            (pl.col("unit_id") == execution_run_id)
+            & pl.col("status").is_in(["completed", "failed"])
+            & pl.col("reused_from_unit_id").is_null()
         )
-        if admitted != plan.admission:
-            msg = "Failed execution source changed its finite admission"
-            raise StoreIntegrityError(msg)
-        admission = read_admission_record(
-            unit.admission, delta_root=committer.delta_root, fs=committer.fs
-        )
-        if admission.step_number != plan.step_number:
-            msg = "Failed execution source changed its admitted step number"
-            raise StoreIntegrityError(msg)
-        return FailedScientificExecutionSource(plan, unit, admission)
-    snapshot.projection_metadata(selected.receipt)
-    admission = read_admission_record(
-        selected.admission, delta_root=committer.delta_root, fs=committer.fs
+        .collect()
     )
-    return ScientificExecutionSource(selected, admission)
+    if rows.is_empty():
+        return None
+    if rows.height > 1:
+        msg = "Execution ID matches multiple unit records"
+        raise StoreIntegrityError(msg)
+    row = rows.row(0, named=True)
+    history = find_step_attempt(committer, row["step_run_id"])
+    if history is None or not history.state.recipe_json:
+        msg = f"Step attempt {row['step_run_id']} lacks a persisted ExecutionRecipe"
+        raise StoreIntegrityError(msg)
+    recipe = ExecutionRecipe.model_validate_json(history.state.recipe_json)
+    return UnitExecutionSource(
+        unit_id=row["unit_id"],
+        pipeline_run_id=row["pipeline_run_id"],
+        step_run_id=row["step_run_id"],
+        step_number=int(row["step_number"]),
+        unit_index=int(row["unit_index"]),
+        status=row["status"],
+        recipe=recipe,
+        software_digest=row["software_digest"],
+        software_cacheable=bool(row["software_cacheable"]),
+        read_beyond_inputs=bool(row["read_beyond_inputs"]),
+        match_key=row["match_key"],
+        replay_of_unit_id=row["replay_of_unit_id"],
+        input_roles=tuple(json.loads(row["input_roles_json"])),
+        output_roles=tuple(json.loads(row["output_roles_json"])),
+        error=row["error"],
+        duration_seconds=row["duration_seconds"],
+        step_state=history.state,
+    )
+
+
+def reconstruct_unit_input_boundary(
+    committer: RetainedCommitter, source: UnitExecutionSource
+) -> BoundaryProjection:
+    """Reconstruct a unit's exact input BoundaryProjection from flat provenance tables."""
+    occ_df = (
+        committer.scan_table(TablePath.PROVENANCE_OCCURRENCES)
+        .filter(
+            (pl.col("unit_id") == source.unit_id)
+            & pl.col("kind").is_in(["input", "context"])
+        )
+        .collect()
+    )
+    ctx_df = (
+        committer.scan_table(TablePath.PROVENANCE_CONTEXT)
+        .filter(pl.col("unit_id") == source.unit_id)
+        .collect()
+    )
+    producer_ids = sorted(
+        {uid for uid in occ_df["producer_unit_id"].to_list() if uid is not None}
+    )
+    producer_identities: dict[str, AssignmentIdentity] = {}
+    if producer_ids:
+        prod_rows = (
+            committer.scan_table(TablePath.UNITS)
+            .filter(pl.col("unit_id").is_in(producer_ids))
+            .select("unit_id", "step_run_id", "unit_index")
+            .collect()
+        )
+        for uid, srid, uidx in prod_rows.iter_rows():
+            producer_identities[uid] = AssignmentIdentity(
+                step_run_id=srid, unit_index=int(uidx)
+            )
+    empty_edges = pl.DataFrame(
+        schema={
+            "unit_id": pl.String,
+            "step_run_id": pl.String,
+            "relation": pl.String,
+            "source_key": pl.String,
+            "target_key": pl.String,
+            "source_artifact_id": pl.String,
+            "target_artifact_id": pl.String,
+            "source_artifact_type": pl.String,
+            "target_artifact_type": pl.String,
+            "source_role": pl.String,
+            "target_role": pl.String,
+        }
+    )
+    return frames_to_projection(
+        assignment_id=source.assignment.assignment_id,
+        input_roles=source.input_roles,
+        output_roles=(),
+        edges_df=empty_edges,
+        occurrences_df=occ_df,
+        context_df=ctx_df,
+        producer_identities=producer_identities,
+    )

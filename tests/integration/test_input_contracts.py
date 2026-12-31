@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+import polars as pl
 import pytest
 from fixtures.input_contract_operations import (
     OffsetGenerator,
@@ -20,16 +21,22 @@ from artisan.orchestration import replay_execution
 from artisan.orchestration.engine.retained_execution_query import (
     read_retained_execution_membership,
 )
+from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.storage.core.execution_source import (
-    ScientificExecutionSource,
+    UnitExecutionSource,
     read_execution_source,
+    reconstruct_unit_input_boundary,
 )
-from artisan.storage.core.retained_reader import RetainedReader
+from artisan.storage.core.retained_reader import AcceptedResult, RetainedReader
 
 from .conftest import _SerialNativePipelineRunner, create_native_pipeline
 
 pytestmark = pytest.mark.integration
+
+
+def _role_outputs(accepted: AcceptedResult, role: str):
+    return next(group.occurrences for group in accepted.outputs if group.role == role)
 
 
 def test_shared_input_and_optional_parents_survive_retained_cache_and_replay(
@@ -50,24 +57,27 @@ def test_shared_input_and_optional_parents_survive_retained_cache_and_replay(
         result = pipeline.run(SharedOffset, inputs=inputs)
         assert result.status == StepStatus.SUCCEEDED, result.error
         assert result.total_count == 2
+        store = pipeline_store(pipeline)
         sources = [
             item.source
             for item in read_retained_execution_membership(
-                pipeline_store(pipeline),
+                store,
                 pipeline_run_id=pipeline.config.pipeline_run_id,
             )
             if item.state.step_run_id == result.step_run_id
         ]
         assert len(sources) == 2
-        assert all(isinstance(source, ScientificExecutionSource) for source in sources)
+        assert all(
+            isinstance(source, UnitExecutionSource) and not source.is_failed
+            for source in sources
+        )
         original = sources[0]
-        assert isinstance(original, ScientificExecutionSource)
-        reader = RetainedReader(pipeline_store(pipeline))
+        reader = RetainedReader(store)
         for source in sources:
-            assert isinstance(source, ScientificExecutionSource)
-            assert len(source.admission.boundary.input_roles()["offset"]) == 1
-            accepted = reader.read(source.plan.receipt)
-            for item in accepted.output("metrics"):
+            boundary = reconstruct_unit_input_boundary(store, source)
+            assert len(boundary.input_roles()["offset"]) == 1
+            accepted = reader.read_unit(source.unit_id)
+            for item in _role_outputs(accepted, "metrics"):
                 parents = [
                     edge.source
                     for edge in accepted.projection.parents
@@ -83,7 +93,7 @@ def test_shared_input_and_optional_parents_survive_retained_cache_and_replay(
         assert changed.status == StepStatus.SUCCEEDED, changed.error
         assert changed.disposition != StepDisposition.CACHE_HIT
     diagnostic = replay_execution(
-        original.plan.receipt.delivery.delivery_id,
+        original.unit_id,
         delta_root=pipeline.config.delta_root,
         operation=SharedOffset,
         step_runner=_SerialNativePipelineRunner(),
@@ -93,18 +103,19 @@ def test_shared_input_and_optional_parents_survive_retained_cache_and_replay(
     assert diagnostic.step_result.status == StepStatus.SUCCEEDED, (
         diagnostic.step_result.error
     )
-    selected = read_execution_source(
-        pipeline_store(pipeline), diagnostic.execution_run_id
+    selected = read_execution_source(store, diagnostic.execution_run_id)
+    assert isinstance(selected, UnitExecutionSource)
+    assert selected.recipe == original.recipe
+    assert (
+        len(reconstruct_unit_input_boundary(store, selected).input_roles()["offset"])
+        == 1
     )
-    assert isinstance(selected, ScientificExecutionSource)
-    assert selected.admission.recipe == original.admission.recipe
-    assert len(selected.admission.boundary.input_roles()["offset"]) == 1
     assert [
         item.artifact.artifact_id
-        for item in reader.read(selected.plan.receipt).output("metrics")
+        for item in _role_outputs(reader.read_unit(selected.unit_id), "metrics")
     ] == [
         item.artifact.artifact_id
-        for item in reader.read(original.plan.receipt).output("metrics")
+        for item in _role_outputs(reader.read_unit(original.unit_id), "metrics")
     ]
 
 
@@ -140,7 +151,6 @@ def test_invalid_output_keeps_shared_unit_atomic_and_failed_source_replayable(
     from fixtures.input_contract_operations import InvalidSharedOffset
 
     from artisan.orchestration.retained_replay import prepare_retained_replay
-    from artisan.storage.core.execution_source import FailedScientificExecutionSource
 
     with create_native_pipeline(
         name="invalid-shared-output",
@@ -158,17 +168,23 @@ def test_invalid_output_keeps_shared_unit_atomic_and_failed_source_replayable(
         )
         assert result.status == StepStatus.FAILED
         assert result.failed_count == 1
-        assert RetainedReader(pipeline_store(pipeline)).completed_plans() == ()
+        store = pipeline_store(pipeline)
+        assert (
+            store.scan_table(TablePath.UNITS)
+            .filter(pl.col("status") == "completed")
+            .collect()
+            .is_empty()
+        )
         members = read_retained_execution_membership(
-            pipeline_store(pipeline), pipeline_run_id=pipeline.config.pipeline_run_id
+            store, pipeline_run_id=pipeline.config.pipeline_run_id
         )
         assert len(members) == 1
         source = members[0].source
-        assert isinstance(source, FailedScientificExecutionSource)
-        assert source.unit.failed_delivery is not None
+        assert isinstance(source, UnitExecutionSource)
+        assert source.is_failed
         prepared = prepare_retained_replay(
-            pipeline_store(pipeline),
-            source.unit.failed_delivery.delivery_id,
+            store,
+            source.unit_id,
             registered_definitions={
                 (
                     InvalidSharedOffset.__module__,
@@ -184,9 +200,8 @@ def test_invalid_output_keeps_shared_unit_atomic_and_failed_source_replayable(
 def test_cancellation_before_selection_cannot_publish_part_of_a_shared_batch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from artisan.schemas.execution.assignment import SealedDelivery
-    from artisan.storage.io.retained_commit import RetainedCommitter
-    from artisan.storage.io.retained_plan import RetainedCommitPlan
+    from artisan.orchestration._unit_step import UnitStep
+    from artisan.schemas.execution.assignment import StagedDelivery
 
     with create_native_pipeline(
         name="cancel-shared-output",
@@ -194,19 +209,20 @@ def test_cancellation_before_selection_cannot_publish_part_of_a_shared_batch(
         staging_root=tmp_path / "staging",
         working_root=tmp_path / "work",
     ) as pipeline:
-        accepted = RetainedCommitter.accept_group
-        receipts: list[SealedDelivery] = []
+        original_commit = UnitStep._commit_staged_batch
+        receipts: list[StagedDelivery] = []
 
         def cancel(
-            owner: RetainedCommitter,
-            group: Sequence[SealedDelivery],
-            **options: Any,
-        ) -> tuple[RetainedCommitPlan | Exception, ...]:
-            receipts.extend(group)
+            step: UnitStep,
+            batch: Sequence[tuple[StagedDelivery, Any]],
+            failures: Any,
+            unit_metadata: Any,
+        ) -> None:
+            receipts.extend(receipt for receipt, _ in batch)
             pipeline.cancel()
-            return accepted(owner, group, **options)
+            original_commit(step, batch, failures, unit_metadata)
 
-        monkeypatch.setattr(RetainedCommitter, "accept_group", cancel)
+        monkeypatch.setattr(UnitStep, "_commit_staged_batch", cancel)
         result = pipeline.run(
             SharedOffset,
             inputs={
@@ -217,19 +233,21 @@ def test_cancellation_before_selection_cannot_publish_part_of_a_shared_batch(
         )
         assert result.status == StepStatus.CANCELLED
         assert len(receipts) == 1
-        assert RetainedReader(pipeline_store(pipeline)).completed_plans() == ()
-        decision = pipeline_store(pipeline).journal.state(
-            receipts[0].delivery.attempt.assignment
-        )
-        assert decision is not None
-        assert decision.cancelled
-        assert decision.winner is None
-        assert (
-            read_execution_source(
-                pipeline_store(pipeline), receipts[0].delivery.delivery_id
+        store = pipeline_store(pipeline)
+        units = store.scan_table(TablePath.UNITS).collect()
+        assert units.filter(pl.col("status") == "completed").is_empty()
+        unit_rows = units.filter(
+            (
+                pl.col("step_run_id")
+                == receipts[0].delivery.attempt.assignment.step_run_id
             )
-            is None
+            & (
+                pl.col("unit_index")
+                == receipts[0].delivery.attempt.assignment.unit_index
+            )
         )
+        assert unit_rows["status"].to_list() == ["cancelled"]
+        assert read_execution_source(store, receipts[0].delivery.delivery_id) is None
 
 
 def test_optional_lineage_shared_input_cross_run_cache_and_replay(
@@ -324,16 +342,17 @@ def test_optional_lineage_shared_input_cross_run_cache_and_replay(
         ]
         assert len(one_role_sources) == 2
         assert [
-            len(src.admission.boundary.input_roles()["source"])
+            len(reconstruct_unit_input_boundary(store, src).input_roles()["source"])
             for src in one_role_sources
-            if isinstance(src, ScientificExecutionSource)
+            if isinstance(src, UnitExecutionSource)
         ] == [2, 1]
         for src in one_role_sources:
-            assert isinstance(src, ScientificExecutionSource)
-            assert "state" not in src.admission.boundary.input_roles()
-            assert len(src.admission.boundary.input_roles()["offset"]) == 1
-            accepted = reader.read(src.plan.receipt)
-            for item in accepted.output("metrics"):
+            assert isinstance(src, UnitExecutionSource)
+            roles = reconstruct_unit_input_boundary(store, src).input_roles()
+            assert "state" not in roles
+            assert len(roles["offset"]) == 1
+            accepted = reader.read_unit(src.unit_id)
+            for item in _role_outputs(accepted, "metrics"):
                 parent_roles = {
                     edge.source.role
                     for edge in accepted.projection.parents
@@ -358,12 +377,13 @@ def test_optional_lineage_shared_input_cross_run_cache_and_replay(
             assert len(step_sources) == 3
             observed_pairs = set()
             for src in step_sources:
-                assert isinstance(src, ScientificExecutionSource)
-                assert len(src.admission.boundary.input_roles()["source"]) == 2
-                assert len(src.admission.boundary.input_roles()["state"]) == 2
-                assert len(src.admission.boundary.input_roles()["offset"]) == 1
-                accepted = reader.read(src.plan.receipt)
-                for item in accepted.output("metrics"):
+                assert isinstance(src, UnitExecutionSource)
+                roles = reconstruct_unit_input_boundary(store, src).input_roles()
+                assert len(roles["source"]) == 2
+                assert len(roles["state"]) == 2
+                assert len(roles["offset"]) == 1
+                accepted = reader.read_unit(src.unit_id)
+                for item in _role_outputs(accepted, "metrics"):
                     observed_pairs.add(
                         (item.artifact.values["source"], item.artifact.values["state"])
                     )
@@ -381,15 +401,15 @@ def test_optional_lineage_shared_input_cross_run_cache_and_replay(
             for item in all_members
             if item.state.step_run_id == two_role.step_run_id
         )
-        assert isinstance(one_role_original, ScientificExecutionSource)
-        assert isinstance(two_role_original, ScientificExecutionSource)
+        assert isinstance(one_role_original, UnitExecutionSource)
+        assert isinstance(two_role_original, UnitExecutionSource)
 
     for label, original, expected_roles in (
         ("one-role", one_role_original, {"source", "offset"}),
         ("two-role", two_role_original, {"source", "state", "offset"}),
     ):
         diagnostic = replay_execution(
-            original.plan.receipt.delivery.delivery_id,
+            original.unit_id,
             delta_root=run2.config.delta_root,
             operation=OptionalLineageOffset,
             step_runner=_SerialNativePipelineRunner(),
@@ -399,17 +419,16 @@ def test_optional_lineage_shared_input_cross_run_cache_and_replay(
         assert diagnostic.step_result.status == StepStatus.SUCCEEDED, (
             diagnostic.step_result.error
         )
-        replayed = read_execution_source(
-            pipeline_store(run2), diagnostic.execution_run_id
-        )
-        assert isinstance(replayed, ScientificExecutionSource)
-        assert replayed.admission.recipe == original.admission.recipe
-        assert set(replayed.admission.boundary.input_roles()) == expected_roles
-        assert len(replayed.admission.boundary.input_roles()["offset"]) == 1
+        replayed = read_execution_source(store, diagnostic.execution_run_id)
+        assert isinstance(replayed, UnitExecutionSource)
+        assert replayed.recipe == original.recipe
+        replayed_roles = reconstruct_unit_input_boundary(store, replayed).input_roles()
+        assert set(replayed_roles) == expected_roles
+        assert len(replayed_roles["offset"]) == 1
         assert [
             item.artifact.artifact_id
-            for item in reader.read(replayed.plan.receipt).output("metrics")
+            for item in _role_outputs(reader.read_unit(replayed.unit_id), "metrics")
         ] == [
             item.artifact.artifact_id
-            for item in reader.read(original.plan.receipt).output("metrics")
+            for item in _role_outputs(reader.read_unit(original.unit_id), "metrics")
         ]

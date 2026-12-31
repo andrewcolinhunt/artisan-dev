@@ -26,7 +26,7 @@ from artisan.execution.composition import PlanExecution
 from artisan.execution.worker_directory import resolve_worker_directory
 from artisan.execution.worker_reply import record_worker_diagnostics
 from artisan.schemas.execution.admission import AdmissionRecord
-from artisan.schemas.execution.assignment import SealedDelivery, SuccessfulDelivery
+from artisan.schemas.execution.assignment import StagedDelivery, SuccessfulDelivery
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.storage.io.admission import load_staged_admission
 from artisan.storage.io.retained_seal import stage_retained_result
@@ -61,7 +61,7 @@ def execute_staged_assignment(
     context: WorkerExecutionContext,
     *,
     working_root: Path | None = None,
-) -> SealedDelivery:
+) -> StagedDelivery:
     """Verify locally staged inputs, run science, and return a staged receipt.
 
     Reads only the local admission directory and managed carriers, and the store
@@ -79,24 +79,6 @@ def execute_staged_assignment(
         compatibility=software.compatibility if context.application_modules else None,
     )
     local_fs = LocalFileSystem()
-
-    def seal(
-        successful: SuccessfulDelivery, result: PlanExecution | StreamedResult
-    ) -> SealedDelivery:
-        if isinstance(result, StreamedResult):
-            return stage_streamed_result(
-                str(context.output_staging_root), successful, result, fs=local_fs
-            )
-        return stage_retained_result(
-            str(context.output_staging_root),
-            successful,
-            result.projection,
-            result.retained_artifacts,
-            fs=local_fs,
-            artifact_fs=local_fs,
-            metadata=result.metadata,
-        )
-
     working_root.mkdir(parents=True, exist_ok=True)
     temporary = Path(mkdtemp(prefix="admitted-inputs-", dir=working_root))
     preserve_inputs = context.preserve_working
@@ -106,6 +88,8 @@ def execute_staged_assignment(
             admission_dir=context.admission_dir,
             carriers_root=context.carriers_root,
         ) as captured:
+            pipeline_run_id = captured.record.pipeline_run_id
+            step_number = captured.record.step_number
             assignment = localize_admission(
                 admitted,
                 captured,
@@ -116,6 +100,34 @@ def execute_staged_assignment(
             assignment = replace(
                 assignment, artifact_store=open_view(captured.record, context)
             )
+        runtime_keys = tuple(sorted(context.runtime_env))
+
+        def seal(
+            successful: SuccessfulDelivery, result: PlanExecution | StreamedResult
+        ) -> StagedDelivery:
+            if isinstance(result, StreamedResult):
+                return stage_streamed_result(
+                    str(context.output_staging_root),
+                    successful,
+                    result,
+                    pipeline_run_id=pipeline_run_id,
+                    step_number=step_number,
+                    fs=local_fs,
+                    required_runtime_keys=runtime_keys,
+                )
+            return stage_retained_result(
+                str(context.output_staging_root),
+                successful,
+                result.projection,
+                result.retained_artifacts,
+                pipeline_run_id=pipeline_run_id,
+                step_number=step_number,
+                fs=local_fs,
+                artifact_fs=local_fs,
+                metadata=result.metadata,
+                required_runtime_keys=runtime_keys,
+            )
+
         return execute_assignment(
             assignment,
             software,

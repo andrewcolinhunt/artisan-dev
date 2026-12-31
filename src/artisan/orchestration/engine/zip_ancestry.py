@@ -57,8 +57,7 @@ def check_zip_ancestry(
     producers = [item for items in references.values() for item in items if item]
     if len(streams) < 2 or len(lengths) != 1 or lengths == {1} or not producers:
         return
-    with committer._read_snapshot() as read:
-        ancestry = read_occurrence_ancestry(producers, read)
+    ancestry = read_occurrence_ancestry(producers, committer)
     # An item that a curator passed on is a child of the original here, so that its
     # copies in two streams are close relatives and not one item used twice.
     parents: dict[Occurrence | AcceptedOccurrence, tuple[Occurrence, ...]] = {

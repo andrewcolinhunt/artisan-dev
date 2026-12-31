@@ -31,7 +31,7 @@ def test_docker_working_directory(docker_image: str, tmp_path: Path) -> None:
     environment = DockerCommandProbe(image=declaration["Id"])
     command = ["sh", "-c", "pwd > relative-result.txt"]
     with patch.object(
-        external_tools, "ManagedCommand", wraps=external_tools.ManagedCommand
+        external_tools, "ManagedProcess", wraps=external_tools.ManagedProcess
     ) as launch:
         result = run_command(environment, command, cwd=str(cwd))
     launch.assert_called_once()

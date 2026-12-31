@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
-import shutil
 import subprocess
 import tempfile
 from collections.abc import Sequence
@@ -18,17 +16,17 @@ from artisan.modal._worker_entrypoint import CONFIG, ENTRYPOINT
 from artisan.modal.bindings import (
     LAYOUT_FILE,
     PIXI,
+    UV,
     ImageEnvironment,
     ImageLayout,
     ImageStartup,
     PreparedModalImage,
 )
+from artisan.modal.runtime import capture_modal_runtime
 from artisan.orchestration.runner_api import (
     ContainerBuildInputs,
     Environment,
-    PreparedCommandWitness,
     capture_container_inputs,
-    prepare_command_witness,
     verify_container_source,
     write_container_payload,
     write_worker_code_payload,
@@ -70,24 +68,13 @@ class _StagedLayers:
     worker_code_dir: Path | None
     worker_binding_file: Path | None
     layout_file: Path
-    witness_file: Path
     entrypoint_file: Path
     activation_file: Path
     recipe_digest: str
 
 
-def _require_sdk(*, configure_builder: bool = False) -> None:
-    import modal
-
-    if modal.__version__ != "1.4.1":
-        message = "Modal preparation requires SDK 1.4.1"
-        raise ValueError(message)
-    configured = os.environ.get("MODAL_IMAGE_BUILDER_VERSION")
-    if configured not in (None, "2025.06"):
-        message = "Modal preparation requires image builder 2025.06"
-        raise ValueError(message)
-    if configure_builder:
-        os.environ["MODAL_IMAGE_BUILDER_VERSION"] = "2025.06"
+def _require_sdk() -> None:
+    capture_modal_runtime()
 
 
 def _write_layer_dir(
@@ -119,7 +106,6 @@ def _capture(
     tools: Sequence[Environment],
     directory: Path,
     cache_root: Path,
-    witness: PreparedCommandWitness,
 ) -> tuple[ImageLayout, tuple[tuple[Environment, ContainerBuildInputs, Path], ...]]:
     captured: list[tuple[Environment, ContainerBuildInputs, Path]] = []
     declarations: list[Environment] = []
@@ -143,17 +129,10 @@ def _capture(
             )
             for digest, inputs in sorted(sources.items())
         ),
-        pixi_sha256=captured[0][1].pixi_sha256,
         worker_entrypoint_sha256=hashlib.sha256(
             Path(__file__).with_name("_worker_entrypoint.py").read_bytes()
         ).hexdigest(),
-        witness=witness.model_copy(
-            update={"executable": Path("/opt/artisan/command-witness")}
-        ),
     )
-    if any(inputs.pixi_sha256 != layout.pixi_sha256 for _, inputs, _ in captured):
-        message = "Pixi changed while capturing image requirements"
-        raise ValueError(message)
     return layout, tuple(captured)
 
 
@@ -161,7 +140,6 @@ def _stage_layers(
     directory: Path,
     layout: ImageLayout,
     captures: tuple[tuple[Environment, ContainerBuildInputs, Path], ...],
-    witness: PreparedCommandWitness,
 ) -> _StagedLayers:
     by_source = {
         inputs.captured.source.digest: (inputs, context)
@@ -220,9 +198,6 @@ def _stage_layers(
     layout_file = runtime_dir / "layout.json"
     layout_file.write_text(layout.model_dump_json())
     layout_file.chmod(0o644)
-    witness_file = runtime_dir / "command-witness"
-    shutil.copyfile(witness.executable, witness_file)
-    witness_file.chmod(0o555)
     entrypoint = Path(__file__).with_name("_worker_entrypoint.py").read_bytes()
     if hashlib.sha256(entrypoint).hexdigest() != layout.worker_entrypoint_sha256:
         msg = "Worker startup resource changed during preparation"
@@ -242,7 +217,6 @@ def _stage_layers(
         worker_code_dir=worker_code_dir,
         worker_binding_file=worker_binding_file,
         layout_file=layout_file,
-        witness_file=witness_file,
         entrypoint_file=entrypoint_file,
         activation_file=activation_file,
         recipe_digest=recipe_digest,
@@ -271,6 +245,7 @@ def _image(
     layout: ImageLayout,
     staged: _StagedLayers,
     pixi: Path,
+    uv: Path | None,
     base_image: str,
 ) -> modal.Image:
     import modal
@@ -279,6 +254,9 @@ def _image(
     image = modal.Image.from_registry(base_image).add_local_file(
         pixi, str(PIXI), copy=True
     )
+    if uv is not None and uv.is_file():
+        uv.chmod(0o755)
+        image = image.add_local_file(uv, str(UV), copy=True)
     for digest, tool_dir in staged.tool_dirs:
         tool_root = INPUT_ROOT / "tools" / digest
         image = image.add_local_dir(tool_dir, str(tool_root), copy=True)
@@ -302,7 +280,6 @@ def _image(
 
     image = (
         image.add_local_file(staged.layout_file, str(LAYOUT_FILE), copy=True)
-        .add_local_file(staged.witness_file, "/opt/artisan/command-witness", copy=True)
         .add_local_file(staged.entrypoint_file, str(ENTRYPOINT), copy=True)
         .add_local_file(staged.activation_file, str(CONFIG), copy=True)
     )
@@ -337,19 +314,25 @@ def prepare_image(
 
     from artisan.modal.worker import startup
 
-    _require_sdk(configure_builder=True)
+    _require_sdk()
     if re.fullmatch(r".+@sha256:[0-9a-f]{64}", base_image) is None:
         message = "Modal base image must use an immutable registry digest"
         raise ValueError(message)
     cache_root.mkdir(parents=True, exist_ok=True)
-    witness = prepare_command_witness(cache_root)
     with tempfile.TemporaryDirectory(
         prefix="modal-image-", dir=cache_root
     ) as temporary:
         directory = Path(temporary)
-        layout, captures = _capture(worker, tools, directory, cache_root, witness)
-        staged = _stage_layers(directory, layout, captures, witness)
-        image = _image(layout, staged, captures[0][2] / "pixi", base_image)
+        layout, captures = _capture(worker, tools, directory, cache_root)
+        staged = _stage_layers(directory, layout, captures)
+        uv_path = captures[0][2] / "uv"
+        image = _image(
+            layout,
+            staged,
+            captures[0][2] / "pixi",
+            uv_path if uv_path.is_file() else None,
+            base_image,
+        )
         app = modal.App()
         describe = app.function(
             image=image,

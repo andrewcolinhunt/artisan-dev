@@ -19,8 +19,8 @@ from artisan.schemas.execution.assignment import AssignmentAttempt, AssignmentId
 from artisan.storage.core.store_format import initialize_retained_store
 from artisan.storage.io.admission import (
     admission_directory,
-    capture_admission,
-    publish_admission,
+    load_staged_admission,
+    stage_unit_inputs,
 )
 from artisan.storage.io.publication import publish_immutable_bytes
 from artisan.utils.hashing import canonical_json_bytes, compute_content_digest
@@ -39,6 +39,7 @@ def test_invalid_shared_partition_fails_publication_and_capture(
 ) -> None:
     fs = LocalFileSystem()
     delta_root, files_root = str(tmp_path / "delta"), str(tmp_path / "files")
+    admissions_root = tmp_path / "staging" / "admissions"
     initialize_retained_store(delta_root, fs)
     recipe = compile_definition(SharedOffset).recipe
     graph = OccurrenceGraph()
@@ -60,30 +61,35 @@ def test_invalid_shared_partition_fails_publication_and_capture(
         input_context_digest=boundary.input_context_digest,
     )
     with pytest.raises(StoreIntegrityError, match=message):
-        publish_admission(
+        stage_unit_inputs(
             attempt,
             recipe,
             boundary,
             artifacts,
+            pipeline_run_id="synthetic-pipeline",
             step_number=0,
-            delta_root=delta_root,
+            admissions_root=admissions_root,
             files_root=files_root,
             fs=fs,
         )
     record = AdmissionRecord(
-        attempt=attempt, step_number=0, recipe=recipe, boundary=boundary, tables=()
+        pipeline_run_id="synthetic-pipeline",
+        attempt=attempt,
+        step_number=0,
+        recipe=recipe,
+        boundary=boundary,
+        tables=(),
     )
     encoded = canonical_json_bytes(record.model_dump(mode="json"))
-    publish_immutable_bytes(
-        fs, f"{admission_directory(delta_root, attempt)}/admission.json", encoded
-    )
+    admission_dir = Path(admission_directory(admissions_root, attempt))
+    publish_immutable_bytes(fs, str(admission_dir / "admission.json"), encoded)
     reference = AdmissionReference(
         attempt=attempt, record_digest=compute_content_digest(encoded)
     )
     with (
         pytest.raises(StoreIntegrityError, match=message),
-        capture_admission(
-            reference, delta_root=delta_root, files_root=files_root, fs=fs
+        load_staged_admission(
+            reference, admission_dir=admission_dir, carriers_root=Path(files_root)
         ),
     ):
         pytest.fail("Malformed input membership reached hydration")

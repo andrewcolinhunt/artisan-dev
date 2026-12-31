@@ -6,20 +6,13 @@ import json
 import os
 import re
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, cast, get_args, get_origin
+from typing import Any, cast
 from urllib.parse import urlsplit
 
-from pydantic import (
-    AliasChoices,
-    AliasPath,
-    BaseModel,
-    SecretBytes,
-    SecretStr,
-    TypeAdapter,
-)
+from pydantic import BaseModel, SecretBytes, SecretStr, TypeAdapter
 from pydantic_core import PydanticSerializationError, PydanticUndefined, to_json
 
 from artisan.schemas.execution.command_record import (
@@ -32,12 +25,10 @@ from artisan.schemas.execution.command_record import (
 from artisan.utils.command_supervisor import (
     _diagnostic_invocation,
     _diagnostic_tool,
-    attachment_sensitive_values,
     bind_scope_diagnostics,
     bind_scope_observer,
     scope_command_diagnostics,
     scope_command_observer,
-    strip_internal_attachment,
 )
 from artisan.utils.configuration_secrets import (
     credential_url,
@@ -82,7 +73,6 @@ class CommandRecorder:
         self._omitted_missing = 0
         self._values: set[str] = set()
         self._environment: dict[str, str] = {}
-        self.add_sensitive_data(attachment_sensitive_values())
         self.add_environment(
             {k: v for k, v in os.environ.items() if guessed_credential(k, v)}
         )
@@ -95,11 +85,7 @@ class CommandRecorder:
                 if value:
                     self._values.add(value)
             self._environment.update(
-                {
-                    name: value
-                    for name, value in strip_internal_attachment(values).items()
-                    if value
-                }
+                {name: value for name, value in values.items() if value}
             )
 
     def environment_names(self, value: Any) -> list[str]:
@@ -126,64 +112,42 @@ class CommandRecorder:
                 self._values.add(value if isinstance(value, str) else json.dumps(value))
 
     def add_schema_data(self, annotation: Any, value: Any) -> None:
-        """Learn raw typed secrets and declared defaults without running validators."""
+        """Learn typed secrets and declared model defaults from raw config data."""
+        if isinstance(value, BaseModel):
+            self._learn_model_fields(value, set())
+            return
         self._learn_json(value)
+        self._learn_schema_secrets(annotation, value)
+
+    def _learn_schema_secrets(self, annotation: Any, value: Any) -> None:
         if value is None:
             return
-        if annotation in (SecretStr, SecretBytes):
-            if isinstance(value, bytes):
-                value = value.decode(errors="replace")
-            if value is not PydanticUndefined:
-                self.add_sensitive_data(self.json_data(value))
-        elif isinstance(annotation, type) and issubclass(annotation, BaseModel):
-            if isinstance(value, BaseModel):
-                self._learn_model_fields(value, set())
-                return
-            supplied = value if isinstance(value, dict) else {}
-            for name, field in annotation.model_fields.items():
-                aliases = [name, field.alias, field.validation_alias]
-                for alias in aliases:
-                    choices: Sequence[str | AliasPath | None]
-                    if isinstance(alias, AliasChoices):
-                        choices = alias.choices
-                    else:
-                        choices = [alias]
-                    for choice in choices:
-                        item = (
-                            choice.search_dict_for_path(supplied)
-                            if isinstance(choice, AliasPath)
-                            else supplied.get(choice, PydanticUndefined)
-                        )
-                        if item is not PydanticUndefined:
-                            self._learn_json({name: item})
-                            self.add_schema_data(field.annotation, item)
-                if field.default is not PydanticUndefined:
-                    self._learn_json({name: field.default})
-                    self.add_schema_data(field.annotation, field.default)
-        elif get_origin(annotation) is not None and not get_args(annotation):
+        if isinstance(value, BaseModel):
+            self._learn_model_fields(value, set())
             return
-        elif get_origin(annotation) is dict and isinstance(value, dict):
-            key_type, value_type = get_args(annotation)
-            for key, item in value.items():
-                self.add_schema_data(key_type, key)
-                self.add_schema_data(value_type, item)
-        elif get_origin(annotation) is tuple and isinstance(value, (list, tuple)):
-            arguments = get_args(annotation)
-            if len(arguments) == 2 and arguments[1] is Ellipsis:
-                for item in value:
-                    self.add_schema_data(arguments[0], item)
-            else:
-                for argument, item in zip(arguments, value, strict=False):
-                    self.add_schema_data(argument, item)
-        elif get_origin(annotation) in (list, tuple, set) and isinstance(
-            value, (list, tuple, set)
-        ):
-            for item in value:
-                for argument in get_args(annotation):
-                    self.add_schema_data(argument, item)
-        else:
-            for argument in get_args(annotation):
-                self.add_schema_data(argument, value)
+        if annotation in (SecretStr, SecretBytes):
+            if isinstance(value, (SecretStr, SecretBytes)):
+                raw = value.get_secret_value()
+                self.add_sensitive_data(
+                    raw.decode(errors="replace") if isinstance(raw, bytes) else raw
+                )
+            elif value is not PydanticUndefined:
+                raw_value = (
+                    value.decode(errors="replace")
+                    if isinstance(value, bytes)
+                    else value
+                )
+                self.add_sensitive_data(self.json_data(raw_value))
+            return
+        if not (isinstance(annotation, type) and issubclass(annotation, BaseModel)):
+            return
+        supplied = value if isinstance(value, dict) else {}
+        for name, field in annotation.model_fields.items():
+            if name in supplied:
+                self._learn_schema_secrets(field.annotation, supplied[name])
+            if field.default is not PydanticUndefined:
+                self._learn_json({name: field.default})
+                self._learn_schema_secrets(field.annotation, field.default)
 
     @staticmethod
     def json_data(value: Any) -> Any:
@@ -242,7 +206,6 @@ class CommandRecorder:
         if "://" in text:
             text = _URI.sub(safe, text)
         with self._lock:
-            self._values.update(attachment_sensitive_values())
             return redact_values(text, tuple(self._values))
 
     def sanitize_data(self, value: Any, *, sanitize_keys: bool = False) -> Any:
@@ -401,7 +364,6 @@ class CommandRecorder:
                 )
             )
             self._values.update(value for value in sensitive_values if value)
-            self._values.update(attachment_sensitive_values())
             self._learn_arguments(requested)
 
     def begin(
@@ -453,9 +415,7 @@ class CommandRecorder:
                         )
                         if isinstance(val := getattr(environment, key, None), str)
                     },
-                    "variable_names": sorted(
-                        strip_internal_attachment(getattr(environment, "env", {}))
-                    ),
+                    "variable_names": sorted(getattr(environment, "env", {})),
                 },
             }
             clean = self.sanitize_data(raw)
@@ -668,8 +628,6 @@ def command_snapshot() -> CommandRecording:
 def sanitize_diagnostic[Diagnostic](value: Diagnostic) -> Diagnostic:
     """Sanitize a diagnostic copy with the current execution's known values."""
     recorder = current_recorder()
-    if recorder is None and attachment_sensitive_values():
-        recorder = CommandRecorder()
     return (
         cast(Diagnostic, recorder.sanitize_data(value))
         if recorder is not None

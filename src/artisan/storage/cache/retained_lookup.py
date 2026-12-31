@@ -1,4 +1,4 @@
-"""Unit cache lookup over the same accepted-result evidence."""
+"""Unit-level cache lookup over orchestration/units."""
 
 from __future__ import annotations
 
@@ -7,99 +7,77 @@ from dataclasses import dataclass
 
 import polars as pl
 
-from artisan.errors import StoreIntegrityError
-from artisan.schemas.execution.admission import AdmissionReference
-from artisan.schemas.execution.assignment import SealedDelivery
-from artisan.storage.core.retained_reader import RetainedReader
-from artisan.storage.io.accepted_unit import ResultSelection
-from artisan.storage.io.assignment_journal import AssignmentJournal
-from artisan.storage.io.retained_plan import RetainedCommitPlan
+from artisan.schemas.enums import TablePath
+from artisan.schemas.execution.assignment import AssignmentAttempt
+from artisan.storage.io.retained_commit import RetainedCommitter
 
 
 @dataclass(frozen=True)
 class RetainedCacheHit:
-    """Verified source for current admitted work; this does not publish reuse."""
+    """One matched unit ready for copied-provenance reuse commit."""
 
-    admission: AdmissionReference
-    receipt: SealedDelivery
-
-    @property
-    def selection(self) -> ResultSelection:
-        return ResultSelection(self.admission.attempt.assignment, self.receipt)
+    attempt: AssignmentAttempt
+    source_unit_id: str
+    output_roles: tuple[str, ...]
 
 
 @dataclass(frozen=True)
 class UnitLookup:
-    """Verified hits in unit order, and how many units cannot use their match.
-
-    A result that depends on more of the store than its inputs is not reused.
-    """
+    """Unit-order cache hits and count of units whose matches searched the store."""
 
     hits: tuple[RetainedCacheHit, ...] = ()
     searched_store: int = 0
 
 
-def admitted_match_keys(
-    admissions: Sequence[AdmissionReference], journal: AssignmentJournal
-) -> tuple[str | None, ...]:
-    """Return each unit's stored match key, or None if it cannot reuse a result."""
-    states = journal.states(
-        tuple(item.attempt.assignment for item in admissions), use_watermark=True
-    )
-    keys = []
-    for item in admissions:
-        state = states[item.attempt.assignment]
-        if state is None or (state.attempt, state.admission_digest) != (
-            item.attempt,
-            item.record_digest,
-        ):
-            msg = "Cache lookup requires the exact current journal-bound admission"
-            raise StoreIntegrityError(msg)
-        keys.append(None if state.cancelled else item.attempt.match_key)
-    return tuple(keys)
-
-
 def lookup_units(
-    admissions: Sequence[AdmissionReference],
+    attempts: Sequence[AssignmentAttempt],
     keys: Sequence[str | None],
     *,
-    reader: RetainedReader,
+    committer: RetainedCommitter,
     check_cancelled: Callable[[], None],
 ) -> UnitLookup:
-    """Find a verified hit for every unit that has one.
-
-    Sources may come from different historical steps, including successful units
-    of a partially successful step. The controller must durably record each
-    selection before making it visible, which verifies the inputs and the source
-    again. ``check_cancelled`` may raise to stop between candidates.
-    """
-    wanted = set(keys) - {None}
+    """Find cache hits in orchestration/units via one Polars filter."""
+    wanted = {key for key in keys if key is not None}
     if not wanted:
         return UnitLookup()
-    sources: dict[str | None, SealedDelivery] = {}
-    searched = set()
-    with reader.committer._read_snapshot(check_cancelled=check_cancelled) as snapshot:
-        completed = snapshot.controls.filter(
-            (pl.col("state") == "complete")
-            & (pl.col("commit_kind") == "retained_result")
+    check_cancelled()
+    rows = (
+        committer.scan_table(TablePath.UNITS)
+        .filter(
+            (pl.col("status") == "completed")
+            & pl.col("software_cacheable")
+            & pl.col("replay_of_unit_id").is_null()
+            & pl.col("match_key").is_in(sorted(wanted))
         )
-        for owner in sorted(completed["logical_commit_id"]):
-            candidate = snapshot.selected_control_plan(owner)
-            assert isinstance(candidate, RetainedCommitPlan)
-            key = candidate.receipt.delivery.attempt.match_key
-            if key not in wanted or key in sources:
-                continue
-            if candidate.read_beyond_inputs:
-                searched.add(key)
-                continue
-            snapshot.check_cancelled()
-            with reader._capture_inputs(candidate.receipt, snapshot):
-                sources[key] = candidate.receipt
+        .sort("timestamp", "unit_id")
+        .select("unit_id", "match_key", "read_beyond_inputs", "output_roles_json")
+        .collect()
+    )
+    import json
+
+    sources: dict[str, tuple[str, tuple[str, ...]]] = {}
+    searched: set[str] = set()
+    for uid, mkey, beyond, out_roles_json in rows.iter_rows():
+        if mkey in sources:
+            continue
+        if beyond:
+            searched.add(mkey)
+            continue
+        sources[mkey] = (uid, tuple(json.loads(out_roles_json)))
+
+    hits = tuple(
+        RetainedCacheHit(
+            attempt=attempt,
+            source_unit_id=sources[key][0],
+            output_roles=sources[key][1],
+        )
+        for attempt, key in zip(attempts, keys, strict=True)
+        if key is not None and key in sources
+    )
+    searched_only = searched - sources.keys()
     return UnitLookup(
-        tuple(
-            RetainedCacheHit(admission, sources[key])
-            for admission, key in zip(admissions, keys, strict=True)
-            if key in sources
+        hits=hits,
+        searched_store=sum(
+            1 for key in keys if key is not None and key in searched_only
         ),
-        sum(key in searched - sources.keys() for key in keys),
     )

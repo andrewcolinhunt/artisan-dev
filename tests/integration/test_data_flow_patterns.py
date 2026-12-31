@@ -460,20 +460,26 @@ def test_batch_processing(pipeline_env: dict[str, str]):
     from artisan.orchestration.engine.retained_execution_query import (
         _execution_membership,
     )
-    from artisan.storage.core.execution_source import ScientificExecutionSource
+    from artisan.storage.core.execution_source import (
+        UnitExecutionSource,
+        reconstruct_unit_input_boundary,
+    )
 
     with _step_read(delta_root, 1, fs=None, storage_options=None, files_root=None) as (
-        read,
+        committer,
+        view,
         states,
     ):
-        members = _execution_membership(read, states)
-    assert all(
-        isinstance(member.source, ScientificExecutionSource) for member in members
-    )
-    assert sorted(
-        len(member.source.admission.boundary.input_roles()["dataset"])
-        for member in members
-    ) == [1, 2, 2]
+        members = _execution_membership(committer, view, states)
+        assert all(isinstance(member.source, UnitExecutionSource) for member in members)
+        assert sorted(
+            len(
+                reconstruct_unit_input_boundary(committer, member.source).input_roles()[
+                    "dataset"
+                ]
+            )
+            for member in members
+        ) == [1, 2, 2]
 
 
 def comprehensive_pipeline(

@@ -18,6 +18,41 @@ identity checks to satisfy this rule.
 
 ---
 
+## Threat Model and Non-Goals
+
+Artisan assumes a trusted user and a capable coding agent running on their own
+workstation, HPC allocation, or cloud account. Keep complexity proportional to
+real scientific and operational failures:
+
+- **Guard against real failures, not tampering:** Defend against accidental
+  scientific bugs (contract mismatches, misaligned batches, scrambled lineage,
+  stale cache reuse), process crashes, OOMs, orphaned child/GPU processes, and
+  accidental credential leaks in persisted records. Do not add tamper-proofing
+  or zero-trust defenses against hostile local disks, mutating host binaries
+  (`/bin/sh`, `/usr/bin/env`, `libc.a`, system shared libraries), or adversarial
+  prompt-injection bots.
+- **No speculative hardening:** Do not add verification passes, sidecar proofs,
+  or recovery state machines for hypothetical failure modes that have not
+  occurred in practice. When an existing rule causes friction, simplify the rule
+  instead of layering a workaround or placeholder mechanism on top of it.
+- **Standard tooling over bespoke infrastructure:** Use Pixi, PEP 517
+  packaging, Docker, Apptainer, Modal, Delta Lake, and Polars through their
+  documented public interfaces. Do not introduce bundled C compilers or witness
+  binaries, custom binary/ELF parsers, private third-party SDK internals, or
+  single-patch version pins unless an upstream bug genuinely blocks core
+  functionality with no documented workaround.
+- **Design for capable coding agents:** Coding agents using Artisan have Python,
+  Polars, and shell access and handle ambiguity well. Prefer direct Python and
+  Polars readers, an ergonomic CLI (`--json`), clear Python/Pydantic exceptions,
+  and concise Markdown skills over fixed RPC envelopes, custom byte-budget
+  pagination, error-stripping boundaries, or bespoke analysis DSLs.
+- **Do not imitate legacy overhead:** Existing tamper-proofing, host
+  attestation, or bounded-RPC machinery still in the repository is legacy
+  complexity, not a pattern to copy or extend. Keep new changes narrow and
+  simplify unnecessary checks when touching those areas.
+
+---
+
 ## Environment
 
 | Setting     | Value                       |
@@ -185,7 +220,6 @@ src/artisan/                # Framework (domain-agnostic)
 │   ├── executor.py         # Local definition execution and scratch ownership
 │   ├── exceptions.py       # Execution-phase exceptions
 │   └── utils.py            # Execution helpers (run-id generation, artifact finalization)
-├── inspection/             # Bounded evidence queries, operating guides, and report exports
 ├── modal/                  # Optional Modal runner and worker runtime (runner.py, _cls_workers.py, unit_owner.py, unit_worker.py, image_store.py, preparation.py, callbacks.py, gpu_types.py, _polling.py)
 ├── operations/             # Base class + framework ops
 │   ├── base/               # OperationDefinition base class
@@ -214,29 +248,22 @@ src/artisan/                # Framework (domain-agnostic)
 │   ├── provenance/         # Provenance edge + lineage-mapping schemas
 │   ├── specs/              # Input/output spec schemas
 │   └── enums.py            # Framework enums (CachePolicy, FailurePolicy, GroupByStrategy, TablePath)
+├── skills/                 # Cross-agent skill discovery, validation, and workspace sync
 ├── storage/                # Artifact storage and persistence
 │   ├── cache/              # Cache lookup
 │   ├── core/               # Artifact store, provenance store, fixed store view, table schemas
-│   ├── io/                 # Sealed deliveries, selected terminal plans, verification + repair
+│   ├── io/                 # Bottom-up Delta commits, staged done.json adoption, abandonment, verification + GC/repair
 │   ├── external_access.py  # External artifact descriptor and mount verification
 │   └── publication.py      # Portable read-only publication store export
 ├── utils/                  # Hashing, paths, filenames, external tools, dotenv, logging
 ├── visualization/          # Provenance graphs and analytics
 │   ├── graph/              # Micro/macro provenance rendering (Graphviz) + interactive stepper
-│   ├── inspect.py          # Pipeline/step/metric/CSV/array/command/failure/worker-log readers (inspect_arrays, inspect_commands, inspect_worker_log, ...)
-│   ├── outcomes.py         # Metric observation and outcome assessment readers
-│   ├── comparison.py       # Run comparison readers
+│   ├── inspect.py          # Pipeline/step/membership/metric/CSV/array/execution/log/command/failure readers (inspect_membership, inspect_metrics, inspect_step_logs, inspect_executions, inspect_arrays, inspect_commands, inspect_worker_log, ...)
+│   ├── outcomes.py         # Metric schema and unrounded observation readers
+│   ├── reuse.py            # Cache hit/miss explanation (explain_reuse)
 │   └── timing.py           # Timing analytics
-├── cli.py                  # Operation commands, inspection, guide, evidence export (_inspection_cli.py), replay + store repair, environment cleanup
+├── cli.py                  # Operation commands, run/status/failure/provenance/reuse inspection, skills, replay + store GC/repair, environment cleanup
 └── errors.py               # ArtisanError base + domain exception hierarchy
-
-src/artisan_mcp/            # Optional read-only MCP server (dexterity-artisan[mcp])
-├── cli.py                  # `artisan-mcp` CLI entry point
-├── config.py               # Server configuration (--delta-root, --load-module)
-├── server.py               # FastMCP server assembly
-├── prompts.py              # MCP prompts
-├── resources/              # Read-only catalog, lineage, and run resources
-└── tools/                  # Read-only artifact, catalog, log, outcome, provenance, and run tools
 ```
 
 `artisan.modal` contains the Modal runner. Install the `modal` extra for its
@@ -272,6 +299,7 @@ docs/
 ## Pre-PR Checklist
 
 - [ ] Code: no debug prints, no commented-out code
+- [ ] Scope: stays within [Threat Model and Non-Goals](#threat-model-and-non-goals) (no speculative hardening, tamper-proofing, or bespoke wrappers)
 - [ ] Tests pass (`~/.pixi/bin/pixi run --locked -e dev test`), new code has tests
 - [ ] Formatted and linted (`~/.pixi/bin/pixi run --locked -e dev fmt`)
 - [ ] Pre-commit checks pass (`~/.pixi/bin/pixi run --locked -e dev pre-commit run --all-files`)

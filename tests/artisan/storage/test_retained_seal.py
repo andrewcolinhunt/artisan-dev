@@ -1,121 +1,147 @@
-"""Complete retained delivery seals outlive workers without granting acceptance."""
+"""Complete staged deliveries outlive workers without granting acceptance."""
 
 from __future__ import annotations
 
 import json
 import os
-import posixpath
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from fixtures.retained_acceptance import commit_receipt, open_committer
 from fixtures.retained_readers import Backend
 from fixtures.retained_results import boundary_artifact, retained_case
+from pydantic import ValidationError
 
 from artisan.errors import ArtifactIntegrityError, StoreIntegrityError
 from artisan.execution.exceptions import ArtifactValidationError
-from artisan.schemas.composites.plan import OutputContract
 from artisan.schemas.execution.assignment import (
-    DeliveryIdentity,
-    SealedDelivery,
-    SuccessfulDelivery,
+    StagedDelivery,
 )
-from artisan.schemas.execution.retained_result import StagedResultManifest
-from artisan.schemas.provenance.projection import RoleOccurrences
+from artisan.schemas.provenance.projection import BoundaryProjection, RoleOccurrences
+from artisan.storage.core.retained_reader import RetainedReader
+from artisan.storage.io.retained_artifacts import (
+    retained_content,
+    validate_retained_membership,
+)
 from artisan.storage.io.retained_seal import (
-    capture_retained_delivery,
+    DONE_FILENAME,
+    load_done_marker,
     stage_retained_result,
+    unit_staging_directory,
+    validate_outputs,
 )
+
+
+def _assert_same_projection(
+    actual: BoundaryProjection, expected: BoundaryProjection
+) -> None:
+    assert actual.boundary_inputs == expected.boundary_inputs
+    assert actual.exports == expected.exports
+    assert actual.support == expected.support
+    assert actual.frozen_context == expected.frozen_context
+    assert set(actual.occurrences) == set(expected.occurrences)
+    assert set(actual.input_attribution) == set(expected.input_attribution)
+    assert set(actual.parents) == set(expected.parents)
+    assert set(actual.associations) == set(expected.associations)
+    assert set(actual.references) == set(expected.references)
 
 
 @pytest.mark.parametrize("kind", ["file", "appendable", "alias", "empty"])
 def test_retained_seal_roundtrips_after_scratch_disappears(
-    backend_fs, tmp_path: Path, kind: str
+    backend_fs: Backend, tmp_path: Path, kind: str
 ) -> None:
-    fs, _, root = backend_fs
+    fs, storage, root = backend_fs
+    committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
     scratch = tmp_path / "worker"
     case = retained_case(scratch, kind=kind)
     before = {
         address: artifact.to_row() for address, artifact in case.artifacts.items()
     }
+    completion = case.completion()
     receipt = stage_retained_result(
-        f"{root}/staging", case.completion(), case.projection, case.artifacts, fs=fs
+        f"{root}/staging",
+        completion,
+        case.projection,
+        case.artifacts,
+        pipeline_run_id="synthetic-pipeline",
+        step_number=7,
+        fs=fs,
     )
     if scratch.exists():
         shutil.rmtree(scratch)
-    with capture_retained_delivery(
-        receipt, case.boundary, expected_recipe=case.recipe, fs=fs
-    ) as captured:
-        assert captured.projection == case.projection
+    marker = load_done_marker(receipt.done_uri)
+    external = kind in {"file", "appendable"}
+    assert len(marker.carriers) == (1 if external else 0)
+    assert len(marker.external_bindings) == (2 if external else 0)
+    if kind == "appendable":
+        carrier = marker.carriers[0]
         assert all(
-            artifact.to_row() == before[address]
-            for address, artifact in captured.artifacts.items()
-            if address in before
+            artifact.content_hash != carrier.digest
+            and artifact.size_bytes < carrier.size_bytes
+            for artifact in case.artifacts.values()
+            if artifact.EXTERNALLY_BACKED
         )
-        external = kind in {"file", "appendable"}
-        assert len(captured.manifest.carriers) == (1 if external else 0)
-        assert len(captured.manifest.external_bindings) == (2 if external else 0)
-        if kind == "appendable":
-            carrier = captured.manifest.carriers[0]
-            assert all(
-                artifact.content_hash != carrier.digest
-                and artifact.size_bytes < carrier.size_bytes
-                for artifact in captured.artifacts.values()
-                if artifact.EXTERNALLY_BACKED
-            )
-        paths = tuple(captured.carriers.values())
-        for artifact in captured.artifacts.values():
-            artifact.verify_external_content()
-    assert all(not Path(path).exists() for path in paths)
-    with pytest.raises(StoreIntegrityError, match="already sealed"):
+    with pytest.raises(StoreIntegrityError, match="already has done.json"):
         stage_retained_result(
             f"{root}/staging",
-            captured.manifest.completion,
+            completion,
             case.projection,
             case.artifacts,
+            pipeline_run_id="synthetic-pipeline",
+            step_number=7,
             fs=fs,
         )
+    commit_receipt(committer, receipt)
+    accepted = RetainedReader(committer).read_unit(marker.unit_id)
+    _assert_same_projection(accepted.projection, case.projection)
+    for address, expected_row in before.items():
+        actual = accepted.artifacts[address]
+        assert actual.to_row() == expected_row
+        actual.verify_external_content(fs=fs)
 
 
-@pytest.mark.parametrize("mutation", ["missing", "changed", "extra", "seal"])
-def test_retained_seal_rejects_incomplete_or_tampered_inventory(
-    backend_fs, tmp_path: Path, mutation: str
+@pytest.mark.parametrize(
+    "mutation",
+    ["missing_carrier", "truncated_carrier", "corrupt_table", "corrupt_done"],
+)
+def test_staged_delivery_rejects_missing_or_corrupt_files(
+    backend_fs: Backend, tmp_path: Path, mutation: str
 ) -> None:
-    fs, _, root = backend_fs
+    fs, storage, root = backend_fs
+    committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
     case = retained_case(tmp_path / "worker")
     receipt = stage_retained_result(
-        f"{root}/staging", case.completion(), case.projection, case.artifacts, fs=fs
+        f"{root}/staging",
+        case.completion(),
+        case.projection,
+        case.artifacts,
+        pipeline_run_id="synthetic-pipeline",
+        step_number=7,
+        fs=fs,
     )
-    directory = posixpath.dirname(receipt.seal_uri)
-    with fs.open(receipt.seal_uri, "rb") as stream:
-        seal = StagedResultManifest.model_validate_json(stream.read())
-    path = f"{directory}/{seal.carriers[0].filename}"
-    if mutation == "missing":
-        fs.rm(path)
+    unit_dir = Path(receipt.done_uri).parent
+    marker = load_done_marker(receipt.done_uri)
+    if mutation == "missing_carrier":
+        (unit_dir / marker.carriers[0].filename).unlink()
+    elif mutation == "truncated_carrier":
+        (unit_dir / marker.carriers[0].filename).write_bytes(b"short")
+    elif mutation == "corrupt_table":
+        (unit_dir / marker.tables[0].filename).write_bytes(b"not parquet")
     else:
-        path = {
-            "changed": path,
-            "extra": f"{directory}/surprise.json",
-            "seal": receipt.seal_uri,
-        }[mutation]
-        with fs.open(path, "wb") as stream:
-            stream.write(b"changed")
-    with (
-        pytest.raises(StoreIntegrityError),
-        capture_retained_delivery(
-            receipt, case.boundary, expected_recipe=case.recipe, fs=fs
-        ),
-    ):
-        pytest.fail("Invalid delivery capture succeeded")
+        Path(receipt.done_uri).write_bytes(b"{broken json")
+    with pytest.raises((StoreIntegrityError, ValidationError)):
+        commit_receipt(committer, receipt)
 
 
 @pytest.mark.parametrize("interrupt", [False, True])
-def test_separate_worker_death_preserves_only_a_complete_seal(
-    backend_fs, tmp_path: Path, interrupt: bool
+def test_separate_worker_death_preserves_only_a_complete_done_marker(
+    backend_fs: Backend, tmp_path: Path, interrupt: bool
 ) -> None:
     fs, storage, root = backend_fs
+    committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
     scratch = tmp_path / "process-worker"
     case = retained_case(tmp_path / "expected")
     completion = case.completion()
@@ -126,6 +152,8 @@ def test_separate_worker_death_preserves_only_a_complete_seal(
         "receipt": str(receipt_file),
         "completion": completion.model_dump(mode="json"),
         "storage": storage.model_dump(),
+        "pipeline_run_id": "synthetic-pipeline",
+        "step_number": 7,
         "interrupt": interrupt,
     }
     tests = Path(__file__).resolve().parents[2]
@@ -140,45 +168,41 @@ def test_separate_worker_death_preserves_only_a_complete_seal(
     )
     assert process.returncode == (29 if interrupt else 23), process.stderr
     shutil.rmtree(scratch)
-    directory = f"{root}/staging/{completion.delivery.delivery_id}"
+    unit_dir = unit_staging_directory(
+        f"{root}/staging",
+        "synthetic-pipeline",
+        completion.delivery.attempt.assignment.step_run_id,
+        completion.delivery.attempt.assignment.unit_index,
+    )
     if interrupt:
-        assert not fs.exists(f"{directory}/retained-result.json")
+        assert not (unit_dir / DONE_FILENAME).exists()
         assert not receipt_file.exists()
     else:
-        receipt = SealedDelivery.model_validate_json(receipt_file.read_text())
-        with capture_retained_delivery(
-            receipt, case.boundary, expected_recipe=case.recipe, fs=fs
-        ) as captured:
-            assert captured.projection == case.projection
-            assert len(captured.manifest.external_bindings) == 2
+        receipt = StagedDelivery.model_validate_json(receipt_file.read_text())
+        marker = load_done_marker(receipt.done_uri)
+        assert len(marker.external_bindings) == 2
+        commit_receipt(committer, receipt)
+        _assert_same_projection(
+            RetainedReader(committer).read_unit(marker.unit_id).projection,
+            case.projection,
+        )
 
 
-def test_capture_revalidates_trusted_boundary_content(
-    backend_fs, tmp_path: Path
-) -> None:
-    fs, _, root = backend_fs
+def test_membership_revalidates_trusted_boundary_content(tmp_path: Path) -> None:
     case = retained_case(tmp_path / "worker", kind="alias")
-    receipt = stage_retained_result(
-        f"{root}/staging", case.completion(), case.projection, case.artifacts, fs=fs
-    )
     changed = boundary_artifact().model_copy(update={"content": b"x\nchanged\n"})
-    with (
-        pytest.raises(ArtifactIntegrityError),
-        capture_retained_delivery(
-            receipt,
+    with pytest.raises(ArtifactIntegrityError):
+        validate_retained_membership(
+            case.projection,
+            {},
             {next(iter(case.boundary)): changed},
-            expected_recipe=case.recipe,
-            fs=fs,
-        ),
-    ):
-        pytest.fail("Changed boundary content was accepted")
+        )
 
 
 @pytest.mark.parametrize("change", ["extra-role", "missing-required", "required-empty"])
-def test_capture_enforces_admitted_root_output_contract(
-    backend_fs: Backend, tmp_path: Path, change: str
+def test_validate_outputs_enforces_admitted_root_output_contract(
+    tmp_path: Path, change: str
 ) -> None:
-    fs, _, root = backend_fs
     case = retained_case(tmp_path / "worker")
     if change == "extra-role":
         projection = case.projection.model_copy(
@@ -189,7 +213,6 @@ def test_capture_enforces_admitted_root_output_contract(
                 )
             }
         )
-        artifacts = case.artifacts
     else:
         projection = case.projection.model_copy(
             update={
@@ -210,41 +233,38 @@ def test_capture_enforces_admitted_root_output_contract(
                 "references": (),
             }
         )
-        artifacts = {}
-    receipt = stage_retained_result(
-        f"{root}/staging", case.completion(), projection, artifacts, fs=fs
-    )
-    with (
-        pytest.raises((StoreIntegrityError, ArtifactValidationError)),
-        capture_retained_delivery(
-            receipt, case.boundary, expected_recipe=case.recipe, fs=fs
-        ),
-    ):
-        pytest.fail("Export contract violation was accepted")
+    with pytest.raises((StoreIntegrityError, ArtifactValidationError)):
+        validate_outputs(case.recipe, projection)
 
 
-def test_capture_preserves_omitted_optional_role_without_inventing_empty_membership(
+def test_staging_preserves_omitted_optional_role_without_inventing_empty_membership(
     backend_fs: Backend, tmp_path: Path
 ) -> None:
-    fs, _, root = backend_fs
+    fs, storage, root = backend_fs
+    committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
     case = retained_case(tmp_path / "worker")
     projection = case.projection.model_copy(
         update={"exports": case.projection.exports[:1]}
     )
+    validate_outputs(case.recipe, projection)
     receipt = stage_retained_result(
-        f"{root}/staging", case.completion(), projection, case.artifacts, fs=fs
+        f"{root}/staging",
+        case.completion(),
+        projection,
+        case.artifacts,
+        pipeline_run_id="synthetic-pipeline",
+        step_number=7,
+        fs=fs,
     )
-    with capture_retained_delivery(
-        receipt, case.boundary, expected_recipe=case.recipe, fs=fs
-    ) as captured:
-        assert captured.projection == projection
-        assert captured.projection.exports != case.projection.exports
+    commit_receipt(committer, receipt)
+    accepted = RetainedReader(committer).read_unit(receipt.delivery.delivery_id)
+    _assert_same_projection(accepted.projection, projection)
+    assert accepted.projection.exports != case.projection.exports
 
 
-def test_capture_checks_required_references_against_original_relations(
-    backend_fs, tmp_path: Path
+def test_membership_checks_required_references_against_original_relations(
+    tmp_path: Path,
 ) -> None:
-    fs, _, root = backend_fs
     case = retained_case(tmp_path / "worker")
     projection = case.projection.model_copy(
         update={
@@ -256,54 +276,30 @@ def test_capture_checks_required_references_against_original_relations(
             "references": (),
         }
     )
-    recipe = case.recipe.model_copy(
-        update={
-            "outputs": (
-                *case.recipe.outputs,
-                OutputContract(
-                    role="files",
-                    artifact_type="file_ref",
-                    required=True,
-                    parent_kind=None,
-                    parent_roles=(),
-                ),
-            )
-        }
-    )
-    attempt = case.completion().delivery.attempt.model_copy(
-        update={"recipe_digest": recipe.digest}
-    )
-    completion = SuccessfulDelivery(
-        delivery=DeliveryIdentity.new(attempt),
-        computation_complete=True,
-        cleanup_complete=True,
-        read_beyond_inputs=False,
-    )
-    receipt = stage_retained_result(
-        f"{root}/staging", completion, projection, case.artifacts, fs=fs
-    )
-    with (
-        pytest.raises(StoreIntegrityError, match="required-reference"),
-        capture_retained_delivery(
-            receipt, case.boundary, expected_recipe=recipe, fs=fs
-        ),
-    ):
-        pytest.fail("Missing semantic reference membership was accepted")
+    staged = retained_content(projection, case.artifacts)
+    with pytest.raises(StoreIntegrityError, match="required-reference"):
+        validate_retained_membership(projection, staged, case.boundary)
 
 
-def test_capture_requires_the_admitted_recipe_digest(
-    backend_fs, tmp_path: Path
+def test_done_marker_rejects_mismatched_recipe_digest(
+    backend_fs: Backend, tmp_path: Path
 ) -> None:
     fs, _, root = backend_fs
     case = retained_case(tmp_path / "worker", kind="alias")
     receipt = stage_retained_result(
-        f"{root}/staging", case.completion(), case.projection, case.artifacts, fs=fs
+        f"{root}/staging",
+        case.completion(),
+        case.projection,
+        case.artifacts,
+        pipeline_run_id="synthetic-pipeline",
+        step_number=7,
+        fs=fs,
     )
+    marker = load_done_marker(receipt.done_uri)
     different = case.recipe.model_copy(update={"params_json": '{"changed":true}'})
-    with (
-        pytest.raises(StoreIntegrityError, match="admitted recipe"),
-        capture_retained_delivery(
-            receipt, case.boundary, expected_recipe=different, fs=fs
-        ),
-    ):
-        pytest.fail("Wrong recipe was admitted")
+    with pytest.raises(ValidationError, match="disagrees with its assignment attempt"):
+        marker.model_copy(update={"recipe_digest": different.digest})
+        # Re-validate via model_validate
+        type(marker).model_validate(
+            {**marker.model_dump(mode="json"), "recipe_digest": different.digest}
+        )

@@ -43,8 +43,7 @@ from artisan.schemas.artifact.external_descriptor import (
 )
 from artisan.schemas.artifact.metric import MetricArtifact
 from artisan.schemas.enums import FailurePolicy, GroupByStrategy
-from artisan.schemas.execution.admission import AdmissionRecord
-from artisan.schemas.execution.assignment import SealedDelivery
+from artisan.schemas.execution.assignment import StagedDelivery
 from artisan.schemas.execution.batch_strategy import BatchStrategy
 from artisan.schemas.execution.external_access import ExternalAccessMount
 from artisan.schemas.execution.storage_config import StorageConfig
@@ -59,10 +58,11 @@ from artisan.schemas.specs.input_spec import InputSpec
 from artisan.schemas.specs.output_spec import OutputSpec
 from artisan.storage import ArtifactStore, export_publication
 from artisan.storage.core.execution_source import (
-    ScientificExecutionSource,
+    UnitExecutionSource,
     read_execution_source,
+    reconstruct_unit_input_boundary,
 )
-from artisan.storage.core.retained_reader import RetainedReader
+from artisan.storage.core.retained_reader import AcceptedResult, RetainedReader
 from artisan.storage.external_access import prepare_external_files
 from artisan.storage.io.repair import repair_store
 from artisan.utils.hashing import compute_content_digest
@@ -119,7 +119,7 @@ class _ExternalRunner(_SerialNativePipelineRunner):
 
     def _invoke(
         self, assignment: AdmittedAssignment, dispatch: AssignmentDispatch
-    ) -> SealedDelivery:
+    ) -> StagedDelivery:
         with self._science_lock:
             return execute_staged_assignment(
                 assignment,
@@ -327,9 +327,7 @@ def _manager(
     )
 
 
-def _sources(
-    manager: PipelineManager, step_run_id: str
-) -> list[ScientificExecutionSource]:
+def _sources(manager: PipelineManager, step_run_id: str) -> list[UnitExecutionSource]:
     selected = [
         item.source
         for item in read_retained_execution_membership(
@@ -337,8 +335,15 @@ def _sources(
         )
         if item.state.step_run_id == step_run_id
     ]
-    assert all(isinstance(item, ScientificExecutionSource) for item in selected)
+    assert all(
+        isinstance(item, UnitExecutionSource) and not item.is_failed
+        for item in selected
+    )
     return selected
+
+
+def _role_outputs(accepted: AcceptedResult, role: str):
+    return next(group.occurrences for group in accepted.outputs if group.role == role)
 
 
 def _forbid_payload_transport(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -383,19 +388,17 @@ def test_external_default_uses_existing_installation_as_an_ordinary_dependency(
     with _manager(tmp_path / "store", {artifact.artifact_id: prepared}) as manager:
         result = manager.run(definition)
         assert result.status is StepStatus.SUCCEEDED, result.error
+        store = pipeline_store(manager)
         original = _sources(manager, result.step_run_id)[0]
-        assert isinstance(original.admission, AdmissionRecord)
-        assert original.admission.access_digest is not None
-        reader = RetainedReader(pipeline_store(manager))
-        accepted = reader.read(original.plan.receipt)
-        assert accepted.output("value")[0].artifact.values == {"value": 7}
-        with reader.capture_inputs(original.plan.receipt) as captured:
-            assert captured.external_access.bindings[0].prepared == prepared
+        reader = RetainedReader(store)
+        accepted = reader.read_unit(original.unit_id)
+        assert _role_outputs(accepted, "value")[0].artifact.values == {"value": 7}
+        boundary = reconstruct_unit_input_boundary(store, original)
         if nested:
-            assert original.admission.boundary.input_roles() == {}
-            assert len(original.admission.boundary.frozen_context.constants) == 1
+            assert boundary.input_roles() == {}
+            assert len(boundary.frozen_context.constants) == 1
         else:
-            assert len(original.admission.boundary.input_roles()["database"]) == 1
+            assert len(boundary.input_roles()["database"]) == 1
     assert not list(Path(manager.config.files_root).rglob("index.bin"))
     declared = DefaultExternal.inputs["database"].default
     assert declared is not None
@@ -439,14 +442,16 @@ def test_external_default_requires_only_the_selected_descriptor_binding(
         result = manager.run(DefaultExternal, inputs=inputs)
         if selection == "override":
             assert result.status is StepStatus.SUCCEEDED, result.error
+            store = pipeline_store(manager)
             original = _sources(manager, result.step_run_id)[0]
-            reader = RetainedReader(pipeline_store(manager))
-            assert reader.read(original.plan.receipt).output("value")[
+            reader = RetainedReader(store)
+            assert _role_outputs(reader.read_unit(original.unit_id), "value")[
                 0
             ].artifact.values == {"value": 9}
-            assert {
-                item.artifact_id for item in original.admission.boundary.occurrences
-            } == {replacement.artifact_id}
+            boundary = reconstruct_unit_input_boundary(store, original)
+            assert {item.artifact_id for item in boundary.occurrences} == {
+                replacement.artifact_id
+            }
         else:
             assert result.status is StepStatus.FAILED
             expected = (
@@ -472,20 +477,15 @@ def test_retained_batch_records_one_binding_for_repeated_external_artifact(
             batch_strategy={"artifacts_per_unit": 2},
         )
         assert measured.status is StepStatus.SUCCEEDED, measured.error
+        store = pipeline_store(manager)
         sources = _sources(manager, measured.step_run_id)
         assert len(sources) == 2
-        reader = RetainedReader(pipeline_store(manager))
+        reader = RetainedReader(store)
         counts = []
         for source in sources:
-            assert isinstance(source.admission, AdmissionRecord)
-            assert source.admission.access_digest is not None
-            with reader.capture_inputs(source.plan.receipt) as captured:
-                assert captured.external_access.bindings[0].prepared == prepared
-                assert len(captured.external_access.bindings) == 1
-                counts.append(
-                    len(captured.record.boundary.boundary_inputs[0].occurrences)
-                )
-            values = reader.read(source.plan.receipt).output("value")
+            boundary = reconstruct_unit_input_boundary(store, source)
+            counts.append(len(boundary.boundary_inputs[0].occurrences))
+            values = _role_outputs(reader.read_unit(source.unit_id), "value")
             assert all(item.artifact.values == {"value": 7} for item in values)
         assert sorted(counts) == [1, 2]
         assert not list(Path(manager.config.files_root).rglob("index.bin"))
@@ -559,24 +559,18 @@ def test_external_config_dependencies_are_shared_and_retained_in_batches(
             batch_strategy={"artifacts_per_unit": 2},
         )
         assert measured.status is StepStatus.SUCCEEDED, measured.error
+        store = pipeline_store(manager)
         sources = _sources(manager, measured.step_run_id)
         assert len(sources) == 2
         for source in sources:
-            with RetainedReader(pipeline_store(manager)).capture_inputs(
-                source.plan.receipt
-            ) as captured:
-                assert len(captured.external_access.bindings) == 1
-                assert (
-                    captured.external_access.bindings[0].artifact_id
-                    == artifact.artifact_id
-                )
-                references = captured.record.boundary.frozen_context.references
-                assert references
-                assert all(len(reference.members) == 1 for reference in references)
-                assert {
-                    captured.artifacts[reference.members[0]].artifact_id
-                    for reference in references
-                } == {artifact.artifact_id}
+            boundary = reconstruct_unit_input_boundary(store, source)
+            by_addr = {occ.address: occ.artifact_id for occ in boundary.occurrences}
+            references = boundary.frozen_context.references
+            assert references
+            assert all(len(reference.members) == 1 for reference in references)
+            assert {by_addr[reference.members[0]] for reference in references} == {
+                artifact.artifact_id
+            }
 
 
 def test_external_descriptors_import_and_recover_without_installation(
@@ -593,9 +587,9 @@ def test_external_descriptors_import_and_recover_without_installation(
         assert merged.status is StepStatus.SUCCEEDED, merged.error
         emitted_source = _sources(source, emitted.step_run_id)[0]
     shutil.rmtree(prepared.root)
-    original = RetainedReader(pipeline_store(source)).read(emitted_source.plan.receipt)
+    original = RetainedReader(pipeline_store(source)).read_unit(emitted_source.unit_id)
     assert (
-        original.output("database")[0].artifact.external_descriptor()
+        _role_outputs(original, "database")[0].artifact.external_descriptor()
         == prepared.descriptor
     )
     report = repair_store(
@@ -671,7 +665,7 @@ def test_external_replay_uses_explicit_new_binding_and_preserves_scientific_ids(
     )
     assert not report.blocking
     assert not report.unresolved
-    source_id = source.plan.receipt.delivery.delivery_id
+    source_id = source.unit_id
     result = replay_execution(
         source_id,
         delta_root=manager.config.delta_root,
@@ -684,19 +678,17 @@ def test_external_replay_uses_explicit_new_binding_and_preserves_scientific_ids(
     )
     assert result.step_result.status is StepStatus.SUCCEEDED, result.step_result.error
     assert result.diagnostic_status == "complete", result.diagnostic_errors
-    replayed = read_execution_source(pipeline_store(manager), result.execution_run_id)
-    assert isinstance(replayed, ScientificExecutionSource)
-    assert replayed.admission.attempt.replay_of_execution_run_id == source_id
-    assert replayed.admission.access_digest != source.admission.access_digest
-    reader = RetainedReader(pipeline_store(manager))
-    with reader.capture_inputs(replayed.plan.receipt) as captured:
-        assert captured.external_access.bindings[0].prepared == replica
+    store = pipeline_store(manager)
+    replayed = read_execution_source(store, result.execution_run_id)
+    assert isinstance(replayed, UnitExecutionSource)
+    assert replayed.replay_of_unit_id == source_id
+    reader = RetainedReader(store)
     assert [
         item.artifact.artifact_id
-        for item in reader.read(source.plan.receipt).output("value")
+        for item in _role_outputs(reader.read_unit(source.unit_id), "value")
     ] == [
         item.artifact.artifact_id
-        for item in reader.read(replayed.plan.receipt).output("value")
+        for item in _role_outputs(reader.read_unit(replayed.unit_id), "value")
     ]
 
 
@@ -730,11 +722,8 @@ def test_spawned_native_worker_records_preset_inputs_without_materializing(
         measured = manager.run(selection.operation, inputs=selection.inputs)
         assert measured.status is StepStatus.SUCCEEDED, measured.error
         source = _sources(manager, measured.step_run_id)[0]
-        assert isinstance(source.admission, AdmissionRecord)
-        assert source.admission.access_digest is not None
-        assert source.admission.access_artifact_ids == (selection.weights.artifact_id,)
-        result = RetainedReader(pipeline_store(manager)).read(source.plan.receipt)
-        assert result.output("result")[0].artifact.values == {"value": 6.0}
+        result = RetainedReader(pipeline_store(manager)).read_unit(source.unit_id)
+        assert _role_outputs(result, "result")[0].artifact.values == {"value": 6.0}
     assert not list((tmp_path / "files").rglob("scale.txt"))
     assert not list((tmp_path / "work").rglob("scale.txt"))
 
@@ -781,23 +770,17 @@ def test_external_singleton_name_pairing_survives_cache_and_replay_chain(
     with _manager(tmp_path / "store", {artifact.artifact_id: first}) as manager:
         result = manager.run(_NamedExternalOffset, inputs=inputs)
         assert result.status is StepStatus.SUCCEEDED, result.error
+        store = pipeline_store(manager)
         sources = _sources(manager, result.step_run_id)
         assert len(sources) == 2
-        reader = RetainedReader(pipeline_store(manager))
+        reader = RetainedReader(store)
         values = []
         for source in sources:
-            assert isinstance(source.admission, AdmissionRecord)
-            assert source.admission.access_digest is not None
-            roles = source.admission.boundary.input_roles()
+            roles = reconstruct_unit_input_boundary(store, source).input_roles()
             assert len(roles["offset"]) == 1
             assert roles["offset"][0].index == 0
-            with reader.capture_inputs(source.plan.receipt) as captured:
-                assert captured.record.carriers == ()
-                assert captured.record.external_bindings == ()
-                assert len(captured.external_access.bindings) == 1
-                assert captured.external_access.bindings[0].prepared == first
-            accepted = reader.read(source.plan.receipt)
-            for item in accepted.output("metrics"):
+            accepted = reader.read_unit(source.unit_id)
+            for item in _role_outputs(accepted, "metrics"):
                 values.append(item.artifact.values["value"])
                 assert [
                     edge.source.index
@@ -813,30 +796,31 @@ def test_external_singleton_name_pairing_survives_cache_and_replay_chain(
         targets = {
             item.artifact.artifact_id
             for source in sources
-            for item in reader.read(source.plan.receipt).output("metrics")
+            for item in _role_outputs(reader.read_unit(source.unit_id), "metrics")
         }
         edges = provenance.load_direct_edges_df(
             targets,
             include_roles=True,
-            execution_ids={
-                source.plan.receipt.delivery.delivery_id for source in sources
-            },
+            execution_ids={source.unit_id for source in sources},
         )
         external_parents = edges.filter(pl.col("source_role") == "offset")
         assert external_parents.height == 6
         assert set(external_parents["target_artifact_id"]) == targets
         assert set(external_parents["source_artifact_id"]) == {artifact.artifact_id}
-        original = next(
-            source
-            for source in sources
-            if source.plan.admission.attempt.assignment.unit_index == 0
+        original = next(source for source in sources if source.unit_index == 0)
+        assert (
+            len(
+                reconstruct_unit_input_boundary(store, original).input_roles()[
+                    "context"
+                ]
+            )
+            == 3
         )
-        assert len(original.admission.boundary.input_roles()["context"]) == 3
         cached = manager.run(_NamedExternalOffset, inputs=inputs)
         assert cached.status is StepStatus.SUCCEEDED, cached.error
         assert cached.disposition is StepDisposition.CACHE_HIT
     shutil.rmtree(first.root)
-    previous = original.plan.receipt.delivery.delivery_id
+    previous = original.unit_id
     for index in range(2):
         diagnostic = replay_execution(
             previous,
@@ -851,36 +835,34 @@ def test_external_singleton_name_pairing_survives_cache_and_replay_chain(
         assert diagnostic.step_result.status is StepStatus.SUCCEEDED, (
             diagnostic.step_result.error
         )
-        selected = read_execution_source(
-            pipeline_store(manager), diagnostic.execution_run_id
+        selected = read_execution_source(store, diagnostic.execution_run_id)
+        assert isinstance(selected, UnitExecutionSource)
+        assert (
+            len(
+                reconstruct_unit_input_boundary(store, selected).input_roles()[
+                    "context"
+                ]
+            )
+            == 3
         )
-        assert isinstance(selected, ScientificExecutionSource)
-        assert isinstance(selected.admission, AdmissionRecord)
-        assert selected.admission.access_digest is not None
-        assert len(selected.admission.boundary.input_roles()["context"]) == 3
-        assert selected.admission.attempt.replay_of_execution_run_id == previous
-        with reader.capture_inputs(selected.plan.receipt) as captured:
-            assert captured.external_access.bindings[0].prepared == replica
+        assert selected.replay_of_unit_id == previous
         assert [
             item.artifact.artifact_id
-            for item in reader.read(selected.plan.receipt).output("metrics")
+            for item in _role_outputs(reader.read_unit(selected.unit_id), "metrics")
         ] == [
             item.artifact.artifact_id
-            for item in reader.read(original.plan.receipt).output("metrics")
+            for item in _role_outputs(reader.read_unit(original.unit_id), "metrics")
         ]
         previous = diagnostic.execution_run_id
     assert not list(Path(manager.config.files_root).rglob("index.bin"))
 
 
-@pytest.mark.parametrize("damage", ["missing", "changed"])
-def test_replay_rechecks_selected_external_access_before_publication(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+@pytest.mark.parametrize("selection", ["missing", "mismatched"])
+def test_replay_rejects_missing_or_mismatched_external_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selection: str
 ) -> None:
-    from artisan.errors import StoreIntegrityError
-    from artisan.orchestration.retained_replay import prepare_retained_replay
-    from artisan.storage.io.admission import admission_directory
-
     artifact, prepared = _installation(tmp_path / "database")
+    _, wrong = _installation(tmp_path / "wrong", b"9")
     _forbid_payload_transport(monkeypatch)
     with _manager(tmp_path / "store", {artifact.artifact_id: prepared}) as manager:
         result = manager.run(
@@ -890,33 +872,23 @@ def test_replay_rechecks_selected_external_access_before_publication(
         original = next(
             source
             for source in _sources(manager, result.step_run_id)
-            if source.plan.admission.attempt.assignment.unit_index == 0
+            if source.unit_index == 0
         )
-        replay = prepare_retained_replay(
-            pipeline_store(manager),
-            original.plan.receipt.delivery.delivery_id,
-            registered_definitions={
-                (
-                    _NamedExternalOffset.__module__,
-                    _NamedExternalOffset.__qualname__,
-                ): _NamedExternalOffset,
-            },
-            runtime_replacements={},
-            allow_code_change=False,
-        )
-        path = (
-            Path(
-                admission_directory(manager.config.delta_root, replay.admission.attempt)
-            )
-            / "external-access.json"
-        )
-        if damage == "missing":
-            path.unlink()
-        else:
-            path.write_bytes(path.read_bytes() + b" ")
-        expected = FileNotFoundError if damage == "missing" else StoreIntegrityError
-        with pytest.raises(expected):
-            replay.validate_selection(
-                pipeline_store(manager), replay.delivery.attempt.software_digest
-            )
-        assert pipeline_store(manager).journal.state(replay.identity) is None
+    bindings = {} if selection == "missing" else {artifact.artifact_id: wrong}
+    replayed = replay_execution(
+        original.unit_id,
+        delta_root=manager.config.delta_root,
+        files_root=manager.config.files_root,
+        operation=_NamedExternalOffset,
+        application_modules=_APPLICATIONS,
+        step_runner=_ExternalRunner(bindings),
+        working_root=tmp_path / "replay-work",
+        staging_root=str(tmp_path / "replay-staging"),
+    )
+    assert replayed.step_result.status is StepStatus.FAILED
+    expected = (
+        "Missing explicit external access"
+        if selection == "missing"
+        else "External binding descriptor differs"
+    )
+    assert expected in str(replayed.step_result.error)

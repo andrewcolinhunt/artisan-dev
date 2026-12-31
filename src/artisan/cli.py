@@ -69,19 +69,12 @@ def _build_parser() -> argparse.ArgumentParser:
     op_list.add_argument("--json", action="store_true", help="Emit JSON")
     op_list.set_defaults(func=_op_list)
 
-    describe = op_sub.add_parser(
-        "describe", help="Full metadata or retention preview for one operation"
-    )
+    describe = op_sub.add_parser("describe", help="Full metadata for one operation")
     describe.add_argument("operation", help="Registered operation or composite name")
     describe.add_argument(
         "--params",
         default=None,
-        help="Parameters JSON object for composite compilation or --retention",
-    )
-    describe.add_argument(
-        "--retention",
-        action="store_true",
-        help="Show static pre-execution persistence and ephemeral-output summary",
+        help="Parameters JSON object for composite compilation",
     )
     _add_load_module_arg(
         describe,
@@ -143,13 +136,38 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     provenance.set_defaults(func=_provenance)
 
+    reuse = sub.add_parser(
+        "reuse",
+        help="Explain why a step's units ran instead of reusing an earlier attempt",
+    )
+    reuse.add_argument("pipeline_run_id", metavar="RUN_ID", help="Pipeline run id")
+    _add_store_args(reuse)
+    reuse.add_argument(
+        "--step",
+        default=None,
+        help="Step name or step number (defaults to the most recent step in the run)",
+    )
+    reuse.add_argument("--step-name", default=None, help="Filter by exact step name")
+    reuse.add_argument(
+        "--step-number", type=int, default=None, help="Filter by step number"
+    )
+    reuse.add_argument(
+        "--step-run-id", default=None, help="Filter by exact step attempt id"
+    )
+    reuse.set_defaults(func=_reuse)
+
     execution = sub.add_parser("execution", help="Execution diagnostics")
     execution_sub = execution.add_subparsers(dest="execution_command", required=True)
     replay = execution_sub.add_parser(
         "replay", help="Replay one committed execution unit"
     )
     replay.add_argument("execution_run_id")
-    replay.add_argument("--operation", required=True, metavar="MODULE:CLASS")
+    replay.add_argument(
+        "--operation",
+        default=None,
+        metavar="MODULE:CLASS",
+        help="Explicit operation or composite class (defaults to the recorded definition)",
+    )
     replay.add_argument(
         "--definition", action="append", default=[], metavar="MODULE:CLASS"
     )
@@ -218,6 +236,18 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     abandon.set_defaults(func=_store_abandon_step)
 
+    gc_cmd = store_sub.add_parser(
+        "gc",
+        help="Garbage-collect orphaned rows and unreferenced carrier files from a quiescent store",
+    )
+    _add_store_args(gc_cmd)
+    gc_cmd.add_argument(
+        "--vacuum",
+        action="store_true",
+        help="Also run Delta Lake VACUUM to reclaim obsolete Parquet files",
+    )
+    gc_cmd.set_defaults(func=_store_gc)
+
     modal_parser = sub.add_parser(
         "modal", help="Read-only Modal call inspection and explicit cancellation"
     )
@@ -258,7 +288,6 @@ def _build_parser() -> argparse.ArgumentParser:
     modal_cancel.set_defaults(func=_modal_cancel)
 
     _add_env_commands(sub)
-    _add_inspection_commands(sub)
     _add_skills_commands(sub)
     return parser
 
@@ -306,49 +335,6 @@ def _parse_days(value: str) -> timedelta:
         msg = f"expected a number of days such as 14d, not {value!r}"
         raise argparse.ArgumentTypeError(msg)
     return timedelta(days=int(value[:-1]))
-
-
-def _add_inspection_commands(sub: Any) -> None:
-    """Register local evidence interfaces without loading readers."""
-    inspect = sub.add_parser("inspect", help="Discover and query bounded evidence")
-    commands = inspect.add_subparsers(dest="inspection_command", required=True)
-    listing = commands.add_parser("list", help="List installed inspection contracts")
-    describe = commands.add_parser("describe", help="Show one inspection's schemas")
-    describe.add_argument("capability")
-    for command in (listing, describe):
-        command.add_argument("--json", action="store_true", help="Emit JSON")
-        command.set_defaults(func=_inspection_command)
-    run = commands.add_parser("run", help="Run one bounded inspection")
-    run.add_argument("capability")
-    run.add_argument("--request", metavar="FILE|-", help="JSON object (default: {})")
-    _add_store_args(run)
-    run.set_defaults(func=_inspection_command)
-
-    guide = sub.add_parser("guide", help="Read installed skill guidance")
-    guides = guide.add_subparsers(dest="inspection_command", required=True)
-    guide_list = guides.add_parser("list", help="List installed guides and topics")
-    show = guides.add_parser("show", help="Read one installed guide topic")
-    show.add_argument("guide_id", help="Installed skill/guide identifier")
-    show.add_argument(
-        "--topic",
-        default=None,
-        help="Topic identifier (defaults to 'workflow' for pipeline-operate, 'overview' otherwise)",
-    )
-    for command in (guide_list, show):
-        command.add_argument("--json", action="store_true", help="Emit JSON")
-        command.set_defaults(func=_inspection_command)
-
-    evidence = sub.add_parser("evidence", help="Save complete evidence reports")
-    exports = evidence.add_subparsers(dest="inspection_command", required=True)
-    export = exports.add_parser(
-        "export", help="Export one complete assessment or comparison"
-    )
-    export.add_argument("capability", choices=["assess_outcomes", "compare_runs"])
-    export.add_argument("--request", required=True, metavar="FILE|-")
-    export.add_argument("--output", required=True, metavar="DIRECTORY")
-    export.add_argument("--expected-evidence-id")
-    _add_store_args(export)
-    export.set_defaults(func=_inspection_command)
 
 
 def _add_skills_commands(sub: Any) -> None:
@@ -435,7 +421,7 @@ def _add_skills_commands(sub: Any) -> None:
     skills_sync.set_defaults(func=_skills_command)
 
     skills_validate = commands.add_parser(
-        "validate", help="Validate skill frontmatter, links, layout, and guide budget"
+        "validate", help="Validate skill frontmatter, links, and layout"
     )
     skills_validate.add_argument(
         "path", type=Path, help="Skill directory or parent skills/ directory"
@@ -449,13 +435,6 @@ def _skills_command(args: argparse.Namespace) -> int:
     from artisan.skills._cli import run_skills_command
 
     return run_skills_command(args)
-
-
-def _inspection_command(args: argparse.Namespace) -> int:
-    """Enter the isolated machine-response boundary only after parsing."""
-    from artisan._inspection_cli import run_command
-
-    return run_command(args)
 
 
 def _add_load_module_arg(parser: argparse.ArgumentParser, *, help_text: str) -> None:
@@ -494,9 +473,9 @@ def _emit(
     """Run a command body; serialize the result, or the error envelope.
 
     ``FileNotFoundError`` from store-reading bodies wraps into a
-    ``CHECK_INPUT`` envelope: an agent pointing at an empty or wrong
-    root is a recoverable input error, not a bug. Other non-Artisan
-    exceptions propagate as tracebacks.
+    ``STORE_NOT_FOUND`` envelope: pointing at an empty or wrong root is an
+    input error, not a bug. Other non-Artisan exceptions propagate as
+    tracebacks.
     """
     from artisan.errors import ArtisanError, ErrorCode
 
@@ -520,7 +499,6 @@ def _emit(
             str(exc),
             error_type="io",
             hint="no Delta tables at this root — check --delta-root / ARTISAN_DELTA_ROOT",
-            recovery_hint="CHECK_INPUT",
         )
         err.__cause__ = exc
         return _emit_error(args, err)
@@ -582,7 +560,6 @@ def _require_delta_root(args: argparse.Namespace) -> str:
             "no Delta root given",
             error_type="config",
             hint="pass --delta-root or set ARTISAN_DELTA_ROOT",
-            recovery_hint="CHECK_INPUT",
         )
     return root
 
@@ -602,7 +579,7 @@ def _op_list(args: argparse.Namespace) -> int:
 
 
 def _op_describe(args: argparse.Namespace) -> int:
-    """Full ``OperationMetadata`` or static ``RetentionSummary`` for one definition."""
+    """Full ``OperationMetadata`` for one definition."""
 
     def payload() -> Any:
         from pydantic import ValidationError
@@ -615,8 +592,6 @@ def _op_describe(args: argparse.Namespace) -> int:
         modules = resolve_application_modules(args.load_module)
         registry.discover(modules, include_environment=False)
         try:
-            if args.retention:
-                return registry.describe_retention(args.operation, params=parsed_params)
             if parsed_params is not None:
                 return registry.describe(args.operation, params=parsed_params)
             return registry.describe(args.operation)
@@ -630,7 +605,6 @@ def _op_describe(args: argparse.Namespace) -> int:
                 operation_name=args.operation,
                 field="params",
                 hint="Pass valid parameters matching the operation's Params schema with --params.",
-                recovery_hint="CHECK_INPUT",
             ) from exc
 
     return _emit(args, payload, bootstrap_store=False)
@@ -651,7 +625,6 @@ def _parse_cli_params(raw_params: str | None) -> dict[str, Any] | None:
             error_type="validation",
             field="params",
             hint="Pass a valid JSON object for --params.",
-            recovery_hint="CHECK_INPUT",
         ) from exc
     if not isinstance(parsed, dict):
         raise ArtisanError(
@@ -660,7 +633,6 @@ def _parse_cli_params(raw_params: str | None) -> dict[str, Any] | None:
             error_type="validation",
             field="params",
             hint='Pass a JSON object (e.g. \'{"key": "value"}\').',
-            recovery_hint="CHECK_INPUT",
         )
     return parsed
 
@@ -698,7 +670,6 @@ def _status(args: argparse.Namespace) -> int:
                     ErrorCode.STORE_NOT_FOUND,
                     "No pipeline runs recorded in this store",
                     error_type="io",
-                    recovery_hint="CHECK_INPUT",
                 )
             run_id = str(runs_df["pipeline_run_id"][0])
         return run_status(
@@ -748,6 +719,41 @@ def _provenance(args: argparse.Namespace) -> int:
     return _emit(args, payload)
 
 
+def _reuse(args: argparse.Namespace) -> int:
+    """Explain why a step's units did not reuse an earlier attempt."""
+
+    def payload() -> Any:
+        from artisan.errors import ArtisanError, ErrorCode
+        from artisan.visualization.reuse import explain_reuse
+
+        step_name = args.step_name
+        step_number = args.step_number
+        if args.step is not None:
+            if step_name is not None or step_number is not None:
+                raise ArtisanError(
+                    ErrorCode.PARAM_TYPE_MISMATCH,
+                    "Pass either --step or --step-name/--step-number, not both",
+                    error_type="validation",
+                    field="step",
+                )
+            if args.step.isdigit():
+                step_number = int(args.step)
+            else:
+                step_name = args.step
+        storage = _storage_config(args)
+        return explain_reuse(
+            _require_delta_root(args),
+            args.pipeline_run_id,
+            step_name=step_name,
+            step_number=step_number,
+            step_run_id=args.step_run_id,
+            files_root=args.files_root,
+            storage=storage,
+        )
+
+    return _emit(args, payload)
+
+
 def _execution_replay(args: argparse.Namespace) -> int:
     """Emit one diagnostic boundary result using explicit trusted definitions."""
     from artisan.errors import ArtisanError, ErrorCode
@@ -763,7 +769,11 @@ def _execution_replay(args: argparse.Namespace) -> int:
         storage = _storage_config(args)
         runtime = _runtime_replacements(args.runtime)
         try:
-            operation = resolve_definition(args.operation)
+            operation = (
+                resolve_definition(args.operation)
+                if args.operation is not None
+                else None
+            )
             definitions = tuple(resolve_definition(item) for item in args.definition)
         except (ImportError, AttributeError, TypeError, ValueError):
             raise ArtisanError(
@@ -847,7 +857,6 @@ def _storage_config(args: argparse.Namespace) -> StorageConfig:
             ErrorCode.INCOMPATIBLE_STORE,
             str(error),
             error_type="config",
-            recovery_hint="CHECK_INPUT",
         ) from error
     return storage
 
@@ -904,10 +913,56 @@ def _store_abandon_step(args: argparse.Namespace) -> int:
                 ErrorCode.STORE_INTEGRITY_FAILED,
                 str(exc),
                 error_type="validation",
-                recovery_hint="CHECK_INPUT",
             ) from exc
 
     return _emit(args, payload)
+
+
+def _store_gc(args: argparse.Namespace) -> int:
+    """Garbage-collect orphaned rows and unreferenced carrier files."""
+
+    def payload() -> Any:
+        from dataclasses import asdict
+
+        from artisan.storage.io.repair import gc_store
+
+        storage = _storage_config(args)
+        report = gc_store(
+            delta_root=_require_delta_root(args),
+            files_root=args.files_root,
+            fs=storage.filesystem(),
+            storage_options=storage.delta_storage_options(),
+            vacuum=bool(args.vacuum),
+        )
+        return asdict(report)
+
+    def _emit_gc() -> int:
+        from artisan.errors import ArtisanError
+
+        try:
+            with _diagnostics_to_stderr():
+                if hasattr(args, "load_module"):
+                    from artisan.registry.discovery import bootstrap_applications
+                    from artisan.utils.application_modules import (
+                        resolve_application_modules,
+                    )
+
+                    args.application_modules = resolve_application_modules(
+                        args.load_module
+                    )
+                    bootstrap_applications(
+                        args.application_modules, purpose="CLI store access"
+                    )
+                data = payload()
+        except ArtisanError as exc:
+            return _emit_error(args, exc)
+        if args.json:
+            sys.stdout.write(json.dumps(data) + "\n")
+        else:
+            sys.stdout.write(json.dumps(data, indent=2) + "\n")
+        return 0
+
+    return _emit_gc()
 
 
 def _modal_status(args: argparse.Namespace) -> int:
@@ -932,7 +987,6 @@ def _modal_status(args: argparse.Namespace) -> int:
                 ErrorCode.STORE_INTEGRITY_FAILED,
                 str(exc),
                 error_type="config",
-                recovery_hint="CHECK_INPUT",
             ) from exc
 
     return _emit(args, payload)
@@ -962,7 +1016,6 @@ def _modal_cancel(args: argparse.Namespace) -> int:
                 ErrorCode.STORE_INTEGRITY_FAILED,
                 str(exc),
                 error_type="config",
-                recovery_hint="CHECK_INPUT",
             ) from exc
 
     return _emit(args, payload)
@@ -993,7 +1046,6 @@ def _env_prune(args: argparse.Namespace) -> int:
                 ErrorCode.ENVIRONMENT_PRUNE_FAILED,
                 str(exc),
                 error_type="io",
-                recovery_hint="CHECK_INPUT",
             ) from exc
         result["report"] = report
         return report
@@ -1056,25 +1108,21 @@ def _file_shaped(inputs: dict[str, Any]) -> dict[str, list[str]]:
 
 
 def _op_run(args: argparse.Namespace) -> int:
-    """Establish inherited command ownership before importing operation code."""
+    """Establish command scope before importing operation code."""
     from artisan.utils.command_supervisor import (
         CommandOwnershipError,
-        attachment_sensitive_values,
         managed_invocation,
     )
-    from artisan.utils.external_tools import redact_values
     from artisan.utils.traceback import format_error
 
-    sensitive_values = attachment_sensitive_values()
     try:
         with managed_invocation():
-            sensitive_values = (*sensitive_values, *attachment_sensitive_values())
             return _op_run_managed(args)
     except CommandOwnershipError:
         sys.stderr.write("Managed command ownership could not be confirmed\n")
         return 1
     except Exception as error:
-        sys.stderr.write(redact_values(format_error(error), sensitive_values) + "\n")
+        sys.stderr.write(format_error(error) + "\n")
         return 1
 
 
@@ -1091,20 +1139,11 @@ def _op_run_managed(args: argparse.Namespace) -> int:
     from artisan.composites.base.snapshots import instantiate_parameters
     from artisan.registry.resolve import resolve_operation
     from artisan.schemas.specs.input_models import ExecuteInput
-    from artisan.utils.command_supervisor import (
-        attachment_sensitive_values,
-        close_command_scope,
-    )
-    from artisan.utils.external_tools import redact_values
+    from artisan.utils.command_supervisor import close_command_scope
 
     module, sep, qualname = args.target.partition(":")
     if not sep or not module or not qualname:
-        sys.stderr.write(
-            redact_values(
-                f"target {args.target!r} is not module:Qualname\n",
-                attachment_sensitive_values(),
-            )
-        )
+        sys.stderr.write(f"target {args.target!r} is not module:Qualname\n")
         return 1
     try:
         op_cls = resolve_operation(f"{module}:{qualname}")
@@ -1114,7 +1153,7 @@ def _op_run_managed(args: argparse.Namespace) -> int:
             instantiate_parameters(op_cls, json.loads(args.params)),
         )
     except (ImportError, AttributeError, TypeError, ValueError) as exc:
-        sys.stderr.write(redact_values(f"{exc}\n", attachment_sensitive_values()))
+        sys.stderr.write(f"{exc}\n")
         return 1
     fd, log_path = tempfile.mkstemp(prefix="artisan-op-run-", suffix=".log")
     os.close(fd)
@@ -1135,12 +1174,9 @@ def _op_run_managed(args: argparse.Namespace) -> int:
         Path(log_path).unlink(missing_ok=True)
     if result is not None:
         sys.stderr.write(
-            redact_values(
-                f"{op_cls.__name__}.execute_function returned "
-                f"{type(result).__name__} — run_function_as_command ops must write files "
-                "to execute_dir and return None\n",
-                attachment_sensitive_values(),
-            )
+            f"{op_cls.__name__}.execute_function returned "
+            f"{type(result).__name__} — run_function_as_command ops must write files "
+            "to execute_dir and return None\n"
         )
         return 1
     return 0

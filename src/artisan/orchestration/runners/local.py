@@ -23,10 +23,8 @@ from artisan.execution.environments.cache_cleanup import remove_unused_environme
 from artisan.execution.environments.called_operations import (
     callee_definitions,
     classify_called_operations,
-    contract_has_commands,
     strip_isolated_called_operations,
 )
-from artisan.execution.environments.command_witness import prepare_command_witness
 from artisan.execution.environments.container_runtime import (
     ApptainerRuntime,
     DockerRuntime,
@@ -186,10 +184,6 @@ class LocalRunner:
                     declarations.append(declaration)
         if declarations and self.tool_backend != "pixi":
             self._validate_container_preparation()
-        if selections or any(
-            contract_has_commands(item.contract) for item in plan.called_operations
-        ):
-            prepare_command_witness(self.cache_root)
         if self.environment is not None:
             worker = prepare_native_environment(
                 self.environment,

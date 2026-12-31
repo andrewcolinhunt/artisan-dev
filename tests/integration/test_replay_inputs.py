@@ -12,12 +12,18 @@ from artisan.operations.examples import CsvPair, DataGenerator
 from artisan.orchestration import StepStatus, replay_execution
 from artisan.schemas import GroupByStrategy
 from artisan.storage.core.execution_source import (
-    ScientificExecutionSource,
+    UnitExecutionSource,
     read_execution_source,
+    reconstruct_unit_input_boundary,
 )
 from artisan.storage.core.retained_reader import RetainedReader
 
-from .test_execution_replay import _input_ids, _manager, _scientific_source
+from .test_execution_replay import (
+    _input_ids,
+    _manager,
+    _output_ids,
+    _scientific_source,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -26,33 +32,30 @@ def test_replay_keeps_unequal_independent_curator_streams(tmp_path: Path) -> Non
     with _manager(tmp_path) as manager:
         generated = manager.run(DataGenerator, params={"count": 3, "seed": 38})
         assert generated.status is StepStatus.SUCCEEDED, generated.error
-        reader = RetainedReader(pipeline_store(manager))
+        store = pipeline_store(manager)
+        reader = RetainedReader(store)
         generated_source = _scientific_source(manager, generated.step_run_id)
-        ids = [
-            item.artifact.artifact_id
-            for item in reader.read(generated_source.plan.receipt).output("datasets")
-        ]
+        ids = _output_ids(reader, generated_source.unit_id, "datasets")
         inputs = {"left": [ids[2], ids[0], ids[2]], "right": [ids[1]]}
         step = manager.run(Merge, inputs=inputs)
         assert step.status is StepStatus.SUCCEEDED, step.error
         source = _scientific_source(manager, step.step_run_id)
     result = replay_execution(
-        source.plan.receipt.delivery.delivery_id,
+        source.unit_id,
         delta_root=manager.config.delta_root,
         operation=Merge,
         working_root=tmp_path / "debug",
     )
     assert result.step_result.status is StepStatus.SUCCEEDED, result.step_result.error
-    diagnostic = read_execution_source(pipeline_store(manager), result.execution_run_id)
-    assert isinstance(diagnostic, ScientificExecutionSource)
+    diagnostic = read_execution_source(store, result.execution_run_id)
+    assert isinstance(diagnostic, UnitExecutionSource)
     for replayed in (source, diagnostic):
-        assert {
-            role: _input_ids(replayed.admission.boundary, role) for role in inputs
-        } == inputs
-    assert [
-        item.artifact.artifact_id
-        for item in reader.read(diagnostic.plan.receipt).output("merged")
-    ] == [*inputs["left"], *inputs["right"]]
+        boundary = reconstruct_unit_input_boundary(store, replayed)
+        assert {role: _input_ids(boundary, role) for role in inputs} == inputs
+    assert _output_ids(reader, diagnostic.unit_id, "merged") == [
+        *inputs["left"],
+        *inputs["right"],
+    ]
 
 
 def test_replay_keeps_paired_inputs_in_one_scientific_unit(tmp_path: Path) -> None:
@@ -71,24 +74,21 @@ def test_replay_keeps_paired_inputs_in_one_scientific_unit(tmp_path: Path) -> No
         assert step.status is StepStatus.SUCCEEDED, step.error
         source = _scientific_source(manager, step.step_run_id)
     result = replay_execution(
-        source.plan.receipt.delivery.delivery_id,
+        source.unit_id,
         delta_root=manager.config.delta_root,
         operation=CsvPair,
         working_root=tmp_path / "debug",
     )
     assert result.step_result.status is StepStatus.SUCCEEDED, result.step_result.error
-    diagnostic = read_execution_source(pipeline_store(manager), result.execution_run_id)
-    assert isinstance(diagnostic, ScientificExecutionSource)
-    assert diagnostic.admission.recipe == source.admission.recipe
+    store = pipeline_store(manager)
+    diagnostic = read_execution_source(store, result.execution_run_id)
+    assert isinstance(diagnostic, UnitExecutionSource)
+    assert diagnostic.recipe == source.recipe
+    diag_boundary = reconstruct_unit_input_boundary(store, diagnostic)
+    src_boundary = reconstruct_unit_input_boundary(store, source)
     for role in ("left", "right"):
-        assert _input_ids(diagnostic.admission.boundary, role) == _input_ids(
-            source.admission.boundary, role
-        )
-    reader = RetainedReader(pipeline_store(manager))
-    assert [
-        item.artifact.artifact_id
-        for item in reader.read(diagnostic.plan.receipt).output("pair")
-    ] == [
-        item.artifact.artifact_id
-        for item in reader.read(source.plan.receipt).output("pair")
-    ]
+        assert _input_ids(diag_boundary, role) == _input_ids(src_boundary, role)
+    reader = RetainedReader(store)
+    assert _output_ids(reader, diagnostic.unit_id, "pair") == _output_ids(
+        reader, source.unit_id, "pair"
+    )

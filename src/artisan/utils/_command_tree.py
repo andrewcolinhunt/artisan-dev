@@ -1,10 +1,12 @@
-"""Linux per-command descendant reaping under the shared supervisor's deadline."""
+"""Per-command process-tree subreaper communicating over a JSON-lines socketpair."""
 
 from __future__ import annotations
 
-import math
+import ctypes
+import json
 import os
 import select
+import selectors
 import signal
 import socket
 import subprocess
@@ -13,244 +15,278 @@ import time
 from contextlib import suppress
 from typing import Any
 
-from artisan.utils._command_supervisor import (
-    CLEANUP_SECONDS,
-    FRAME_LIMIT,
-    POLL_SECONDS,
-    Channel,
-    enable_subreaper,
-    encode,
-    receive,
-    send,
-)
-
-# Include children created with a non-SIGCHLD clone termination signal.
+CLEANUP_SECONDS = 10.0
+TERM_SECONDS = 5.0
+POLL_SECONDS = 0.01
+_PR_SET_PDEATHSIG = 1
+_PR_SET_CHILD_SUBREAPER = 36
 _WAIT_ALL = 0x40000000
 
 
-def _finite_number(value: object) -> float:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-    ):
-        message = "Invalid subtree time"
-        raise ValueError(message)
-    return float(value)
+def redirect_stdio_to_devnull() -> None:
+    """Point stdin/stdout/stderr at /dev/null so parent pipes reach EOF promptly."""
+    devnull = os.open(os.devnull, os.O_RDWR)
+    try:
+        for fd in (0, 1, 2):
+            with suppress(OSError):
+                os.dup2(devnull, fd)
+    finally:
+        if devnull > 2:
+            os.close(devnull)
 
 
-def _validate_outcome(message: dict[str, Any]) -> None:
-    kind = message.get("type")
-    if kind == "launched" and set(message) == {"type", "launch_seconds"}:
-        if _finite_number(message["launch_seconds"]) >= 0:
-            return
-    elif kind == "exited" and set(message) == {"type", "returncode", "finished_at"}:
-        if (
-            type(message["returncode"]) is int
-            and 0 < _finite_number(message["finished_at"]) <= time.monotonic()
-        ):
-            return
-    elif kind == "launch_failed" and set(message) == {"type", "error"}:
-        if message["error"] in {"missing", "invalid", "os"}:
-            return
-    elif kind in {"closed", "unknown"} and set(message) == {"type"}:
-        return
-    error = "Invalid subtree outcome"
-    raise ValueError(error)
+def read_first_line(
+    connection: socket.socket, timeout: float
+) -> tuple[dict[str, Any], bytes]:
+    """Read one JSON-lines launch request plus any already-buffered trailing bytes."""
+    deadline = time.monotonic() + timeout
+    buf = bytearray()
+    while True:
+        idx = buf.find(b"\n")
+        if idx != -1:
+            msg = json.loads(buf[:idx].decode("utf-8"))
+            if not isinstance(msg, dict):
+                err = "Invalid launch message"
+                raise ValueError(err)
+            return msg, bytes(buf[idx + 1 :])
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            err = "Timed out waiting for launch request"
+            raise TimeoutError(err)
+        connection.settimeout(remaining)
+        chunk = connection.recv(65536)
+        if not chunk:
+            err = "Control socket closed before launch"
+            raise EOFError(err)
+        buf.extend(chunk)
 
 
-class CommandTree:
-    """Owner-side private channel; argv and environment never enter a file."""
-
-    def __init__(self, fds: list[int]) -> None:
-        self.socket, child = socket.socketpair()
-        try:
-            self.process = subprocess.Popen(
-                [sys.executable, "-m", __name__, str(child.fileno())],
-                pass_fds=(child.fileno(),),
-                stdin=fds[0],
-                stdout=fds[1],
-                stderr=fds[2],
-                process_group=0,
-                close_fds=True,
-            )
-        except BaseException:
-            self.socket.close()
-            raise
-        finally:
-            child.close()
-        self.channel = Channel(self.socket)
-        self.last_stop: tuple[float, float] | None = None
-        self.write_failed = False
-
-    def launch(self, argv: list[str], env: dict[str, str], cwd: str | None) -> None:
-        send(self.socket, {"type": "launch", "argv": argv, "env": env, "cwd": cwd})
-        self.socket.setblocking(False)
-
-    def stop(self, deadline: float, kill_at: float) -> None:
-        if self.last_stop is not None:
-            previous_deadline, previous_kill = self.last_stop
-            if deadline >= previous_deadline and kill_at >= previous_kill:
-                return
-        self.last_stop = deadline, kill_at
-        self.channel.outgoing.extend(
-            encode({"type": "stop", "deadline": deadline, "kill_at": kill_at})
-        )
-        if len(self.channel.outgoing) > FRAME_LIMIT:
-            message = "Subtree control queue exceeded its bound"
-            raise ValueError(message)
-
-    def _flush(self) -> None:
-        if self.write_failed or not self.channel.outgoing:
-            return
-        try:
-            count = self.socket.send(self.channel.outgoing)
-        except BlockingIOError:
-            return
-        except (BrokenPipeError, ConnectionResetError):
-            self.write_failed = True
-            return
-        del self.channel.outgoing[:count]
-
-    def messages(self) -> list[dict[str, Any]]:
-        messages = []
-        for _ in range(16):
-            if not select.select([self.socket], [], [], 0)[0]:
-                break
-            message = self.channel.read()
-            if message is not None:
-                _validate_outcome(message)
-                messages.append(message)
-                if message.get("type") in {"closed", "launch_failed", "unknown"}:
-                    return messages
-        self._flush()
-        return messages
-
-    def close(self) -> None:
-        self.channel.close_fds()
-        self.socket.close()
+def send_json_line(connection: socket.socket, message: dict[str, Any]) -> bool:
+    """Write one JSON-lines control message; return False on socket disconnect."""
+    payload = (json.dumps(message) + "\n").encode("utf-8")
+    try:
+        connection.settimeout(0.2)
+        connection.sendall(payload)
+        connection.setblocking(False)
+    except OSError:
+        return False
+    return True
 
 
-class _Tree:
-    """Reap only this command's descendants, never another command's children."""
+def _load_prctl() -> Any:
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.prctl.argtypes = [ctypes.c_int, *(ctypes.c_ulong,) * 4]
+    libc.prctl.restype = ctypes.c_int
+    return libc.prctl
 
-    def __init__(self, connection: socket.socket) -> None:
+
+def _group_absent(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return False
+
+
+class _Subreaper:
+    """Single-threaded process-tree reaper for one managed command."""
+
+    def __init__(
+        self,
+        connection: socket.socket,
+        prctl: Any | None,
+        initial_buf: bytes = b"",
+    ) -> None:
         self.connection = connection
-        self.channel = Channel(connection)
-        self.process: subprocess.Popen[bytes] | None = None
+        self.prctl = prctl
+        self.selector = selectors.DefaultSelector()
+        self.recv_buf = bytearray(initial_buf)
+        self.connected = True
+        self.leader_pid: int | None = None
+        self._leader_proc: subprocess.Popen[bytes] | None = None
+        self.leader_reaped = False
         self.returncode: int | None = None
+        self.stopping = False
         self.deadline: float | None = None
         self.kill_at: float | None = None
-        self.uncertain = False
-        self.connected = True
-        self.reported_unknown = False
+        self.pgid_term_sent = False
+        self.pgid_kill_sent = False
         self.term_sent: set[int] = set()
+        self.uncertain = False
+        self.reported_unknown = False
+        self.kqueue: Any = None
+        self.kqueue_fast_exit = False
+        self.sigterm_received = False
 
-    def report(self, kind: str, **values: Any) -> None:
+    def send(self, message: dict[str, Any]) -> None:
+        if self.connected and not send_json_line(self.connection, message):
+            self._disconnect()
+
+    def _disconnect(self) -> None:
         if not self.connected:
             return
-        try:
-            send(
-                self.connection,
-                {"type": kind, **values},
-                expires_at=time.monotonic() + 0.1,
-            )
-            self.connection.setblocking(False)
-        except (OSError, ValueError):
-            self.connected = False
-            self.fail()
+        self.connected = False
+        with suppress(KeyError, ValueError):
+            self.selector.unregister(self.connection)
+        self._start_stop(grace=TERM_SECONDS, timeout=CLEANUP_SECONDS)
+
+    def _start_stop(self, *, grace: float, timeout: float) -> None:
+        now = time.monotonic()
+        new_deadline = now + max(0.0, timeout)
+        new_kill_at = min(now + max(0.0, grace), new_deadline)
+        self.stopping = True
+        self.deadline = (
+            min(self.deadline, new_deadline) if self.deadline else new_deadline
+        )
+        self.kill_at = (
+            min(self.kill_at, new_kill_at, self.deadline)
+            if self.kill_at is not None
+            else min(new_kill_at, self.deadline)
+        )
 
     def launch(self, request: dict[str, Any]) -> bool:
         argv, env, cwd = request.get("argv"), request.get("env"), request.get("cwd")
-        if (
-            set(request) != {"type", "argv", "env", "cwd"}
-            or request["type"] != "launch"
-            or not isinstance(argv, list)
-            or not argv
-            or not all(isinstance(value, str) for value in argv)
-            or not isinstance(env, dict)
-            or not all(
-                isinstance(key, str) and isinstance(value, str)
-                for key, value in env.items()
-            )
-            or not (cwd is None or isinstance(cwd, str))
-        ):
-            message = "Invalid subtree launch"
-            raise ValueError(message)
+        pass_fds = tuple(int(fd) for fd in request.get("pass_fds", ()))
+        valid = (
+            request.get("type") == "launch"
+            and isinstance(argv, list)
+            and bool(argv)
+            and all(isinstance(arg, str) for arg in argv)
+            and isinstance(env, dict)
+            and all(isinstance(k, str) and isinstance(v, str) for k, v in env.items())
+            and (cwd is None or isinstance(cwd, str))
+        )
+        if not valid:
+            self.send({"type": "launch_failed", "error": "invalid"})
+            return False
+        assert isinstance(argv, list)
+        assert isinstance(env, dict)
+
+        preexec = None
+        if self.prctl is not None:
+            prctl = self.prctl
+            preexec = lambda: prctl(_PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)  # noqa: E731
+
         started = time.perf_counter()
         try:
-            self.process = subprocess.Popen(
-                argv, env=env, cwd=cwd, process_group=0, close_fds=True
+            proc = subprocess.Popen(
+                argv,
+                env=env,
+                cwd=cwd,
+                process_group=0,
+                close_fds=True,
+                pass_fds=pass_fds,
+                # Single-threaded helper sets PR_SET_PDEATHSIG on its direct tool child.
+                preexec_fn=preexec,  # noqa: PLW1509
             )
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError) as exc:
             kind = (
                 "missing"
-                if isinstance(error, FileNotFoundError)
+                if isinstance(exc, FileNotFoundError)
                 else "invalid"
-                if isinstance(error, ValueError)
+                if isinstance(exc, ValueError)
                 else "os"
             )
-            self.report("launch_failed", error=kind)
+            self.send({"type": "launch_failed", "error": kind})
             return False
-        self.process.args = ()
-        self.report("launched", launch_seconds=time.perf_counter() - started)
-        for descriptor in (0, 1, 2):
-            with suppress(OSError):
-                os.close(descriptor)
+        finally:
+            for fd in pass_fds:
+                with suppress(OSError):
+                    os.close(fd)
+            redirect_stdio_to_devnull()
+
+        self.leader_pid = proc.pid
+        self._leader_proc = proc
+        proc.args = ()
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, self._on_sigterm)
+        if sys.platform == "darwin":
+            self._init_kqueue(proc.pid)
+        self.send(
+            {
+                "type": "launched",
+                "pid": proc.pid,
+                "launch_seconds": time.perf_counter() - started,
+            }
+        )
+        self.connection.setblocking(False)
+        self.selector.register(self.connection, selectors.EVENT_READ)
         return True
 
-    def stop(self, deadline: float, kill_at: float) -> None:
-        self.deadline = min(self.deadline or deadline, deadline)
-        self.kill_at = min(self.kill_at or kill_at, kill_at, self.deadline)
+    def _on_sigterm(self, _signum: int, _frame: Any) -> None:
+        self.sigterm_received = True
 
-    def fail(self) -> None:
-        self.uncertain = True
-        now = time.monotonic()
-        self.stop(now + CLEANUP_SECONDS, now)
+    def _init_kqueue(self, pid: int) -> None:
+        if sys.platform == "darwin":
+            self.kqueue = select.kqueue()
+            event = select.kevent(
+                pid,
+                filter=select.KQ_FILTER_PROC,
+                flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                fflags=select.KQ_NOTE_EXIT,
+            )
+            try:
+                self.kqueue.control([event], 0, 0)
+            except ProcessLookupError:
+                self.kqueue_fast_exit = True
 
-    def read_requests(self) -> None:
+    def _parse_control_buffer(self) -> None:
+        while (idx := self.recv_buf.find(b"\n")) != -1:
+            raw = bytes(self.recv_buf[:idx])
+            del self.recv_buf[: idx + 1]
+            if not raw:
+                continue
+            try:
+                msg = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self.uncertain = True
+                self._start_stop(grace=0.0, timeout=CLEANUP_SECONDS)
+                return
+            if isinstance(msg, dict) and msg.get("type") == "cancel":
+                self._start_stop(
+                    grace=float(msg.get("grace", TERM_SECONDS)),
+                    timeout=float(msg.get("timeout", CLEANUP_SECONDS)),
+                )
+
+    def _drain_control(self) -> None:
         if not self.connected:
             return
         try:
-            while select.select([self.connection], [], [], 0)[0]:
-                request = self.channel.read()
-                if request is None:
-                    continue
-                deadline, kill_at = request.get("deadline"), request.get("kill_at")
-                if (
-                    set(request) != {"type", "deadline", "kill_at"}
-                    or request["type"] != "stop"
-                ):
-                    message = "Invalid subtree control"
-                    raise ValueError(message)
-                self.stop(_finite_number(deadline), _finite_number(kill_at))
-        except (OSError, EOFError, ValueError):
-            self.connected = False
-            self.fail()
-
-    def observe_leader(self) -> None:
-        if self.process is None or self.returncode is not None:
+            chunk = self.connection.recv(65536)
+        except BlockingIOError:
             return
-        waited, status = os.waitpid(self.process.pid, os.WNOHANG | _WAIT_ALL)
-        if waited:
-            self.term_sent.discard(waited)
-            self.returncode = os.waitstatus_to_exitcode(status)
-            self.process.returncode = self.returncode
-            self.report(
-                "exited", returncode=self.returncode, finished_at=time.monotonic()
-            )
+        except OSError:
+            self._disconnect()
+            return
+        if not chunk:
+            self._disconnect()
+            return
+        self.recv_buf.extend(chunk)
+        self._parse_control_buffer()
 
-    def signal_children(self) -> None:
-        sig = (
-            signal.SIGKILL
-            if time.monotonic() >= (self.kill_at or 0)
-            else signal.SIGTERM
-        )
-        # This listing can omit racing children. ECHILD below is the only absence proof.
-        with open(f"/proc/self/task/{os.getpid()}/children") as handle:
-            children = handle.read().split()
-        for value in children:
-            pid = int(value)
+    def _signal_pgid(self, sig: int) -> None:
+        if self.leader_pid is None or self.leader_reaped:
+            return
+        if sig == signal.SIGTERM and not self.pgid_term_sent:
+            with suppress(ProcessLookupError, PermissionError):
+                os.killpg(self.leader_pid, signal.SIGTERM)
+            self.pgid_term_sent = True
+        elif sig == signal.SIGKILL and not self.pgid_kill_sent:
+            with suppress(ProcessLookupError, PermissionError):
+                os.killpg(self.leader_pid, signal.SIGKILL)
+            self.pgid_kill_sent = True
+
+    def _signal_linux_children(self, sig: int) -> None:
+        try:
+            with open(f"/proc/self/task/{os.getpid()}/children") as handle:
+                children = handle.read().split()
+        except OSError:
+            self.uncertain = True
+            return
+        for raw_pid in children:
+            pid = int(raw_pid)
             try:
                 os.waitid(
                     os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT | _WAIT_ALL
@@ -259,14 +295,12 @@ class _Tree:
                 continue
             if sig == signal.SIGTERM and pid in self.term_sent:
                 continue
-            # This single-threaded helper cannot reap between this check and kill;
-            # its direct child's identity is still reserved even after child exit.
             with suppress(ProcessLookupError, PermissionError):
                 os.kill(pid, sig)
                 if sig == signal.SIGTERM:
                     self.term_sent.add(pid)
 
-    def reap_children(self) -> bool:
+    def _reap_linux(self) -> bool:
         while True:
             try:
                 waited, status = os.waitpid(-1, os.WNOHANG | _WAIT_ALL)
@@ -275,55 +309,112 @@ class _Tree:
             if not waited:
                 return False
             self.term_sent.discard(waited)
-            if (
-                self.process is not None
-                and self.returncode is None
-                and waited == self.process.pid
-            ):
+            if waited == self.leader_pid and not self.leader_reaped:
+                self.leader_reaped = True
                 self.returncode = os.waitstatus_to_exitcode(status)
-                self.process.returncode = self.returncode
-                self.report(
-                    "exited", returncode=self.returncode, finished_at=time.monotonic()
-                )
+                if self._leader_proc is not None:
+                    self._leader_proc.returncode = self.returncode
+                self.send({"type": "exited", "returncode": self.returncode})
+                if not self.stopping:
+                    grace = 0.0 if self.returncode == 0 else TERM_SECONDS
+                    self._start_stop(grace=grace, timeout=CLEANUP_SECONDS)
+
+    def _tick_darwin(self, now: float) -> bool:
+        assert self.leader_pid is not None
+        if (
+            not self.stopping
+            and not self.leader_reaped
+            and (self.kqueue_fast_exit or bool(self.kqueue.control(None, 1, 0)))
+        ):
+            self._start_stop(grace=0.0, timeout=CLEANUP_SECONDS)
+        if not self.stopping:
+            return False
+        assert self.kill_at is not None
+        self._signal_pgid(signal.SIGKILL if now >= self.kill_at else signal.SIGTERM)
+        if self.pgid_kill_sent and not self.leader_reaped:
+            try:
+                waited, status = os.waitpid(self.leader_pid, os.WNOHANG)
+            except ChildProcessError:
+                self.uncertain = True
+                self.leader_reaped = True
+            else:
+                if waited:
+                    self.leader_reaped = True
+                    self.returncode = os.waitstatus_to_exitcode(status)
+                    if self._leader_proc is not None:
+                        self._leader_proc.returncode = self.returncode
+                    self.send({"type": "exited", "returncode": self.returncode})
+        return self.leader_reaped and _group_absent(self.leader_pid)
 
     def run(self) -> None:
-        while True:
-            self.read_requests()
-            try:
-                self.observe_leader()
-                if self.deadline is not None:
-                    self.uncertain |= time.monotonic() >= self.deadline
-                    self.signal_children()
-            except (OSError, ValueError):
-                self.fail()
-            if self.deadline is not None:
-                try:
-                    if self.reap_children():
-                        self.report("unknown" if self.uncertain else "closed")
+        try:
+            if self.recv_buf:
+                self._parse_control_buffer()
+            while True:
+                if self.connected and self.selector.select(POLL_SECONDS):
+                    self._drain_control()
+                elif not self.connected:
+                    time.sleep(POLL_SECONDS)
+
+                if self.sigterm_received and not self.stopping:
+                    self._start_stop(grace=TERM_SECONDS, timeout=CLEANUP_SECONDS)
+
+                now = time.monotonic()
+                if sys.platform == "linux":
+                    if self.stopping:
+                        assert self.kill_at is not None
+                        sig = signal.SIGKILL if now >= self.kill_at else signal.SIGTERM
+                        self._signal_pgid(sig)
+                        self._signal_linux_children(sig)
+                    done = self._reap_linux()
+                else:
+                    done = self._tick_darwin(now)
+
+                if done:
+                    late = self.deadline is not None and now >= self.deadline
+                    if self.uncertain or late:
+                        if not self.reported_unknown:
+                            self.send(
+                                {"type": "unknown", "reason": "Cleanup unconfirmed"}
+                            )
+                    else:
+                        self.send({"type": "closed"})
+                    return
+
+                if self.stopping and self.deadline is not None and now >= self.deadline:
+                    self.uncertain = True
+                    self.kill_at = now
+                    if not self.reported_unknown:
+                        self.reported_unknown = True
+                        self.send(
+                            {"type": "unknown", "reason": "Cleanup deadline exceeded"}
+                        )
+                    if now >= self.deadline + CLEANUP_SECONDS:
                         return
-                except OSError:
-                    self.fail()
-            if self.deadline is not None and time.monotonic() >= self.deadline:
-                self.uncertain = True
-                if not self.reported_unknown:
-                    self.reported_unknown = True
-                    self.report("unknown")
-            time.sleep(POLL_SECONDS)
+        finally:
+            if self._leader_proc is not None and self._leader_proc.returncode is None:
+                self._leader_proc.returncode = 0
+            if self.kqueue is not None:
+                self.kqueue.close()
+            self.selector.close()
 
 
 def main() -> None:
-    """Accept one bounded transient launch, without importing authored code."""
+    """Run one single-threaded subreaper for a single managed command."""
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
-    enable_subreaper()
+    prctl = _load_prctl() if sys.platform == "linux" else None
+    if prctl is not None and prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
     with socket.socket(fileno=int(sys.argv[1])) as connection:
-        tree = _Tree(connection)
         try:
-            request = receive(connection, expires_at=time.monotonic() + CLEANUP_SECONDS)
-            if tree.launch(request):
-                tree.run()
-        except BaseException:
-            tree.fail()
-            tree.run()
+            request, leftover = read_first_line(connection, CLEANUP_SECONDS)
+        except (OSError, EOFError, TimeoutError, ValueError):
+            redirect_stdio_to_devnull()
+            return
+        reaper = _Subreaper(connection, prctl, initial_buf=leftover)
+        if reaper.launch(request):
+            reaper.run()
 
 
 if __name__ == "__main__":

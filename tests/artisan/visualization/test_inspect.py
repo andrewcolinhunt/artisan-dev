@@ -9,14 +9,19 @@ from unittest.mock import patch
 
 import polars as pl
 import pytest
-from fixtures.candidate_outputs import prepare_scientific
+from fixtures.candidate_outputs import (
+    lookup_prepared_step_hit,
+    prepare_scientific,
+    publish_prepared_step,
+    reuse_prepared_step,
+)
+from fixtures.retained_acceptance import commit_receipt
 from fixtures.retained_cache_isolation_store import build_cache_isolation_store
 from fixtures.retained_inspection import (
     commit_inspection_attempt,
     commit_observed_execution,
     inspection_store,
 )
-from fixtures.retained_readers import lookup_step_hit
 from fixtures.retained_results import retained_case
 from fsspec.implementations.local import LocalFileSystem
 
@@ -24,7 +29,7 @@ from artisan.errors import (
     ApplicationRegistrationError,
     ArtisanError,
 )
-from artisan.inspection import inspect_evidence
+from artisan.orchestration.engine.retained_step_results import StepUnitFailure
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas import (
     ArrayArtifact,
@@ -42,7 +47,9 @@ from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.storage.io.publication import publish_immutable_bytes
 from artisan.storage.io.retained_store import open_configured_store
-from artisan.storage.io.step_result_plan import StepUnitFailure
+from artisan.storage.io.step_infrastructure_error import (
+    publish_step_infrastructure_error,
+)
 from artisan.utils.hashing import compute_content_digest
 from artisan.utils.log_paths import worker_log_path
 from artisan.visualization.inspect import (
@@ -98,10 +105,11 @@ def test_public_failures_preserve_whole_partial_reuse_and_global_original_identi
     committer = inspection_store(root)
     case = retained_case(tmp_path, kind="alias")
     source, admission, receipts = prepare_scientific(committer, case, count=3)
-    committer.accept(receipts[0])
+    commit_receipt(committer, receipts[0])
     failed = DeliveryIdentity.new(admission.assignments[1].attempt)
-    source.publish_step_result(
-        admission.step_run_id,
+    publish_prepared_step(
+        source,
+        admission,
         failures={
             1: StepUnitFailure(error="scientific failure", failed_delivery=failed),
             2: StepUnitFailure(error="infrastructure without a delivery"),
@@ -112,9 +120,9 @@ def test_public_failures_preserve_whole_partial_reuse_and_global_original_identi
     current, selected, _ = prepare_scientific(
         committer, case, step_run_id="b" * 32, count=3
     )
-    hit = lookup_step_hit(current, selected.step_run_id, CachePolicy.STEP_COMPLETED)
+    hit = lookup_prepared_step_hit(current, selected, CachePolicy.STEP_COMPLETED)
     assert hit is not None
-    current.reuse(hit)
+    reuse_prepared_step(current, selected, hit)
     assert inspect_failures(root, pipeline_run_id="synthetic-pipeline").equals(original)
     assert inspect_failures(root).equals(original)
     execution, unit = original.sort("scope").to_dicts()
@@ -219,19 +227,25 @@ def test_inspect_pipeline_basic_and_distinct_role_counts(root: Path) -> None:
 
 
 def test_inspect_saved_artifact_without_an_origin(root: Path) -> None:
+    from artisan.visualization import inspect_membership
+
     artifact = CSVArtifact.draft(b"value\n1\n", "data.csv").finalize()
     commit_inspection_attempt(root, number=4, outputs={"data": [artifact]})
 
     assert inspect_step(root, 4, pipeline_run_id="source-run")["step"].to_list() == [4]
-    page = inspect_evidence(
-        "query_artifacts", {"pipeline_run_id": "source-run"}, delta_root=str(root)
-    )
-    assert page.model_dump()["items"] == [
+    members = inspect_membership(root, pipeline_run_id="source-run")
+    assert members.select(
+        "artifact_id",
+        "artifact_type",
+        "origin_step_number",
+        "step_number",
+        "pipeline_run_id",
+    ).to_dicts() == [
         {
             "artifact_id": artifact.artifact_id,
             "artifact_type": "csv",
             "origin_step_number": None,
-            "current_step_number": 4,
+            "step_number": 4,
             "pipeline_run_id": "source-run",
         }
     ]
@@ -272,7 +286,6 @@ def test_inspect_failures_structured_and_plain_records(root: Path) -> None:
         "op_execute_failed",
         "boom",
         error_type="compute",
-        recovery_hint="REPORT_TO_USER",
         field="params.scale",
         suggestions=["scale_factor"],
     ).to_dict()
@@ -282,28 +295,25 @@ def test_inspect_failures_structured_and_plain_records(root: Path) -> None:
     plain = commit_observed_execution(root, number=2, error="ValueError: bad")
     commit_observed_execution(root, number=3, success=True)
     result = inspect_failures(root)
+    assert "recovery_hint" not in result.columns
     assert result.height == 2
     row = result.filter(pl.col("execution_run_id") == structured).row(0, named=True)
     assert (
         row["step"],
         row["code"],
-        row["recovery_hint"],
         row["field"],
         row["suggestions"],
         row["error"],
     ) == (
         1,
         "op_execute_failed",
-        "REPORT_TO_USER",
         "params.scale",
         ["scale_factor"],
         "boom traceback",
     )
     assert row["log"].endswith(f"_{structured}.log")
     row = result.filter(pl.col("execution_run_id") == plain).row(0, named=True)
-    assert all(
-        row[key] is None for key in ("code", "recovery_hint", "field", "suggestions")
-    )
+    assert all(row[key] is None for key in ("code", "field", "suggestions"))
     assert row["error"] == "ValueError: bad"
 
 
@@ -383,8 +393,15 @@ def test_units_sharing_an_error_share_a_row_and_no_failure_repeats(
         committer, retained_case(tmp_path, kind="alias"), count=6
     )
     failed = DeliveryIdentity.new(admission.assignments[3].attempt)
-    results.publish_step_result(
+    publish_step_infrastructure_error(
         admission.step_run_id,
+        infrastructure_error,
+        delta_root=committer.delta_root,
+        fs=committer.fs,
+    )
+    publish_prepared_step(
+        results,
+        admission,
         failures={
             **{index: StepUnitFailure(error="worker exited") for index in (0, 1, 2, 5)},
             3: StepUnitFailure(error="bad value", failed_delivery=failed),
@@ -409,9 +426,9 @@ def test_reason_stored_only_in_the_result_reports_the_step(
     results, admission, receipts = prepare_scientific(
         inspection_store(root), retained_case(tmp_path, kind="alias")
     )
-    results.committer.accept(receipts[0])
-    results.publish_step_result(
-        admission.step_run_id, infrastructure_error="cleanup unconfirmed"
+    commit_receipt(results.committer, receipts[0])
+    publish_prepared_step(
+        results, admission, infrastructure_error="cleanup unconfirmed"
     )
     rows = inspect_failures(root).to_dicts()
     assert [(row["scope"], row["error"]) for row in rows] == [
@@ -778,19 +795,119 @@ def test_inspect_arrays_names_artifacts_of_an_unregistered_type(
     assert inspect_arrays(root, step_number=1).is_empty()
 
 
-def test_inspect_metrics_round_digits_none_preserves_unrounded_floats(
+def test_inspect_metrics_defaults_to_unrounded_exact_values_and_identity_columns(
     root: Path,
 ) -> None:
     precise = 0.123456789012345
+    metric = _metric({"score": precise}, step=0, name="item_metrics.json")
     commit_inspection_attempt(
         root,
         number=0,
-        outputs={"metrics": [_metric({"score": precise}, name="item_metrics.json")]},
+        name="score",
+        outputs={"metrics": [metric]},
     )
-    rounded = inspect_metrics(root, pipeline_run_id="source-run")
-    assert rounded["score"].to_list() == [0.123]
-    assert rounded.columns == ["name", "step", "score"]
 
-    unrounded = inspect_metrics(root, pipeline_run_id="source-run", round_digits=None)
-    assert unrounded.columns == ["name", "step", "score"]
-    assert abs(unrounded["score"][0] - precise) < 1e-15
+    unrounded = inspect_metrics(root, pipeline_run_id="source-run")
+    assert unrounded.columns == [
+        "name",
+        "step",
+        "role",
+        "artifact_id",
+        "origin_step_number",
+        "score",
+    ]
+    assert unrounded.schema["name"] == pl.String
+    assert unrounded.schema["step"] == pl.Int32
+    assert unrounded.schema["role"] == pl.String
+    assert unrounded.schema["artifact_id"] == pl.String
+    assert unrounded.schema["origin_step_number"] == pl.Int32
+    row = unrounded.row(0, named=True)
+    assert row["name"] == "item"
+    assert row["step"] == 0
+    assert row["role"] == "metrics"
+    assert row["artifact_id"] == metric.artifact_id
+    assert row["origin_step_number"] == 0
+    assert abs(row["score"] - precise) < 1e-15
+
+    rounded = inspect_metrics(root, pipeline_run_id="source-run", round_digits=3)
+    assert rounded["score"].to_list() == [0.123]
+    assert rounded.columns == unrounded.columns
+
+
+def test_inspect_metrics_empty_schema_and_unscoped_vs_run_scoped(
+    root: Path, empty_root: Path
+) -> None:
+    empty = inspect_metrics(empty_root)
+    assert empty.is_empty()
+    assert dict(empty.schema) == {
+        "name": pl.String,
+        "step": pl.Int32,
+        "role": pl.String,
+        "artifact_id": pl.String,
+        "origin_step_number": pl.Int32,
+    }
+
+    m1 = _metric({"score": 0.9}, step=0, name="b_metrics.json")
+    m2 = _metric({"score": 0.4}, step=0, name="a_metrics.json")
+    attempt_id, _ = commit_inspection_attempt(
+        root,
+        run_id="run-1",
+        number=0,
+        name="eval_step",
+        outputs={"primary": [m1], "aux": [m2, m1]},
+    )
+
+    # Unscoped scan preserves origin step and null String role
+    unscoped = inspect_metrics(root)
+    assert unscoped.schema["role"] == pl.String
+    assert unscoped.schema["step"] == pl.Int32
+    assert unscoped.schema["origin_step_number"] == pl.Int32
+    assert unscoped["role"].to_list() == [None, None]
+    assert unscoped["name"].to_list() == ["a", "b"]
+    assert unscoped["artifact_id"].to_list() == [m2.artifact_id, m1.artifact_id]
+
+    # step_name / role require pipeline_run_id or step_run_id
+    with pytest.raises(ValueError, match="pipeline_run_id or step_run_id"):
+        inspect_metrics(root, step_name="eval_step")
+    with pytest.raises(ValueError, match="pipeline_run_id or step_run_id"):
+        inspect_metrics(root, role="primary")
+
+    # Run-scoped preserves distinct roles and sorts by (step, name, role, artifact_id)
+    scoped = inspect_metrics(root, pipeline_run_id="run-1")
+    assert scoped.select("step", "name", "role", "artifact_id").rows() == [
+        (0, "a", "aux", m2.artifact_id),
+        (0, "b", "aux", m1.artifact_id),
+        (0, "b", "primary", m1.artifact_id),
+    ]
+    assert inspect_metrics(root, pipeline_run_id="run-1", role="primary")[
+        "artifact_id"
+    ].to_list() == [m1.artifact_id]
+    assert (
+        inspect_metrics(
+            root, pipeline_run_id="run-1", step_name="eval_step", role="aux"
+        ).height
+        == 2
+    )
+    assert inspect_metrics(root, step_run_id=attempt_id, role="primary")[
+        "role"
+    ].to_list() == ["primary"]
+    with pytest.raises(ValueError, match="step name"):
+        inspect_metrics(root, step_run_id=attempt_id, step_name="wrong")
+
+
+@pytest.mark.parametrize(
+    "reserved_key",
+    ["name", "step", "role", "artifact_id", "origin_step_number"],
+)
+def test_inspect_metrics_rejects_reserved_column_collision(
+    root: Path, reserved_key: str
+) -> None:
+    commit_inspection_attempt(
+        root,
+        number=0,
+        outputs={"metrics": [_metric({reserved_key: 42, "ok": 1.0})]},
+    )
+    with pytest.raises(
+        ValueError, match=r"read_metric_observations\(\.\.\., layout='tidy'\)"
+    ):
+        inspect_metrics(root, pipeline_run_id="source-run")

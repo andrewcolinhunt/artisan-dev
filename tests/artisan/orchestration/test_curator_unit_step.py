@@ -45,6 +45,7 @@ from artisan.schemas import (
     MetricArtifact,
     OutputSpec,
 )
+from artisan.schemas.composites.plan import ExecutionRecipe
 from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.execution.curator_result import PassthroughResult
 from artisan.schemas.orchestration.output_reference import OutputReference
@@ -53,9 +54,6 @@ from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.provenance.projection import AcceptedOccurrence
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.retained_reader import AcceptedArtifact, RetainedReader
-from artisan.storage.io import delta_files
-from artisan.storage.io.admission import read_admission_record
-from artisan.storage.io.delta_files import DeltaSnapshot
 from artisan.utils.external_tools import run_command
 
 _TABLES = ("index", "csvs")
@@ -191,7 +189,7 @@ def _draft(role: str, value: int, *parents: str) -> ArtifactEmission:
 
 
 def _seals(pipeline: PipelineManager) -> set[Path]:
-    return set(Path(pipeline.config.staging_root).rglob("retained-result.json"))
+    return set(Path(pipeline.config.staging_root).rglob("done.json"))
 
 
 def _slots(
@@ -221,21 +219,29 @@ def test_merge_keeps_order_and_repeats(pipeline: PipelineManager) -> None:
 
 def test_merge_is_one_unit_that_refers_to_its_inputs(pipeline: PipelineManager) -> None:
     source = _source(pipeline, 1, 2)
-    merged = pipeline.run(Merge, inputs=[source])
     committer = pipeline_store(pipeline)
+    csvs_before = pl.read_delta(f"{pipeline.config.delta_root}/artifacts/csvs").height
+    index_before = pl.read_delta(f"{pipeline.config.delta_root}/artifacts/index").height
+    merged = pipeline.run(Merge, inputs=[source])
     (item, _) = _members(pipeline, merged.output("merged"))
     assert isinstance(item.reference, AcceptedOccurrence)
-    with committer._read_snapshot() as read:
-        unit = read.accepted_unit(item.reference)
-        committed = read.verified_plan(unit.receipt)
-    record = read_admission_record(
-        unit.admission, delta_root=committer.delta_root, fs=committer.fs
+    accepted = RetainedReader(committer).read_unit(item.reference.unit_id)
+    assert accepted.inputs_by_reference
+    assert merged.step_run_id is not None
+    state = pipeline._tracker.current_state(merged.step_run_id)
+    assert state.recipe_json is not None
+    assert (
+        ExecutionRecipe.model_validate_json(state.recipe_json).definition.kind
+        == "curator"
     )
-    assert record.inputs_by_reference
-    assert record.recipe.definition.kind == "curator"
-    assert not record.tables
-    assert committed.table("artifacts/csvs") is None
-    assert committed.table("artifacts/index") is None
+    assert (
+        pl.read_delta(f"{pipeline.config.delta_root}/artifacts/csvs").height
+        == csvs_before
+    )
+    assert (
+        pl.read_delta(f"{pipeline.config.delta_root}/artifacts/index").height
+        == index_before
+    )
 
 
 @pytest.mark.parametrize(
@@ -405,7 +411,7 @@ def test_registered_ids_and_artifacts_are_accepted_without_a_producer(
     assert missing.status == StepStatus.FAILED
     missing = pipeline.run(Merge, inputs={"a": ["f" * 32]})
     assert missing.status == StepStatus.FAILED
-    assert "not in this store" in (missing.error or "")
+    assert "not found in store" in (missing.error or "")
 
 
 def test_merge_passes_on_the_outputs_of_every_kind_of_step(
@@ -468,44 +474,24 @@ def test_merge_of_unchanged_content_is_reused_across_runs(tmp_path: Path) -> Non
     assert orders == [[3, 1, 2, 3]] * 2
 
 
-def test_merge_content_is_read_only_by_the_controller_in_batches(
+def test_merge_never_hydrates_input_content(
     pipeline: PipelineManager, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = _source(pipeline, 1, 2)
     kept = pipeline.run(Filter, inputs={"passthrough": source}).output("passthrough")
     earlier = pipeline.run(Merge, inputs=[source]).output("merged")
     ids = [item.artifact.artifact_id for item in _members(pipeline, source)]
-    read_rows, run_worker = DeltaSnapshot.iter_located, NativePipelineRunner._invoke
-    events: list[str | int] = []
-
-    def watch_worker(*args: Any, **options: Any) -> Any:
-        result = run_worker(*args, **options)
-        events.append("worker finished")
-        return result
-
-    def watch_content(
-        self: DeltaSnapshot, columns: list[str] | None = None, **options: Any
-    ) -> Any:
-        stored = {field.name for field in self.delta.schema().fields}
-        for located in read_rows(self, columns, **options):
-            if "content" in (stored if columns is None else columns):
-                events.append(located[2].height)
-            yield located
 
     def refuse(*_args: Any, **_options: Any) -> None:
         msg = "Merge loaded an artifact"
         raise AssertionError(msg)
 
     with monkeypatch.context() as patched:
-        patched.setattr(NativePipelineRunner, "_invoke", watch_worker)
-        patched.setattr(DeltaSnapshot, "iter_located", watch_content)
-        patched.setattr(delta_files, "BATCH_BYTES", 1)
         patched.setattr(CSVArtifact, "from_row", refuse)
         merged = pipeline.run(
             Merge, inputs={"a": source, "b": kept, "c": earlier, "d": ids}
         )
         assert merged.status == StepStatus.SUCCEEDED, merged.error
-    assert events == ["worker finished", 1, 1]
     assert sorted(_values(pipeline, merged.output("merged"))) == [1] * 4 + [2] * 4
 
 
@@ -583,8 +569,6 @@ def test_reading_a_result_leaves_inputs_that_it_does_not_return(
     (output,) = _members(pipeline, result.output("first"))
     assert isinstance(output.reference, AcceptedOccurrence)
     committer = pipeline_store(pipeline)
-    with committer._read_snapshot() as read:
-        receipt = read.accepted_unit(output.reference).receipt
     hydrated: list[int] = []
     from_store = ArtifactStore.get_artifacts_by_type
 
@@ -593,8 +577,11 @@ def test_reading_a_result_leaves_inputs_that_it_does_not_return(
         return from_store(self, ids, kind)
 
     monkeypatch.setattr(ArtifactStore, "get_artifacts_by_type", record)
-    accepted = RetainedReader(committer).read(receipt)
-    assert [coordinate(item.artifact) for item in accepted.output("first")] == [1]
+    accepted = RetainedReader(committer).read_unit(output.reference.unit_id)
+    first_role = next(
+        group.occurrences for group in accepted.outputs if group.role == "first"
+    )
+    assert [coordinate(item.artifact) for item in first_role] == [1]
     assert hydrated == [1]
     supplied = accepted.projection.boundary_addresses()
     assert sorted(coordinate(accepted.artifacts[item]) for item in supplied) == [

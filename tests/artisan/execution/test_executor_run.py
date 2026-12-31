@@ -549,15 +549,13 @@ class Generate(OperationDefinition):
 def test_actual_observation_keeps_local_class_in_current_interpreter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import artisan.execution.environments.observed_worker as observed
-
     class LocalDefinition(Generate):
         name = "session_local_definition"
 
     def forbidden(*args: object, **kwargs: object) -> None:
         pytest.fail("Standalone native call launched a qualification child")
 
-    monkeypatch.setattr(observed.subprocess, "run", forbidden)
+    monkeypatch.setattr("subprocess.run", forbidden)
     with Executor(working_root=tmp_path) as executor:
         result = executor.run(LocalDefinition)
         assert result.artifacts["metrics"][0].values == {
@@ -602,13 +600,10 @@ class Command(OperationDefinition):
         )
 
 
-def test_actual_inherited_command_uses_verified_existing_helper(tmp_path: Path) -> None:
-    cache = os.environ.get("ARTISAN_TEST_PREPARED_CACHE")
-    if cache is None:
-        pytest.skip("Explicit existing command-witness qualification cache required")
+def test_actual_inherited_command_uses_direct_exec(tmp_path: Path) -> None:
     with Executor(working_root=tmp_path) as executor:
         runtime = ExecutorRuntime("pixi")
-        runtime.cache_root = Path(cache)
+        runtime.cache_root = tmp_path / "cache"
         executor._runtime = runtime
         result = executor.run(Command)
         assert result.artifacts["metrics"][0].values["pid"] != os.getpid()
@@ -619,23 +614,50 @@ def test_actual_inherited_command_uses_verified_existing_helper(tmp_path: Path) 
     assert executor.cleanup_complete
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Native preparation requires Linux")
 def test_actual_prepared_cpu_tool_uses_existing_prefix(tmp_path: Path) -> None:
-    from artisan.execution.environments.command_witness import BUILD_MANIFEST, COMPILER
+    import yaml  # type: ignore[import-untyped]
+
+    from artisan.execution.environments.native import prepare_native_environment
+    from artisan.execution.environments.pixi import run_pixi
     from artisan.execution.recording.commands import capture_commands
     from artisan.schemas.operation_config.environment import Environment
 
-    cache = os.environ.get("ARTISAN_TEST_PREPARED_CACHE")
-    if cache is None:
-        pytest.skip("Explicit existing witness-builder qualification cache required")
+    source_dir = tmp_path / "tool-source"
+    source_dir.mkdir()
+    manifest = source_dir / "pixi.toml"
+    manifest.write_text(
+        "[workspace]\n"
+        'name = "executor-tool-probe"\n'
+        "channels = []\n"
+        'platforms = ["linux-64"]\n'
+        'requires-pixi = "==0.83.0"\n',
+        encoding="utf-8",
+    )
+    run_pixi(["lock", "--no-config"], manifest)
+    lock_path = source_dir / "pixi.lock"
+    lock_doc = yaml.safe_load(lock_path.read_text(encoding="utf-8"))
+    for plat in lock_doc["platforms"]:
+        lock_doc["environments"]["default"]["packages"].setdefault(plat["name"], [])
+    lock_path.write_text(yaml.safe_dump(lock_doc), encoding="utf-8")
 
-    class Compiler(Command):
-        name = "session_compiler_probe"
-        environment: Environment | None = Environment.from_pixi(BUILD_MANIFEST)
-        tool: ToolSpec = ToolSpec(executable=COMPILER)
+    cache = tmp_path / "cache"
+    declaration = Environment.from_pixi(manifest)
+    target = prepare_native_environment(declaration, cache_root=cache)
+    bin_dir = target.prefix / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    tool_bin = bin_dir / "probe-tool"
+    tool_bin.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    tool_bin.chmod(0o755)
+
+    class ProbeTool(Command):
+        name = "session_probe_tool"
+        environment: Environment | None = declaration
+        tool: ToolSpec = ToolSpec(executable="probe-tool")
 
         def execute_command(self, inputs: dict[str, Any]) -> list[str]:
             assert self.tool is not None
-            return [*self.tool.parts(), "--version"]
+            return [*self.tool.parts()]
 
         def postprocess(self, inputs: PostprocessInput) -> ArtifactResult:
             return ArtifactResult(
@@ -646,20 +668,20 @@ def test_actual_prepared_cpu_tool_uses_existing_prefix(tmp_path: Path) -> None:
             )
 
     with (
-        Executor(working_root=tmp_path) as executor,
+        Executor(working_root=tmp_path / "work") as executor,
         capture_commands() as recorder,
     ):
         runtime = ExecutorRuntime("pixi")
-        runtime.cache_root = Path(cache)
+        runtime.cache_root = cache
         executor._runtime = runtime
-        assert executor.run(Compiler).artifacts["metrics"][0].values == {
+        assert executor.run(ProbeTool).artifacts["metrics"][0].values == {
             "completed": True
         }
     commands = recorder.snapshot().commands
     assert len(commands) == 1
     assert commands[0].returncode == 0
     assert any(
-        str(Path(cache) / "deps") in argument and COMPILER in argument
+        str(cache / "deps") in argument and "probe-tool" in argument
         for argument in commands[0].argv
     )
     assert executor.cleanup_complete
@@ -786,17 +808,19 @@ def test_final_supervisor_unknown_keeps_session_ownership(
 ) -> None:
     from artisan.utils.command_supervisor import (
         CommandOwnershipError,
-        CommandSupervisor,
+        CommandScope,
         OwnershipOutcome,
     )
 
-    original_finish = CommandSupervisor.finish
+    original_finish = CommandScope.finish
 
-    def unknown(owner: CommandSupervisor, deadline: float) -> OwnershipOutcome:
-        assert original_finish(owner, deadline).state == "closed"
+    def unknown(
+        scope: CommandScope, deadline: float | None = None, *, cancelled: bool = False
+    ) -> OwnershipOutcome:
+        assert original_finish(scope, deadline, cancelled=cancelled).state == "closed"
         return OwnershipOutcome("unknown", False, "injected final collection loss")
 
-    monkeypatch.setattr(CommandSupervisor, "finish", unknown)
+    monkeypatch.setattr(CommandScope, "finish", unknown)
     executor = Executor(working_root=tmp_path)
     failure = ValueError("authored failure")
     with (

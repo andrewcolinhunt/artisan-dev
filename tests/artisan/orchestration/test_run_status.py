@@ -85,6 +85,33 @@ class TestRunStatus:
         with pytest.raises(IncompatibleStoreError, match="no manifest"):
             run_status(str(tmp_path / "missing"), "run-x")
 
+    def test_supports_publication_export_and_path(self, tmp_path: Path) -> None:
+        from artisan.schemas import CSVArtifact
+        from artisan.storage import ArtifactStore, export_publication
+
+        delta = tmp_path / "delta"
+        artifact = CSVArtifact.draft(b"value\n1\n", "data.csv", 0).finalize()
+        commit_inspection_attempt(
+            delta,
+            run_id="run-pub",
+            number=0,
+            name="generate",
+            outputs={"data": [artifact]},
+        )
+        expected = run_status(str(delta), "run-pub")
+        publication = export_publication(
+            ArtifactStore(str(delta)), tmp_path / "bundle", redact=()
+        )
+
+        assert run_status(publication, "run-pub") == expected
+        assert run_status(publication.directory, "run-pub") == expected
+        assert run_status(str(publication.directory), "run-pub") == expected
+        assert run_status(f"file://{publication.directory}", "run-pub") == expected
+
+    def test_rejects_remote_root(self) -> None:
+        with pytest.raises(ValueError, match="Remote pipeline store"):
+            run_status("s3://bucket/delta", "run-x")
+
 
 class TestResolveStepNumber:
     def test_resolves_known_step(self, tmp_path) -> None:

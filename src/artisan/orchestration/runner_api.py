@@ -19,7 +19,6 @@ from artisan.execution.assignment_transport import (
 )
 from artisan.execution.callback_router import IsolatedCallbackDispatcher
 from artisan.execution.composition import ExecuteAdapter
-from artisan.execution.environments._wheel_builder import wheel_builder_digest
 from artisan.execution.environments.called_operations import (
     ClassifiedCalledOperation,
     callee_definitions,
@@ -28,10 +27,6 @@ from artisan.execution.environments.called_operations import (
     in_process_called_definitions,
     seal_callee_payload,
     strip_isolated_called_operations,
-)
-from artisan.execution.environments.command_witness import (
-    prepare_command_witness,
-    verify_command_witness,
 )
 from artisan.execution.environments.container_runtime import ApptainerRuntime
 from artisan.execution.environments.container_source import (
@@ -42,17 +37,13 @@ from artisan.execution.environments.container_source import (
     write_worker_code_payload,
     write_worker_deps_payload,
 )
-from artisan.execution.environments.native_gpu import (
-    capture_native_gpu,
-    verify_native_gpu_loader,
-)
+from artisan.execution.environments.native_gpu import capture_native_gpu
 from artisan.execution.environments.native_target import (
     native_executable,
     verify_native_environment,
 )
 from artisan.execution.environments.prepared_sif import verify_sif_environment
 from artisan.execution.environments.requirements import select_tool_environments
-from artisan.execution.environments.wheels import verify_wheel_installation
 from artisan.execution.environments.worker_qualification import (
     controller_definition_sources,
     controller_worker_sources,
@@ -91,7 +82,7 @@ from artisan.orchestration.runners.assignment import (
 from artisan.orchestration.runners.curator import CuratorRunner
 from artisan.orchestration.runners.local import LocalRunner
 from artisan.schemas.artifact.external_descriptor import PreparedExternalFiles
-from artisan.schemas.execution.assignment import AssignmentAttempt, SealedDelivery
+from artisan.schemas.execution.assignment import AssignmentAttempt, StagedDelivery
 from artisan.schemas.execution.called_operations import (
     ExternalCalledOperation,
     InProcessCalledOperation,
@@ -99,7 +90,6 @@ from artisan.schemas.execution.called_operations import (
     PreparedCalledOperation,
     PreparedCalleePayload,
 )
-from artisan.schemas.execution.command_witness import PreparedCommandWitness
 from artisan.schemas.execution.container_environment import (
     ContainerLauncherIdentity,
     PreparedSIFEnvironment,
@@ -182,7 +172,6 @@ __all__ = [
     "PreparedAssignmentSoftware",
     "PreparedCalledOperation",
     "PreparedCalleePayload",
-    "PreparedCommandWitness",
     "PreparedExternalFiles",
     "PreparedLocalBindings",
     "PreparedNativeEnvironment",
@@ -190,7 +179,7 @@ __all__ = [
     "PreparedToolBinding",
     "RunnerResources",
     "RuntimeCompatibility",
-    "SealedDelivery",
+    "StagedDelivery",
     "StorageConfig",
     "WorkerExecutionContext",
     "WorkerOwner",
@@ -216,20 +205,15 @@ __all__ = [
     "observed_controller_sources",
     "observed_definition_sources",
     "overlay_package_versions",
-    "prepare_command_witness",
     "seal_callee_payload",
     "select_runtime_compatibility",
     "select_tool_environments",
     "serialize_worker_call",
     "strip_isolated_called_operations",
-    "verify_command_witness",
     "verify_container_source",
     "verify_native_environment",
-    "verify_native_gpu_loader",
     "verify_runtime_compatibility",
     "verify_sif_environment",
-    "verify_wheel_installation",
-    "wheel_builder_digest",
     "write_container_payload",
     "write_worker_code_payload",
     "write_worker_deps_payload",

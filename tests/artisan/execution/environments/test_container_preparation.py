@@ -188,7 +188,6 @@ def test_repeated_oci_prepare_reuses_before_building_packages(
     target = oci.model_copy(
         update={
             "native": oci.native.model_copy(update={"source": captured.source}),
-            "pixi_sha256": hashlib.sha256(docker.executable.read_bytes()).hexdigest(),
             "recipe_sha256": container_recipe_digest(
                 captured.source,
                 (),
@@ -218,10 +217,9 @@ def test_repeated_oci_prepare_reuses_before_building_packages(
             "inspect_image",
             side_effect=lambda selected: base if selected == "base" else image,
         ),
-        patch("artisan.execution.environments.prepared_oci.pixi_version"),
         patch(
-            "artisan.execution.environments.prepared_oci.pixi_executable",
-            return_value=str(docker.executable),
+            "artisan.execution.environments.prepared_oci.pixi_version",
+            return_value=target.native.pixi_version,
         ),
         patch(
             "artisan.execution.environments.prepared_oci.capture_container_inputs",
@@ -238,9 +236,7 @@ def test_repeated_oci_prepare_reuses_before_building_packages(
             )
 
 
-@pytest.mark.parametrize(
-    "field", ["base_image_id", "recipe_sha256", "pixi_sha256", "build_runtime"]
-)
+@pytest.mark.parametrize("field", ["base_image_id", "recipe_sha256", "build_runtime"])
 def test_oci_prepare_cache_hit_must_match_requested_inputs(
     tmp_path: Path,
     oci: PreparedOCIEnvironment,
@@ -248,7 +244,7 @@ def test_oci_prepare_cache_hit_must_match_requested_inputs(
     field: str,
 ) -> None:
     inputs = ContainerBuildInputs(
-        CapturedEnvironment(oci.native.source, ()), (), (), None, oci.pixi_sha256
+        CapturedEnvironment(oci.native.source, ()), (), (), oci.native.pixi_version
     )
     key = hashlib.sha256(
         canonical_json_bytes(
@@ -257,7 +253,6 @@ def test_oci_prepare_cache_hit_must_match_requested_inputs(
                 "wheels": [],
                 "base": oci.base_image_id,
                 "recipe": oci.recipe_sha256,
-                "pixi": oci.pixi_sha256,
                 "runtime": oci.build_runtime.model_dump(mode="json"),
             }
         )
@@ -353,15 +348,13 @@ def test_oci_and_sif_lookup_hit_cache_across_readme_edits(
     docker: DockerRuntime,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from artisan.execution.environments.local_packages import source_tree_fingerprint
     from artisan.execution.environments.prepared_sif import (
         lookup_sif_source_environment,
     )
-    from artisan.execution.environments.source_membership import source_membership
-    from artisan.orchestration.runner_api import wheel_builder_digest
     from artisan.schemas.execution.prepared_environment import (
         DerivedWheel,
         LocalPackageSource,
-        SourcePayload,
     )
 
     monkeypatch.setattr(
@@ -375,11 +368,10 @@ def test_oci_and_sif_lookup_hit_cache_across_readme_edits(
 
     source_dir = tmp_path / "source"
     (source_dir / "src/demo").mkdir(parents=True)
-    (source_dir / ".gitignore").write_text("__pycache__/\n")
     (source_dir / "src/demo/__init__.py").write_text("X = 1\n")
     (source_dir / "README.md").write_text("# Container README v1\n")
     (source_dir / "pyproject.toml").write_text(
-        '[build-system]\nrequires=["hatchling==1.31.0"]\nbuild-backend="hatchling.build"\n'
+        '[build-system]\nrequires=["hatchling"]\nbuild-backend="hatchling.build"\n'
         '[project]\nname="demo"\nversion="0.1.0"\nreadme="README.md"\n'
         'requires-python=">=3.12"\n'
         '[tool.hatch.build.targets.wheel]\npackages=["src/demo"]\n'
@@ -404,21 +396,17 @@ def test_oci_and_sif_lookup_hit_cache_across_readme_edits(
         root=".",
         name="demo",
         version="0.1.0",
-        files=(".gitignore", "src/demo/__init__.py"),
-        payloads=(
-            SourcePayload(path="demo/__init__.py", source="src/demo/__init__.py"),
+        top_level_modules=("demo",),
+        source_fingerprint=source_tree_fingerprint(
+            source_dir, ignored_readme="README.md", exclude_root_manifest=True
         ),
-        scan_roots=("src/demo",),
-        membership_sha256=source_membership(source_dir, ("src/demo",)),
-        readme_placeholder="README.md",
+        ignored_readme="README.md",
     )
     captured = capture_environment_source(inputs, (pkg,))
     wheel = DerivedWheel(
         name="demo",
         version="0.1.0",
         source_root=".",
-        source_digest="a" * 64,
-        builder_digest=wheel_builder_digest("linux-64"),
         filename="demo-0.1.0-py3-none-any.whl",
         sha256="b" * 64,
     )
@@ -427,7 +415,6 @@ def test_oci_and_sif_lookup_hit_cache_across_readme_edits(
             "native": oci.native.model_copy(
                 update={"source": captured.source, "wheels": (wheel,)}
             ),
-            "pixi_sha256": hashlib.sha256(docker.executable.read_bytes()).hexdigest(),
             "recipe_sha256": container_recipe_digest(
                 captured.source,
                 (wheel,),
@@ -494,10 +481,9 @@ def test_oci_and_sif_lookup_hit_cache_across_readme_edits(
             "inspect_image",
             side_effect=lambda selected: base if selected == "base" else observed_oci,
         ),
-        patch("artisan.execution.environments.prepared_oci.pixi_version"),
         patch(
-            "artisan.execution.environments.prepared_oci.pixi_executable",
-            return_value=str(docker.executable),
+            "artisan.execution.environments.prepared_oci.pixi_version",
+            return_value=oci_target.native.pixi_version,
         ),
         patch(
             "artisan.execution.environments.prepared_oci.capture_container_inputs",

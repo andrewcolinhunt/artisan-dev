@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 
-from artisan.execution.environments.command_witness import prepare_command_witness
 from artisan.execution.environments.container_runtime import (
     ApptainerRuntime,
     DockerRuntime,
@@ -34,7 +33,6 @@ def main() -> None:
         TMPDIR=str(root / "tmp"),
     )
     manifest = root / "source/pixi.toml"
-    prepare_command_witness(root / "targets")
     worker = prepare_native_environment(
         Environment.from_pixi(manifest, name="worker"), cache_root=root / "targets"
     )

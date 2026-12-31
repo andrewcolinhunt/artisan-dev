@@ -11,8 +11,7 @@ from queue import SimpleQueue
 from types import FrameType
 from typing import Literal, Protocol
 
-from artisan.utils._command_supervisor import CLEANUP_SECONDS
-from artisan.utils.command_supervisor import CommandOwnershipError
+from artisan.utils.command_supervisor import CLEANUP_SECONDS, CommandOwnershipError
 
 
 class _CancellationTarget(Protocol):

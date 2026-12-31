@@ -1,4 +1,4 @@
-"""Optional replay configuration and diagnostic selection for retained results."""
+"""Optional replay configuration and diagnostic records keyed by unit_id."""
 
 from __future__ import annotations
 
@@ -29,9 +29,7 @@ class RetainedReplayConfiguration(_ReplayModel):
     domain: Literal["artisan.retained-replay-configuration"] = (
         "artisan.retained-replay-configuration"
     )
-    delivery: DeliveryIdentity
-    admission_digest: ContentDigest
-    seal_digest: ContentDigest | None
+    unit_id: ContentDigest
     status: Literal["available", "unavailable"]
     required_runtime_keys: tuple[
         Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$", strict=True)], ...
@@ -59,19 +57,18 @@ class RetainedReplayDiagnostic(_ReplayModel):
     domain: Literal["artisan.retained-replay-diagnostic"] = (
         "artisan.retained-replay-diagnostic"
     )
-    source_delivery: DeliveryIdentity
-    source_admission_digest: ContentDigest
-    source_seal_digest: ContentDigest | None
+    source_unit_id: ContentDigest
+    source_recipe_digest: ContentDigest
+    source_software_digest: SoftwareDigest
     selected_recipe_digest: ContentDigest
     selected_software_digest: SoftwareDigest
     allow_code_change: bool = Field(strict=True)
 
     @model_validator(mode="after")
     def _validate_selection(self) -> RetainedReplayDiagnostic:
-        original = self.source_delivery.attempt
         if not self.allow_code_change and (
-            original.recipe_digest != self.selected_recipe_digest
-            or original.software_digest != self.selected_software_digest
+            self.source_recipe_digest != self.selected_recipe_digest
+            or self.source_software_digest != self.selected_software_digest
         ):
             msg = "Changed replay identity requires explicit changed-code selection"
             raise ValueError(msg)
@@ -83,19 +80,16 @@ class RetainedReplayDiagnosticRecord(_ReplayModel):
 
     domain: Literal["artisan.retained-replay-result"] = "artisan.retained-replay-result"
     delivery: DeliveryIdentity
-    seal_digest: ContentDigest | None
     diagnostic: RetainedReplayDiagnostic
 
     @model_validator(mode="after")
     def _validate_owner(self) -> RetainedReplayDiagnosticRecord:
         attempt = self.delivery.attempt
         if (
-            attempt.replay_of_execution_run_id
-            != self.diagnostic.source_delivery.delivery_id
+            attempt.replay_of_execution_run_id != self.diagnostic.source_unit_id
             or attempt.recipe_digest != self.diagnostic.selected_recipe_digest
             or attempt.software_digest != self.diagnostic.selected_software_digest
-            or self.delivery.delivery_id == self.diagnostic.source_delivery.delivery_id
-            or attempt.assignment == self.diagnostic.source_delivery.attempt.assignment
+            or self.delivery.delivery_id == self.diagnostic.source_unit_id
         ):
             msg = "Replay diagnostic does not match its diagnostic result owner"
             raise ValueError(msg)

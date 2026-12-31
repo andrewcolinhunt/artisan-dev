@@ -10,17 +10,13 @@ from unittest.mock import Mock
 import pytest
 
 from artisan.execution.assignment import Assignment
-from artisan.execution.environments.command_witness import WitnessInvocation
+from artisan.execution.compute.prepared import EXIT_MARKER_SNIPPET
 from artisan.execution.environments.container_launch import (
     PreparedContainerCommandEnvironment,
 )
 from artisan.execution.environments.container_runtime import (
     ApptainerRuntime,
     DockerRuntime,
-)
-from artisan.execution.environments.external_preflight import (
-    MAGIC,
-    encode_external_preflight,
 )
 from artisan.execution.environments.observed_worker import observe_current_worker
 from artisan.execution.local_assignment import (
@@ -34,7 +30,6 @@ from artisan.schemas.artifact.external_descriptor import (
     ExternalFilesDescriptor,
     PreparedExternalFiles,
 )
-from artisan.schemas.execution.command_witness import PreparedCommandWitness
 from artisan.schemas.execution.container_environment import (
     PreparedOCIEnvironment,
     PreparedSIFEnvironment,
@@ -69,22 +64,6 @@ def _artifact(prepared: PreparedExternalFiles) -> ExternalFilesArtifact:
     return artifact
 
 
-def _witness(sandbox: Path) -> WitnessInvocation:
-    return WitnessInvocation(
-        PreparedCommandWitness(
-            executable=sandbox.parent / "witness",
-            architecture="x86_64",
-            source_sha256="a" * 64,
-            binary_sha256="b" * 64,
-            recipe_sha256="c" * 64,
-            builder_digest="d" * 64,
-            compiler_version="synthetic",
-            compiler_files=(),
-        ),
-        sandbox / "command-runtime/exits",
-    )
-
-
 def test_container_selects_shared_external_inputs_without_extra_configured_roots(
     tmp_path: Path,
 ) -> None:
@@ -101,7 +80,7 @@ def test_container_selects_shared_external_inputs_without_extra_configured_roots
         container_external_files((artifact,), {artifact.artifact_id: unused})
 
 
-def test_docker_external_roots_are_readonly_with_private_static_preflight(
+def test_docker_external_roots_are_readonly_with_exit_marker(
     tmp_path: Path,
     oci: PreparedOCIEnvironment,
     docker: DockerRuntime,
@@ -110,12 +89,10 @@ def test_docker_external_roots_are_readonly_with_private_static_preflight(
     sandbox = tmp_path / "session/invocation"
     execute = sandbox / "execute"
     execute.mkdir(parents=True)
-    witness = _witness(sandbox)
     environment = PreparedContainerCommandEnvironment(
         oci,
         docker,
         sandbox,
-        witness=witness,
         external_files=(prepared,),
     )
     command = ["python", "-c", "print('tool')"]
@@ -124,11 +101,13 @@ def test_docker_external_roots_are_readonly_with_private_static_preflight(
         f"type=bind,source={prepared.root},target={prepared.root},readonly,bind-propagation=rprivate,bind-recursive=readonly"
         in argv
     )
-    descriptor = Path(argv[argv.index("--external-access") + 1])
-    assert descriptor.parent == sandbox / "external-access"
-    assert descriptor.read_bytes() == encode_external_preflight((prepared,))
-    assert descriptor.read_bytes().startswith(MAGIC)
-    assert argv[argv.index("--external-access") + 2 :] == [
+    assert environment.exit_marker is not None
+    assert argv[argv.index("/bin/sh") :] == [
+        "/bin/sh",
+        "-c",
+        EXIT_MARKER_SNIPPET,
+        "artisan-exit",
+        str(environment.exit_marker.status_path),
         str(oci.native.prefix / "bin/python"),
         *command[1:],
     ]
@@ -175,7 +154,6 @@ def test_docker_rejects_external_mount_overlap(
         docker,
         sandbox,
         input_files=inputs,
-        witness=_witness(sandbox),
         external_files=roots,
     )
     with pytest.raises(ValueError, match="overlap"):
@@ -196,7 +174,6 @@ def test_docker_rejects_symlink_installation_root(
         oci,
         docker,
         sandbox,
-        witness=_witness(sandbox),
         external_files=(prepared.model_copy(update={"root": alias}),),
     )
     with pytest.raises(ValueError, match="canonical installation"):
@@ -231,7 +208,6 @@ def test_docker_rejects_external_roots_that_shadow_image_support(
         oci,
         docker,
         sandbox,
-        witness=_witness(sandbox),
         external_files=(prepared.model_copy(update={"root": Path(root)}),),
     )
     with pytest.raises(ValueError, match="overlap"):

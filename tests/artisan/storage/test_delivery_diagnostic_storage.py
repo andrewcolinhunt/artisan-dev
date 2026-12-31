@@ -23,7 +23,6 @@ def _diagnostic(tmp_path: Path) -> DeliveryDiagnostics:
     return DeliveryDiagnostics(
         timestamp_start=datetime(2024, 1, 1, tzinfo=UTC),
         delivery=retained_case(tmp_path, kind="empty").completion().delivery,
-        seal_digest="a" * 32,
         outcome="success",
         cleanup="closed",
         duration_seconds=0.1,
@@ -35,7 +34,7 @@ def _diagnostic(tmp_path: Path) -> DeliveryDiagnostics:
     )
 
 
-def test_delivery_sidecar_requires_exact_owner_and_seal(
+def test_delivery_sidecar_requires_exact_owner(
     backend_fs: Backend, tmp_path: Path
 ) -> None:
     fs, _, root = backend_fs
@@ -52,7 +51,6 @@ def test_delivery_sidecar_requires_exact_owner_and_seal(
             diagnostic.delivery,
             delta_root=root,
             fs=fs,
-            expected_seal_digest=diagnostic.seal_digest,
         )
         == diagnostic
     )
@@ -62,10 +60,6 @@ def test_delivery_sidecar_requires_exact_owner_and_seal(
     assert any(path.endswith("store.json") for path in files)
     other = DeliveryIdentity.new(diagnostic.delivery.attempt)
     assert recording.read_delivery_diagnostics(other, delta_root=root, fs=fs) is None
-    with pytest.raises(StoreIntegrityError, match="exact owner"):
-        recording.read_delivery_diagnostics(
-            diagnostic.delivery, delta_root=root, fs=fs, expected_seal_digest="b" * 32
-        )
 
 
 @pytest.mark.parametrize(
@@ -139,7 +133,6 @@ def test_only_closed_science_materializes_bounded_failure_log(
     diagnostic = DeliveryDiagnostics.model_validate(
         {
             **_diagnostic(tmp_path).model_dump(),
-            "seal_digest": None,
             "outcome": outcome,
             "cleanup": cleanup,
             "error": "sanitized scientific error",
@@ -174,7 +167,6 @@ def test_failure_log_write_error_keeps_original_diagnostic(
     diagnostic = DeliveryDiagnostics.model_validate(
         {
             **_diagnostic(tmp_path).model_dump(),
-            "seal_digest": None,
             "outcome": "science",
             "error": "scientific error",
             "phase": "execute",
@@ -207,7 +199,6 @@ def test_failure_log_cap_preserves_utf8(
     diagnostic = DeliveryDiagnostics.model_validate(
         {
             **_diagnostic(tmp_path).model_dump(),
-            "seal_digest": None,
             "outcome": "science",
             "error": "💥" * 1000,
             "phase": "execute",
@@ -229,10 +220,6 @@ def test_delivery_sidecar_preserves_observed_gpu_host_round_trip(
         device_count=1,
         driver_version="570.133.20",
         device_models=("NVIDIA A100-SXM4-80GB",),
-        libcuda_sha256="a" * 64,
-        nvidia_smi_sha256="b" * 64,
-        ptxjit_sha256="c" * 64,
-        shell_sha256="d" * 64,
     )
     diagnostic = _diagnostic(tmp_path).model_copy(update={"gpu_host": host})
     recording.publish_delivery_diagnostics(diagnostic, delta_root=root, fs=fs)
@@ -240,7 +227,6 @@ def test_delivery_sidecar_preserves_observed_gpu_host_round_trip(
         diagnostic.delivery,
         delta_root=root,
         fs=fs,
-        expected_seal_digest=diagnostic.seal_digest,
     )
     assert restored == diagnostic
     assert restored is not None

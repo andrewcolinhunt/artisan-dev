@@ -14,11 +14,11 @@ from unittest.mock import patch
 import pytest
 
 from artisan.composites.base.compiler import compile_definition
+from artisan.execution.environments.local_packages import source_tree_fingerprint
 from artisan.execution.environments.source import (
     capture_environment_source,
     read_environment_inputs,
 )
-from artisan.execution.environments.source_membership import source_membership
 from artisan.execution.runtime_compatibility import capture_runtime_compatibility
 from artisan.execution.worker_bootstrap import (
     execute_worker_call,
@@ -37,7 +37,6 @@ from artisan.schemas.execution.prepared_environment import (
     DerivedWheel,
     LocalPackageSource,
     PreparedNativeEnvironment,
-    SourcePayload,
 )
 from artisan.schemas.execution.worker_transport import TRANSPORT_PACKAGES
 from artisan.schemas.operation_config.environment import Environment
@@ -413,8 +412,7 @@ def test_controller_editable_mapping_uses_already_resolved_source(
     manifest = tmp_path / "pyproject.toml"
     manifest.write_text(
         '[project]\nname="coverage-editable"\nversion="1.0"\n'
-        '[build-system]\nrequires=["hatchling==1.31.0"]\nbuild-backend="hatchling.build"\n'
-        '[tool.hatch.build.targets.wheel]\npackages=["coverage_editable"]\n'
+        '[build-system]\nrequires=["setuptools"]\nbuild-backend="setuptools.build_meta"\n'
         '[tool.pixi.workspace]\nname="coverage"\nplatforms=["linux-64"]\n'
     )
     (tmp_path / "pixi.lock").write_text(
@@ -435,15 +433,8 @@ def test_controller_editable_mapping_uses_already_resolved_source(
         root=".",
         name="coverage-editable",
         version="1.0",
-        files=("coverage_editable/__init__.py",),
-        payloads=(
-            SourcePayload(
-                path="coverage_editable/__init__.py",
-                source="coverage_editable/__init__.py",
-            ),
-        ),
-        scan_roots=("coverage_editable",),
-        membership_sha256=source_membership(tmp_path, ("coverage_editable",)),
+        top_level_modules=("coverage_editable",),
+        source_fingerprint=source_tree_fingerprint(tmp_path),
     )
     source = capture_environment_source(
         read_environment_inputs(declaration, platform="linux-64"), (package,)
@@ -458,8 +449,6 @@ def test_controller_editable_mapping_uses_already_resolved_source(
                 name=package.name,
                 version="1.0",
                 source_root=".",
-                source_digest="b" * 64,
-                builder_digest="c" * 64,
                 filename="coverage_editable-1.0-py3-none-any.whl",
                 sha256="d" * 64,
             ),

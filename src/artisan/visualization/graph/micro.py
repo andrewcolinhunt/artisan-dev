@@ -22,14 +22,12 @@ from fsspec import AbstractFileSystem
 from artisan.orchestration.engine.retained_execution_query import _execution_membership
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
-from artisan.storage.core.execution_source import (
-    FailedScientificExecutionSource,
-)
+from artisan.storage.core.fixed_store_view import FixedStoreView
 from artisan.storage.core.step_history import (
     read_step_history,
     select_current_steps,
 )
-from artisan.storage.io.retained_read import RetainedReadSnapshot
+from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import open_configured_store
 from artisan.visualization._read import read_view, registered_rows
 from artisan.visualization.graph._styles import (
@@ -41,32 +39,28 @@ from artisan.visualization.graph._styles import (
 
 
 def _execution_rows(
-    snapshot: RetainedReadSnapshot, pipeline_run_id: str | None
+    committer: RetainedCommitter, view: FixedStoreView, pipeline_run_id: str | None
 ) -> pl.DataFrame:
-    _, attempts = read_step_history(snapshot)
+    _, attempts = read_step_history(view)
     states = (
         select_current_steps(attempts, pipeline_run_id)
         if pipeline_run_id is not None
         else [state for state in attempts if state.replay_of_execution_run_id is None]
     )
     rows = []
-    for member in _execution_membership(snapshot, states):
+    for member in _execution_membership(committer, view, states):
         source = member.source
-        if isinstance(source, FailedScientificExecutionSource):
-            assert source.unit.failed_delivery is not None
-            execution_id = source.unit.failed_delivery.delivery_id
-        else:
-            execution_id = source.plan.receipt.delivery.delivery_id
+        execution_id = source.unit_id
         rows.append(
             {
                 "actual_execution_run_id": execution_id,
                 "execution_run_id": f"{member.state.step_run_id}_{execution_id}"
                 if pipeline_run_id is not None
                 else execution_id,
-                "operation_name": source.admission.recipe.definition.name,
+                "operation_name": source.recipe.definition.name,
                 "origin_step_number": member.state.step_number
                 if pipeline_run_id is not None
-                else source.admission.step_number,
+                else source.step_number,
             }
         )
     return pl.DataFrame(
@@ -80,15 +74,13 @@ def _execution_rows(
     ).unique(maintain_order=True)
 
 
-def _load_artifact_labels(
-    snapshot: RetainedReadSnapshot, index: pl.DataFrame
-) -> dict[str, str]:
+def _load_artifact_labels(view: FixedStoreView, index: pl.DataFrame) -> dict[str, str]:
     """Read only selected registered name fields, never external carrier bytes."""
     labels: dict[str, str] = {}
     registered = ArtifactTypeDef.get_all()
     for kind in sorted(registered.keys() & set(index["artifact_type"])):
         definition = registered[kind]
-        schema = snapshot.snapshot(definition.table_path).schema
+        schema = definition.polars_schema()
         column = (
             "original_name"
             if "original_name" in schema
@@ -99,7 +91,7 @@ def _load_artifact_labels(
         if column is None:
             continue
         ids = set(index.filter(pl.col("artifact_type") == kind)["artifact_id"])
-        rows = registered_rows(snapshot, definition.table_path, ids, columns=[column])
+        rows = registered_rows(view, definition.table_path, ids, columns=[column])
         for row in rows.iter_rows(named=True):
             if row[column]:
                 labels[row["artifact_id"]] = os.path.splitext(
@@ -180,19 +172,12 @@ def _read_graph_data(
     committer = open_configured_store(
         delta_root, files_root=files_root, fs=fs, storage_options=storage_options
     )
-    with read_view(committer) as (snapshot, view):
-        participation = _execution_rows(snapshot, pipeline_run_id)
+    with read_view(committer) as view:
+        participation = _execution_rows(committer, view, pipeline_run_id)
         executions = participation.select(
             "execution_run_id", "operation_name", "origin_step_number"
         )
-        selected_ids = set(
-            view.scan(TablePath.ARTIFACT_INDEX)
-            .select("artifact_id")
-            .collect()["artifact_id"]
-        )
-        artifact_index = registered_rows(
-            snapshot, TablePath.ARTIFACT_INDEX.value, selected_ids
-        )
+        artifact_index = view.scan(TablePath.ARTIFACT_INDEX).collect()
         exec_edges = view.execution_edges().collect()
         artifact_edges = view.artifact_edges(direct=False).collect()
         actual_ids = set(participation["actual_execution_run_id"])
@@ -219,7 +204,7 @@ def _read_graph_data(
                 pl.col("source_artifact_id").is_in(included_ids)
                 & pl.col("target_artifact_id").is_in(included_ids)
             )
-        name_labels = _load_artifact_labels(snapshot, artifact_index)
+        name_labels = _load_artifact_labels(view, artifact_index)
 
     return _GraphData(
         executions=executions,
@@ -489,8 +474,8 @@ def get_max_step_number(
     committer = open_configured_store(
         delta_root, files_root=files_root, fs=fs, storage_options=storage_options
     )
-    with committer._read_snapshot() as snapshot:
-        executions = _execution_rows(snapshot, pipeline_run_id)
+    with read_view(committer) as view:
+        executions = _execution_rows(committer, view, pipeline_run_id)
     return _max_execution_step(executions)
 
 

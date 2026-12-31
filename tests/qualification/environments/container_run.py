@@ -11,10 +11,6 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from artisan.execution.environments.command_witness import (
-    WitnessInvocation,
-    lookup_command_witness,
-)
 from artisan.execution.environments.container_launch import (
     PreparedContainerCommandEnvironment,
     validate_container_bind_path,
@@ -26,15 +22,13 @@ from artisan.execution.environments.container_runtime import (
 )
 from artisan.execution.environments.prepared_oci import lookup_oci_environment
 from artisan.execution.environments.prepared_sif import lookup_sif_source_environment
-from artisan.schemas.execution.command_witness import PreparedCommandWitness
 from artisan.schemas.execution.container_environment import (
     PreparedOCIEnvironment,
     PreparedSIFEnvironment,
 )
 from artisan.schemas.operation_config.environment import Environment
 from artisan.utils.command_supervisor import (
-    CommandSupervisor,
-    initialize_native_worker,
+    CommandScope,
     managed_invocation,
 )
 from artisan.utils.external_tools import run_command
@@ -67,18 +61,14 @@ def _worker(
     target: PreparedOCIEnvironment | PreparedSIFEnvironment,
     runtime: DockerRuntime | ApptainerRuntime,
     sandbox: Path,
-    attachment: dict[str, str],
     hold: float,
     token: str,
-    witness: PreparedCommandWitness,
 ) -> None:
-    initialize_native_worker(attachment)
     environment = PreparedContainerCommandEnvironment(
         target,
         runtime,
         sandbox,
         {"PROBE_LITERAL": LITERAL, "PROBE_CREDENTIAL": "synthetic-selected"},
-        witness=WitnessInvocation(witness, sandbox / "command-runtime" / "exits"),
     )
     os.environ.update(
         PYTHONPATH="/worker-only/python", LD_LIBRARY_PATH="/worker-only/libraries"
@@ -110,16 +100,15 @@ def _start(
     *,
     hold: float,
     token: str,
-    witness: PreparedCommandWitness,
-) -> tuple[CommandSupervisor, Any, Path]:
+) -> tuple[CommandScope, Any, Path]:
     sandbox = root / "invocation"
     for name in ("preprocess", "execute"):
         (sandbox / name).mkdir(parents=True)
     (sandbox / "preprocess/input.json").write_text('{"value":6}')
-    owner = CommandSupervisor.start()
+    owner = CommandScope()
     process = multiprocessing.get_context("spawn").Process(
         target=_worker,
-        args=(target, runtime, sandbox, owner.attachment, hold, token, witness),
+        args=(target, runtime, sandbox, hold, token),
     )
     process.start()
     return owner, process, sandbox
@@ -163,16 +152,15 @@ def qualify(
             declaration, cache_root=cache, apptainer=runtime
         )
     validate_container_bind_path(output, runtime)
-    witness = lookup_command_witness(cache)
     output.mkdir(parents=True, exist_ok=False)
     if gpu_devices:
-        _qualify_gpu(target, runtime, output, witness)
+        _qualify_gpu(target, runtime, output)
         return
     token = "artisan-container-probe-" + uuid.uuid4().hex
     running = []
     try:
         owner, process, sandbox = _start(
-            target, runtime, output / "normal", hold=0, token="", witness=witness
+            target, runtime, output / "normal", hold=0, token=""
         )
         running.append((owner, process))
         process.join(90)
@@ -191,10 +179,9 @@ def qualify(
             output / "cancelled",
             hold=120,
             token=token,
-            witness=witness,
         )
         sibling, sibling_process, sibling_sandbox = _start(
-            target, runtime, output / "sibling", hold=0, token="", witness=witness
+            target, runtime, output / "sibling", hold=0, token=""
         )
         running.extend(((cancelled, child), (sibling, sibling_process)))
         deadline = time.monotonic() + 90
@@ -249,7 +236,6 @@ def _qualify_gpu(
     target: PreparedOCIEnvironment | PreparedSIFEnvironment,
     runtime: DockerRuntime | ApptainerRuntime,
     output: Path,
-    witness: PreparedCommandWitness,
 ) -> None:
     driver = capture_gpu_driver(runtime.gpu_devices)
     assert driver is not None
@@ -264,7 +250,6 @@ def _qualify_gpu(
             "QUALIFICATION_SELECTED_CREDENTIAL": "synthetic-selected",
             "QUALIFICATION_OWNER": "owned-probe",
         },
-        witness=WitnessInvocation(witness, sandbox / "command-status"),
     )
     program = (Path(__file__).parents[1] / "providers/gpu_probe.py").read_text()
     with managed_invocation():

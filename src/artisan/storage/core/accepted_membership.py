@@ -1,4 +1,4 @@
-"""Accepted step exports at a fixed visibility boundary."""
+"""Accepted step exports computed directly via flat Polars joins."""
 
 from __future__ import annotations
 
@@ -9,17 +9,14 @@ import polars as pl
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
-from artisan.storage.core.committed_scan import TableKeyIndex
 from artisan.storage.core.step_history import (
     read_step_history,
     select_current_steps,
 )
-from artisan.storage.io.retained_read import RetainedControlProof, RetainedReadSnapshot
 
 if TYPE_CHECKING:
     from artisan.schemas.orchestration.step_state import StepState
     from artisan.storage.core.fixed_store_view import FixedStoreView, ViewOwner
-    from artisan.storage.io.delta_files import DeltaSnapshot
 
 
 ACCEPTED_STEP_VIEW = "accepted_step_artifacts"
@@ -45,52 +42,24 @@ _SCHEMA: dict[str, pl.DataType | type[pl.DataType]] = {
 }
 
 
-class _FrozenMetadataRead(RetainedReadSnapshot):
-    """Reuse exact terminal verification without opening newer table versions."""
-
-    def __init__(self, view: FixedStoreView) -> None:
-        self._view = view
-        plans = {
-            row["logical_commit_id"]: (
-                view.committer._control_plan(row)
-                if view._read is None
-                else view._read.completed_control_plan(row["logical_commit_id"])
-            )
-            for row in view.controls.iter_rows(named=True)
-        }
-        super().__init__(
-            view.committer,
-            RetainedControlProof(view.controls, plans, sequence=view.sequence),
-        )
-
-    def snapshot(self, table_path: str, *, version: int | None = None) -> DeltaSnapshot:
-        captured = self._view.snapshot.table(table_path)
-        if captured is None or (version is not None and version != captured.version):
-            msg = "Accepted membership requires its exact captured table version"
-            raise StoreIntegrityError(msg)
-        opened = super().snapshot(table_path, version=captured.version)
-        if self._use_watermark and opened._key_index is None:
-            opened._key_index = TableKeyIndex(table_path)
-        return opened
-
-
-def metadata_read(view: FixedStoreView) -> RetainedReadSnapshot:
-    """Read the view's control plans once and share them between its queries."""
-    if view._metadata_read is None:
-        view._metadata_read = _FrozenMetadataRead(view)
-    return view._metadata_read
-
-
 def owning_pipeline_run(view: FixedStoreView, owner: ViewOwner) -> str:
-    """Resolve immutable invocation ownership, never current result membership."""
+    """Resolve the owning pipeline_run_id (tracing replay chains back to source run)."""
     state = _own_state(view, owner.step_run_id)
     while state.replay_of_execution_run_id is not None:
-        state = _own_state(view, _source_step(view, state.replay_of_execution_run_id))
+        source_units = (
+            view.scan_raw(TablePath.UNITS)
+            .filter(pl.col("unit_id") == state.replay_of_execution_run_id)
+            .select("step_run_id")
+            .collect()
+        )
+        if source_units.is_empty():
+            msg = "The replay has no captured source execution"
+            raise StoreIntegrityError(msg)
+        state = _own_state(view, str(source_units["step_run_id"][0]))
     return state.pipeline_run_id
 
 
 def _own_state(view: FixedStoreView, step_run_id: str) -> StepState:
-    """Find a step attempt within the view, without a newer read of the store."""
     for state in _step_states(view):
         if state.step_run_id == step_run_id:
             return state
@@ -98,47 +67,24 @@ def _own_state(view: FixedStoreView, step_run_id: str) -> StepState:
     raise StoreIntegrityError(msg)
 
 
-def _source_step(view: FixedStoreView, execution_run_id: str) -> str:
-    """Name the step attempt that a diagnostic replay repeats."""
-    from artisan.storage.core.execution_source import _read_execution_source
-
-    source = _read_execution_source(metadata_read(view), execution_run_id)
-    if source is None:
-        msg = "The replay has no captured source execution"
-        raise StoreIntegrityError(msg)
-    return source.plan.step_run_id
-
-
 def current_states(
     view: FixedStoreView, pipeline_run_id: str | None
 ) -> list[StepState]:
-    """Validate complete terminal ownership before selecting current attempts."""
+    """Return current step attempts at each step number in ``pipeline_run_id``."""
     return select_current_steps(_step_states(view), pipeline_run_id)
 
 
 def _step_states(view: FixedStoreView) -> list[StepState]:
     if view._step_states is None:
-        view._step_states = _read_step_states(view)
+        _, states = read_step_history(view)
+        view._step_states = states
     return view._step_states
-
-
-def _read_step_states(view: FixedStoreView) -> list[StepState]:
-    read = metadata_read(view)
-    if (
-        view.snapshot.table(TablePath.STEPS.value) is None
-        and "step_result" not in read.controls["commit_kind"]
-    ):
-        return []
-    _, states = read_step_history(read)
-    return states
 
 
 def accepted_step_frame(
     view: FixedStoreView, *, pipeline_run_id: str | None = None
 ) -> pl.DataFrame:
-    """List the run's current steps, and what each accepted step exports."""
-    from artisan.orchestration.engine.retained_artifact_query import _step_role_exports
-
+    """List the run's current steps and each accepted step's exported artifacts."""
     run_id = view._pipeline_run_id if pipeline_run_id is None else pipeline_run_id
     states = current_states(view, run_id)
     if run_id is None and states:
@@ -154,7 +100,11 @@ def accepted_step_frame(
             str | None,
         ]
     ] = [(run_id, None, None, None, None, None, None)]
-    read = metadata_read(view)
+    accepted_by_step_id = {
+        state.step_run_id: state
+        for state in states
+        if state.status in ACCEPTED_STATUSES
+    }
     for state in states:
         rows.append(
             (
@@ -167,18 +117,34 @@ def accepted_step_frame(
                 None,
             )
         )
-        if state.status not in ACCEPTED_STATUSES:
-            continue
-        rows.extend(
-            (
-                run_id,
-                state.step_number,
-                state.step_name,
-                state.step_run_id,
-                role,
-                item.artifact_type,
-                item.artifact_id,
+    if accepted_by_step_id:
+        settled = (
+            view.scan_raw(TablePath.UNITS)
+            .filter(
+                pl.col("step_run_id").is_in(list(accepted_by_step_id))
+                & pl.col("status").is_in(["completed", "reused"])
             )
-            for role, item in _step_role_exports(read, state)
+            .select("unit_id", "step_run_id")
         )
+        exports = (
+            view.scan_raw(TablePath.PROVENANCE_OCCURRENCES)
+            .filter(pl.col("kind") == "output")
+            .join(settled, on=["unit_id", "step_run_id"], how="semi")
+            .select("step_run_id", "role", "artifact_type", "artifact_id")
+            .unique()
+            .collect()
+        )
+        for step_run_id, role, artifact_type, artifact_id in exports.iter_rows():
+            st = accepted_by_step_id[step_run_id]
+            rows.append(
+                (
+                    run_id,
+                    st.step_number,
+                    st.step_name,
+                    step_run_id,
+                    role,
+                    artifact_type,
+                    artifact_id,
+                )
+            )
     return pl.DataFrame(rows, schema=_SCHEMA, orient="row").unique()

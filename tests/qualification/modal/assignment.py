@@ -12,7 +12,6 @@ import csv
 import hashlib
 import io
 import json
-import os
 import shutil
 import signal
 import sys
@@ -245,11 +244,6 @@ def _pipeline(
                     "handle_type": type(handle).__name__,
                     "done": handle.done(),
                     "ownership": handle.ownership_state().value,
-                    "observations": [
-                        event.model_dump(mode="json")
-                        for event in handle.worker_owner.observations
-                    ],
-                    "diagnostic_write_error": handle.worker_owner.diagnostic_write_error,
                 }
                 for handle in observed.handles
             ]
@@ -274,7 +268,6 @@ def qualify(
     report: dict[str, object],
     progress: Progress,
 ) -> None:
-    os.environ["MODAL_IMAGE_BUILDER_VERSION"] = "2025.06"
     app = modal.App()
     resources = RunnerResources(cpus=1, memory_gb=1, gpus=0, time_limit="00:03:00")
     profile = function_profile(binding.image_id, resources)

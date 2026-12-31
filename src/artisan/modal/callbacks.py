@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import threading
 import time
@@ -41,7 +42,6 @@ from artisan.execution.inputs.local_context import capture_local_context
 from artisan.execution.local_assignment import PreparedLocalBindings
 from artisan.execution.local_execution import execute_local_call, local_inputs
 from artisan.execution.progress import report_progress
-from artisan.execution.unit_command_gate import UnitCommandGate
 from artisan.execution.worker_bootstrap import PreparedProcessCall, execute_worker_call
 from artisan.modal._polling import (
     POLL_INITIAL_BACKOFF_SECONDS,
@@ -59,10 +59,9 @@ from artisan.modal.gpu import capture_worker_gpu
 from artisan.modal.runtime import (
     is_modal_input_cancellation,
     try_capture_modal_task_id,
-    verify_modal_function,
+    verify_modal_image_id,
     verify_modal_runtime,
 )
-from artisan.modal.worker import verify_worker_activation
 from artisan.orchestration.runner_api import (
     CommandOwnershipError,
     OwnershipState,
@@ -74,10 +73,10 @@ from artisan.schemas.execution.callback_wire import (
     CalleeInvocationRequest,
 )
 from artisan.schemas.specs.input_models import FrozenInputContext
-from artisan.utils._command_supervisor import CLEANUP_SECONDS
 from artisan.utils.command_supervisor import (
+    CLEANUP_SECONDS,
+    CommandScope,
     attached_worker_unit,
-    attachment_sensitive_values,
     close_command_scope,
     managed_invocation,
     mark_active_invocation_uncertain,
@@ -90,8 +89,6 @@ CALLBACK_WORKING_ROOT = Path("/tmp/artisan-modal-callbacks")
 _POLL_RETRY_BUDGET_SECONDS = POLL_RETRY_BUDGET_SECONDS
 _POLL_INITIAL_BACKOFF_SECONDS = POLL_INITIAL_BACKOFF_SECONDS
 _POLL_MAX_BACKOFF_SECONDS = POLL_MAX_BACKOFF_SECONDS
-_lease = threading.Lock()
-_retained_gates: list[tuple[UnitCommandGate, Path | None]] = []
 
 
 @dataclass(frozen=True)
@@ -227,15 +224,15 @@ def _upload_blobs(
             batch.put_file(str(local_path), remote_path)
 
 
-def _finish_gate(gate: UnitCommandGate, *, failed: bool) -> bool:
+def _finish_scope(scope: CommandScope, *, failed: bool) -> bool:
     deadline = time.monotonic() + CLEANUP_SECONDS
     if failed:
         try:
-            gate.request_close(deadline)
+            scope.request_close(deadline)
         except BaseException:
             return False
     try:
-        return gate.finish(deadline).state == "closed"
+        return scope.finish(deadline).state == "closed"
     except BaseException:
         return False
 
@@ -249,22 +246,19 @@ _CallbackPhase = Literal[
 
 
 def invoke_callback(encoded: bytes) -> bytes:
-    """Execute one remote Modal callback under an exclusive lease.
+    """Execute one remote Modal callback and discard dirty warm containers on failure.
 
-    If command cleanup cannot be confirmed, the container lease remains locked
-    and local scratch is retained so the warm container is never reused after an
-    unresolved invocation. Cooperative Modal ``InputCancellation`` releases the
-    lease and scratch only when gate cleanup is confirmed ``CLOSED``, then
-    re-raises so Modal's container I/O manager completes cancellation natively.
+    If command or scratch cleanup cannot be confirmed, the worker exits via
+    ``os._exit(1)`` so Modal discards the warm container instead of reusing it.
+    Cooperative Modal ``InputCancellation`` cleans scratch and re-raises only
+    when gate cleanup is confirmed ``CLOSED``, so Modal's container I/O manager
+    completes cancellation natively.
     """
     request = ModalCallbackCall.model_validate_json(encoded)
-    if not _lease.acquire(blocking=False):
-        msg = "Modal callback worker already has an active or unresolved call"
-        raise CommandOwnershipError(msg)
     closed = False
     call_dir: Path | None = None
     preserve_working = False
-    gate: UnitCommandGate | None = None
+    gate: CommandScope | None = None
     phase: _CallbackPhase = "pre_gate"
     try:
         reject_nested_native_scope()
@@ -272,7 +266,7 @@ def invoke_callback(encoded: bytes) -> bytes:
         call_dir = CALLBACK_WORKING_ROOT / f"call-{request.nonce}"
         call_dir.mkdir(parents=True, exist_ok=True)
         work_root = call_dir / "work"
-        gate = UnitCommandGate()
+        gate = CommandScope()
         phase = "in_gate"
         unknown = False
         failed_for_gate = False
@@ -280,17 +274,15 @@ def invoke_callback(encoded: bytes) -> bytes:
         response: CallbackResponse | None = None
         error_payload: CallbackError | None = None
         output_attempt_id: UUID | None = None
-        sensitive = (
-            *sensitive_environment(
+        sensitive = tuple(
+            sensitive_environment(
                 request.request.runtime_env, request.request.public_runtime_env
-            ).values(),
-            gate.secret,
+            ).values()
         )
 
         try:
-            verify_worker_activation()
             verify_modal_runtime(request.runtime)
-            verify_modal_function(request.function)
+            verify_modal_image_id(request.function.image_id)
             gpu_alloc = capture_worker_gpu(
                 request.function.gpu_count,
                 expected_gpu_type=request.function.gpu_type,
@@ -393,7 +385,7 @@ def invoke_callback(encoded: bytes) -> bytes:
                 unknown = True
             if not isinstance(exc, Exception):
                 raise
-            all_sensitive = (*sensitive, *attachment_sensitive_values())
+            all_sensitive = sensitive
             error_code = exc.code if isinstance(exc, ArtisanError) else None
             error_payload = CallbackError(
                 call_id=request.call_id,
@@ -411,14 +403,12 @@ def invoke_callback(encoded: bytes) -> bytes:
         finally:
             if invocation is not None and invocation.uncertain:
                 unknown = True
-            gate_closed = _finish_gate(gate, failed=failed_for_gate or unknown)
+            gate_closed = _finish_scope(gate, failed=failed_for_gate or unknown)
             if not gate_closed:
                 unknown = True
             phase = "post_gate_unknown" if unknown else "post_gate_closed"
-            if unknown:
-                _retained_gates.append((gate, call_dir))
 
-        task_id = try_capture_modal_task_id(request.runtime)
+        task_id = try_capture_modal_task_id()
         if unknown:
             return (
                 ModalCallbackResult(
@@ -462,9 +452,8 @@ def invoke_callback(encoded: bytes) -> bytes:
                     shutil.rmtree(call_dir)
             except BaseException:
                 closed = False
-                raise
-        if closed:
-            _lease.release()
+        if not closed:
+            os._exit(1)
 
 
 class RemoteModalCallbackDispatcher:
@@ -585,6 +574,8 @@ class RemoteModalCallbackDispatcher:
                 raise ValueError(msg)
             if result.ownership == OwnershipState.UNKNOWN:
                 mark_active_invocation_uncertain()
+                with suppress(BaseException):
+                    call.cancel(terminate_containers=True)
                 detail = (
                     result.error.message
                     if result.error is not None
@@ -594,6 +585,8 @@ class RemoteModalCallbackDispatcher:
             if result.error is not None:
                 if result.error.error_type == "CommandOwnershipError":
                     mark_active_invocation_uncertain()
+                    with suppress(BaseException):
+                        call.cancel(terminate_containers=True)
                     raise CommandOwnershipError(result.error.message)
                 raise CallbackExecutionError(
                     error_type=result.error.error_type,

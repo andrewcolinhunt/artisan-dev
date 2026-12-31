@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from datetime import UTC, datetime
-from functools import partial
 from pathlib import Path
+from uuid import uuid4
 
 import polars as pl
 import pytest
-from fixtures.candidate_outputs import prepare_scientific
+from fixtures.candidate_outputs import (
+    lookup_prepared_step_hit,
+    prepare_scientific,
+    publish_prepared_step,
+    reuse_prepared_step,
+)
 from fixtures.curator_steps import run_curator
-from fixtures.retained_readers import lookup_step_hit
+from fixtures.retained_acceptance import commit_receipt
 from fixtures.retained_results import (
     RetainedCase,
     _derive,
@@ -27,6 +31,7 @@ from artisan.errors import (
 )
 from artisan.execution.lineage.graph import OccurrenceGraph
 from artisan.operations.curator.merge import Merge
+from artisan.orchestration.engine.retained_step_results import StepUnitFailure
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas import (
     ExecutionConfigArtifact,
@@ -36,6 +41,7 @@ from artisan.schemas import (
 )
 from artisan.schemas.enums import CachePolicy, TablePath
 from artisan.schemas.execution.storage_config import StorageConfig
+from artisan.schemas.execution.store_snapshot import StoreSnapshot
 from artisan.schemas.orchestration.step_lifecycle import (
     CancellationAcknowledgement,
     CancellationStatus,
@@ -45,32 +51,20 @@ from artisan.schemas.orchestration.step_lifecycle import (
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.orchestration.step_state import StepState
-from artisan.schemas.provenance.projection import ProjectedOccurrence
-from artisan.storage.cache.retained_reuse import verify_cache_source
-from artisan.storage.core.projection_schemas import PROJECTION_TABLES
+from artisan.storage.core.fixed_store_view import FixedStoreView
 from artisan.storage.core.retained_reader import RetainedReader
-from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.retained_read import RetainedControlProof, RetainedReadSnapshot
+from artisan.storage.io.retained_commit import RetainedCommitter, ReusedUnitCommit
+from artisan.storage.io.retained_seal import load_done_marker
 from artisan.storage.io.retained_store import create_retained_store
-from artisan.storage.io.step_result_plan import StepUnitFailure
 from artisan.utils.hashing import compute_content_digest
 from artisan.utils.path import uri_join
 from artisan.visualization import retained_outcomes
-from artisan.visualization.comparison import (
-    ComparisonMetric,
-    ComparisonSpec,
-    MetadataKeyMatch,
-)
 from artisan.visualization.outcomes import (
-    AssessmentCheck,
-    AssessmentSpec,
     MetricObservationSet,
     OutcomeSelection,
     ResolvedOutcomeSelection,
 )
 from artisan.visualization.retained_outcomes import (
-    assess_retained_outcomes,
-    compare_retained_runs,
     read_retained_metric_observations,
 )
 
@@ -160,52 +154,20 @@ def _finish(
     results, admission, receipts = prepare_scientific(
         committer, case, step_run_id=step_run_id
     )
-    committer.accept(receipts[0])
-    results.publish_step_result(admission.step_run_id)
-
-
-def _assessment() -> AssessmentSpec:
-    return AssessmentSpec(
-        label="quality",
-        checks=[
-            AssessmentCheck(
-                check_id="score", metric_path=["score"], operator="ge", threshold=3
-            )
-        ],
-        expected_count=1,
-    )
-
-
-def _comparison() -> ComparisonSpec:
-    return ComparisonSpec(
-        label="same read",
-        matching=MetadataKeyMatch(key="case"),
-        metrics=[
-            ComparisonMetric(
-                metric_id="score",
-                metric_path=["score"],
-                direction="higher",
-                measurement_id="score",
-                measurement_version="1",
-                unit="unitless",
-            )
-        ],
-        assessment=_assessment(),
-    )
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(results, admission)
 
 
 def test_role_population_deduplicates_exports_and_excludes_required_support(
     committer: RetainedCommitter,
 ) -> None:
     _finish(committer, _case(score=9007199254740993))
-    report = assess_retained_outcomes(committer, _selection(), _assessment())
+    report = read_retained_metric_observations(committer, _selection(), [["score"]])
     assert report.observation_count == 1
-    assert report.count_check is not None
-    assert report.count_check.status == "pass"
-    assert report.assessment_status == "pass"
+    assert report.population_status == "available"
     observed = report.observations[0]
-    assert observed.checks[0].value == 9007199254740993
-    assert type(observed.checks[0].value) is int
+    assert observed.measurements[0].value == 9007199254740993
+    assert type(observed.measurements[0].value) is int
     assert observed.origin_step_number == observed.step_number == 7
     with pytest.raises(OutcomeSelectionError, match="metric"):
         read_retained_metric_observations(committer, _selection(role="config"), [])
@@ -217,11 +179,10 @@ def test_empty_declared_role_is_available_without_support_metrics(
     committer: RetainedCommitter,
 ) -> None:
     _finish(committer, _case(empty=True))
-    result = assess_retained_outcomes(committer, _selection(), _assessment())
+    result = read_retained_metric_observations(committer, _selection(), [["score"]])
     assert result.population_status == "available"
     assert result.observation_count == 0
     assert result.observations == []
-    assert result.assessment_status != "pass"
 
 
 @pytest.mark.parametrize(
@@ -240,11 +201,13 @@ def test_latest_unusable_attempt_masks_history_but_exact_selection_survives(
         case,
         step_run_id="b" * 32,
         count=0 if status == "skipped" else 1,
-        admit=status not in {"pending", "cancelled"},
+        admit=status not in {"pending", "cancelled", "skipped"},
     )
-    if status == "failed":
-        current.publish_step_result(
-            admission.step_run_id, failures={0: StepUnitFailure(error="tool failed")}
+    if status == "skipped":
+        current.tracker.skip_pending(admission.step_run_id)
+    elif status == "failed":
+        publish_prepared_step(
+            current, admission, failures={0: StepUnitFailure(error="tool failed")}
         )
     elif status == "cancelled":
         for acknowledgement in (
@@ -253,7 +216,6 @@ def test_latest_unusable_attempt_masks_history_but_exact_selection_survives(
         ):
             current.tracker.record_cancellation(
                 admission.step_run_id,
-                StepStatus.PENDING,
                 CancellationAcknowledgement(acknowledgement),
             )
         current.tracker.transition(
@@ -289,26 +251,41 @@ def test_cached_population_preserves_exact_source_and_partial_state(
 ) -> None:
     case = _case()
     results, admission, receipts = prepare_scientific(committer, case, count=2)
-    committer.accept(receipts[0])
-    results.publish_step_result(
-        admission.step_run_id, failures={1: StepUnitFailure(error="failed slot")}
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(
+        results, admission, failures={1: StepUnitFailure(error="failed slot")}
     )
     current, admitted, _ = prepare_scientific(
         committer, case, step_run_id="b" * 32, count=2 if whole else 1
     )
     if whole:
-        hit = lookup_step_hit(current, admitted.step_run_id, CachePolicy.STEP_COMPLETED)
+        hit = lookup_prepared_step_hit(current, admitted, CachePolicy.STEP_COMPLETED)
         assert hit is not None
-        current.reuse(hit)
+        reuse_prepared_step(current, admitted, hit)
     else:
-        committer.journal.reuse(
-            admitted.assignments[0],
-            receipts[0],
-            verify_source=partial(
-                verify_cache_source, reader=RetainedReader(committer)
-            ),
+        attempt = admitted.assignments[0].attempt
+        unit = admitted.units[0]
+        committer.commit_reused_batch(
+            [
+                ReusedUnitCommit(
+                    unit_id=uuid4().hex,
+                    pipeline_run_id=admitted.pipeline_run_id,
+                    step_run_id=admitted.step_run_id,
+                    step_number=admitted.step_number,
+                    unit_index=0,
+                    match_key=attempt.match_key,
+                    recipe_digest=attempt.recipe_digest,
+                    software_digest=attempt.software_digest,
+                    software_cacheable=attempt.software_cacheable,
+                    source_unit_id=receipts[0].delivery.delivery_id,
+                    target_boundary=unit.boundary,
+                    assignment_id=attempt.assignment.assignment_id,
+                    input_roles=tuple(g.role for g in unit.boundary.boundary_inputs),
+                    output_roles=tuple(o.role for o in admitted.recipe.outputs),
+                )
+            ]
         )
-        current.publish_step_result(admitted.step_run_id)
+        publish_prepared_step(current, admitted)
     observed = read_retained_metric_observations(committer, _selection(), [["score"]])
     assert observed.selection.step_run_id == "b" * 32
     assert observed.selection.execution_status == (
@@ -318,31 +295,31 @@ def test_cached_population_preserves_exact_source_and_partial_state(
     assert observed.observations[0].measurements[0].value == 3
 
 
-def test_comparison_uses_one_proof_and_one_lifecycle_snapshot(
+def test_multi_selection_read_uses_one_proof_and_one_lifecycle_snapshot(
     committer: RetainedCommitter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _finish(committer, _case(score=3))
     _finish(committer, _case(score=5), "b" * 32)
-    prove = committer._control_proof
+    capture = committer.capture_snapshot
     calls = 0
 
-    def counted() -> RetainedControlProof:
+    def counted() -> StoreSnapshot:
         nonlocal calls
         calls += 1
-        return prove()
+        return capture()
 
-    monkeypatch.setattr(committer, "_control_proof", counted)
+    monkeypatch.setattr(committer, "capture_snapshot", counted)
     original = retained_outcomes._read_population
     inserted = False
 
     def insert_retry(
-        snapshot: RetainedReadSnapshot,
+        view: FixedStoreView,
         state: StepState,
         selection: ResolvedOutcomeSelection,
         projection: retained_outcomes._Projection,
     ) -> MetricObservationSet:
         nonlocal inserted
-        result = original(snapshot, state, selection, projection)
+        result = original(view, state, selection, projection)
         if not inserted:
             inserted = True
             path = uri_join(committer.delta_root, TablePath.STEPS.value)
@@ -357,12 +334,16 @@ def test_comparison_uses_one_proof_and_one_lifecycle_snapshot(
         return result
 
     monkeypatch.setattr(retained_outcomes, "_read_population", insert_retry)
-    report = compare_retained_runs(
-        committer, _selection(step_run_id="a" * 32), _selection(), _comparison()
+    baseline, candidate = retained_outcomes._read_populations(
+        committer,
+        (_selection(step_run_id="a" * 32), _selection()),
+        [["score"]],
+        metadata_keys=["case"],
     )
-    assert report.baseline.selection.step_run_id == "a" * 32
-    assert report.candidate.selection.step_run_id == "b" * 32
-    assert report.pairs[0].metrics[0].classification == "improved"
+    assert baseline.selection.step_run_id == "a" * 32
+    assert candidate.selection.step_run_id == "b" * 32
+    assert baseline.observations[0].measurements[0].value == 3
+    assert candidate.observations[0].measurements[0].value == 5
     assert calls == 1
     latest = read_retained_metric_observations(committer, _selection(), [["score"]])
     assert latest.selection.step_run_id == "c" * 32
@@ -374,12 +355,16 @@ def test_selected_content_version_is_fixed_and_next_read_detects_tampering(
     committer: RetainedCommitter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _finish(committer, _case())
-    original = retained_outcomes._step_exports
+    original = retained_outcomes._step_output_rows
     changed = False
 
     def mutate(
-        snapshot: RetainedReadSnapshot, state: StepState, *, role: str | None = None
-    ) -> Iterator[ProjectedOccurrence]:
+        view: FixedStoreView,
+        step_run_ids: list[str],
+        *,
+        role: str | None = None,
+        artifact_type: str | None = None,
+    ) -> pl.DataFrame:
         nonlocal changed
         if not changed:
             changed = True
@@ -387,18 +372,16 @@ def test_selected_content_version_is_fixed_and_next_read_detects_tampering(
             pl.read_delta(path).with_columns(
                 pl.lit(b'{"score":999}').alias("content")
             ).write_delta(path, mode="overwrite")
-        return original(snapshot, state, role=role)
+        return original(view, step_run_ids, role=role, artifact_type=artifact_type)
 
-    monkeypatch.setattr(retained_outcomes, "_step_exports", mutate)
+    monkeypatch.setattr(retained_outcomes, "_step_output_rows", mutate)
     observed = read_retained_metric_observations(committer, _selection(), [["score"]])
     assert observed.observations[0].measurements[0].value == 3
     with pytest.raises((StoreIntegrityError, ArtifactIntegrityError)):
         read_retained_metric_observations(committer, _selection(), [["score"]])
 
 
-@pytest.mark.parametrize(
-    "changed", ["terminal", "index", "metric", "missing_metric", "projection", "owner"]
-)
+@pytest.mark.parametrize("changed", ["index", "metric", "missing_metric", "projection"])
 def test_protected_selected_evidence_rejects_tampering(
     committer: RetainedCommitter, changed: str
 ) -> None:
@@ -407,28 +390,15 @@ def test_protected_selected_evidence_rejects_tampering(
         read_retained_metric_observations(committer, _selection(), []).observation_count
         == 1
     )
-    if changed == "terminal":
-        path = TablePath.STEPS.value
-        expression = (
-            pl.when(pl.col("status") == "succeeded")
-            .then(pl.lit(42.0))
-            .otherwise(pl.col("duration_seconds"))
-            .alias("duration_seconds")
-        )
-    elif changed == "index":
+    if changed == "index":
         path, expression = (
             TablePath.ARTIFACT_INDEX.value,
             pl.lit(9).cast(pl.Int32).alias("origin_step_number"),
         )
     elif changed == "projection":
         path, expression = (
-            PROJECTION_TABLES[0].table_path,
+            TablePath.PROVENANCE_OCCURRENCES.value,
             pl.lit("f" * 32).alias("artifact_id"),
-        )
-    elif changed == "owner":
-        path, expression = (
-            "artifacts/metrics",
-            pl.lit("retained_result:" + "f" * 32).alias("logical_commit_id"),
         )
     else:
         path, expression = "artifacts/metrics", pl.lit(b"changed").alias("content")
@@ -453,13 +423,11 @@ def test_curator_metric_reuse_keeps_current_membership_and_original_origin(
 ) -> None:
     case = _case() if metric else retained_case(tmp_path, kind="alias")
     results, admission, receipts = prepare_scientific(committer, case)
-    committer.accept(receipts[0])
-    results.publish_step_result(admission.step_run_id)
-    inputs = {
-        "selected": RetainedReader(committer)
-        .read(receipts[0])
-        .output("metrics" if metric else "data")
-    }
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(results, admission)
+    unit_result = RetainedReader(committer).read_unit(receipts[0].delivery.delivery_id)
+    outputs_by_role = {role.role: role.occurrences for role in unit_result.outputs}
+    inputs = {"selected": outputs_by_role["metrics" if metric else "data"]}
     merged = run_curator(committer, Merge, inputs)
     if not metric:
         with pytest.raises(OutcomeSelectionError, match="Every artifact"):
@@ -489,16 +457,16 @@ def test_curator_metric_reuse_keeps_current_membership_and_original_origin(
     assert named == observed
 
 
-def test_invalid_comparison_selection_fails_before_any_store_read(
+def test_invalid_selection_fails_before_any_store_read(
     committer: RetainedCommitter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def unexpected() -> RetainedControlProof:
+    def unexpected() -> StoreSnapshot:
         pytest.fail("invalid request must not read authority")
 
-    monkeypatch.setattr(committer, "_control_proof", unexpected)
+    monkeypatch.setattr(committer, "capture_snapshot", unexpected)
     invalid = _selection().model_copy(update={"pipeline_run_id": ""})
     with pytest.raises(OutcomeSelectionError):
-        compare_retained_runs(committer, _selection(), invalid, _comparison())
+        read_retained_metric_observations(committer, invalid, [["score"]])
 
 
 def test_selected_inline_metrics_do_not_hydrate_required_external_support(
@@ -506,14 +474,16 @@ def test_selected_inline_metrics_do_not_hydrate_required_external_support(
 ) -> None:
     case = _case(external=tmp_path / "support.bin")
     results, admission, receipts = prepare_scientific(committer, case)
-    plan = committer.accept(receipts[0])
-    results.publish_step_result(admission.step_run_id)
-    assert len(plan.carriers) == 1
-    committer.fs.rm(uri_join(committer.files_root, plan.carriers[0].relative_path))
+    marker = load_done_marker(receipts[0].done_uri)
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(results, admission)
+    assert len(marker.carriers) == 1
+    committer.fs.rm(uri_join(committer.files_root, marker.carriers[0].relative_path))
     observed = read_retained_metric_observations(committer, _selection(), [["score"]])
     assert observed.observations[0].measurements[0].value == 3
-    with pytest.raises(FileNotFoundError):
-        RetainedReader(committer).read(receipts[0])
+    unit_result = RetainedReader(committer).read_unit(receipts[0].delivery.delivery_id)
+    with pytest.raises(ArtifactIntegrityError):
+        _ = [item.artifact for item in unit_result.support]
 
 
 def test_diagnostic_attempt_is_not_an_assessable_population(

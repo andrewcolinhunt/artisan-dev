@@ -6,12 +6,17 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from artisan.storage.core.artifact_store import ArtifactStore
-    from artisan.storage.publication import PublicationExport, export_publication
+    from artisan.storage.publication import (
+        PublicationExport,
+        export_publication,
+        is_publication_export,
+    )
 
 __all__ = [
     "ArtifactStore",
     "PublicationExport",
     "export_publication",
+    "is_publication_export",
 ]
 
 
@@ -20,7 +25,7 @@ def __getattr__(name: str) -> object:
         from artisan.storage.core.artifact_store import ArtifactStore
 
         return ArtifactStore
-    if name in {"PublicationExport", "export_publication"}:
+    if name in {"PublicationExport", "export_publication", "is_publication_export"}:
         from artisan.storage import publication
 
         return getattr(publication, name)

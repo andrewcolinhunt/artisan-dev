@@ -13,13 +13,12 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from time import monotonic, sleep
-from types import SimpleNamespace
 from typing import Any, Literal, cast
 from unittest.mock import patch
 
 import pytest
 
-PreparationKind = Literal["native", "builder", "witness"]
+PreparationKind = Literal["native"]
 pytestmark = pytest.mark.skipif(
     sys.platform != "linux", reason="Native preparation requires Linux"
 )
@@ -84,7 +83,7 @@ def _read_line(process: subprocess.Popen[str]) -> str:
     return result.decode().strip()
 
 
-@pytest.mark.parametrize("kind", ["native", "builder", "witness"])
+@pytest.mark.parametrize("kind", ["native"])
 @pytest.mark.parametrize("fail_owner", [False, True])
 def test_concurrent_preparation_reuses_or_retries_owner(
     tmp_path: Path, kind: PreparationKind, fail_owner: bool
@@ -128,7 +127,7 @@ def _assert_other_target_proceeds(root: Path) -> None:
     assert (root / "other.work").exists()
 
 
-@pytest.mark.parametrize("kind", ["native", "builder", "witness"])
+@pytest.mark.parametrize("kind", ["native"])
 def test_killed_preparation_is_repaired_by_the_next(
     tmp_path: Path, kind: PreparationKind
 ) -> None:
@@ -150,9 +149,8 @@ _INSTALLERS = {
     ),
     "local packages": (
         "with preparation_lock(entry) as lock:\n"
-        "    _install_wheels(installer, installer, (), preparation_lock=lock)\n"
+        "    install_wheels(installer, (entry / 'pkg.whl',), preparation_lock=lock)\n"
     ),
-    "wheel builder": "prepare_wheel_builder(entry.parent.parent, 'linux-64')\n",
 }
 
 
@@ -160,25 +158,28 @@ _INSTALLERS = {
 def test_surviving_installer_keeps_an_interrupted_entry_locked(
     tmp_path: Path, installation: str
 ) -> None:
-    entry = tmp_path / "builders/entry"
+    entry = tmp_path / "targets/entry"
     entry.mkdir(parents=True)
-    installer = tmp_path / "bin/pixi"
-    installer.parent.mkdir()
-    installer.write_text(
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    script = (
         '#!/bin/sh\ncd "$(dirname "$0")"\ntouch started\n'
         "while [ ! -e stop ]; do sleep 0.05; done\n"
     )
-    installer.chmod(0o755)
+    for name in ("pixi", "uv"):
+        binary = bin_dir / name
+        binary.write_text(script)
+        binary.chmod(0o755)
+    installer = bin_dir / ("pixi" if installation == "dependencies" else "uv")
     program = (
         "import sys\n"
         "from pathlib import Path\n"
-        "from artisan.execution.environments._wheel_builder import (\n"
-        "    prepare_wheel_builder\n"
-        ")\n"
-        "from artisan.execution.environments.code_layer import _install_wheels\n"
+        "from artisan.execution.environments import wheels\n"
         "from artisan.execution.environments.pixi import install_locked\n"
         "from artisan.execution.environments.preparation_lock import preparation_lock\n"
-        "entry, installer = map(Path, sys.argv[1:])\n" + _INSTALLERS[installation]
+        "from artisan.execution.environments.wheels import install_wheels\n"
+        "entry, installer = map(Path, sys.argv[1:])\n"
+        "wheels.uv_executable = lambda: installer\n" + _INSTALLERS[installation]
     )
     with subprocess.Popen(
         [sys.executable, "-c", program, str(entry), str(installer)],
@@ -203,20 +204,16 @@ def _wait_for(path: Path) -> None:
 
 
 def _child(root: Path, kind: PreparationKind, role: str, fail_owner: bool) -> None:
-    from artisan.execution.environments import _wheel_builder, command_witness, native
+    del kind
+    from artisan.execution.environments import native
     from artisan.execution.environments.native_activation import NativeActivation
-    from artisan.schemas.execution.command_witness import PreparedCommandWitness
     from artisan.schemas.execution.prepared_environment import (
         PreparedNativeEnvironment,
     )
-    from artisan.schemas.execution.worker_transport import PayloadFile
     from artisan.schemas.operation_config.environment import Environment
 
     announced = False
     original_key = native._dependency_key
-    original_manifest = _wheel_builder._builder_manifest
-    original_recipe = command_witness._recipe_digest
-    original_verify = command_witness.verify_command_witness
 
     def announce() -> None:
         nonlocal announced
@@ -240,39 +237,11 @@ def _child(root: Path, kind: PreparationKind, role: str, fail_owner: bool) -> No
         announce()
         return result
 
-    def manifest(selected_platform: str) -> bytes:
-        result = original_manifest(selected_platform)
-        announce()
-        return result
-
-    def recipe(source_digest: str) -> str:
-        result = original_recipe(source_digest)
-        announce()
-        return result
-
     def install(
         path: Path, name: str, *, skip: tuple[str, ...] = (), **_: object
     ) -> None:
         (path.parent / ".pixi/envs" / name).mkdir(parents=True)
         work()
-        fail()
-
-    def lock(arguments: list[str], path: Path, **_: object) -> None:
-        assert arguments == ["lock", "--no-config"]
-        (path.parent / "pixi.lock").write_bytes(
-            (root / "source/pixi.lock").read_bytes()
-        )
-
-    def compile_witness(
-        builder: PreparedNativeEnvironment, build: Path
-    ) -> tuple[str, tuple[PayloadFile, ...]]:
-        del builder
-        (build / "witness").write_bytes(b"synthetic command helper")
-        work()
-        return "synthetic compiler", ()
-
-    def verify_witness(target: PreparedCommandWitness) -> None:
-        original_verify(target)
         fail()
 
     def capture_activation(
@@ -287,63 +256,23 @@ def _child(root: Path, kind: PreparationKind, role: str, fail_owner: bool) -> No
             pixi_version=target.pixi_version,
         )
 
-    target: PreparedNativeEnvironment | PreparedCommandWitness
     with ExitStack() as stack:
         for replacement in (
-            patch.object(native, "pixi_version"),
+            patch.object(native, "pixi_version", return_value="0.83.0"),
             patch.object(native, "native_platform", return_value="linux-64"),
             patch.object(native, "_validate_manifest"),
             patch.object(native, "install_locked", side_effect=install),
             patch.object(
                 native, "capture_native_activation", side_effect=capture_activation
             ),
+            patch.object(native, "_dependency_key", side_effect=dependency_key),
         ):
             stack.enter_context(replacement)
-        if kind == "native":
-            stack.enter_context(
-                patch.object(native, "_dependency_key", side_effect=dependency_key)
-            )
-            source = "other-source" if role == "other" else "source"
-            target = native.prepare_native_environment(
-                Environment.from_pixi(root / source / "pixi.toml"),
-                cache_root=root / "cache",
-            )
-        elif kind == "builder":
-            stack.enter_context(
-                patch.object(_wheel_builder, "_builder_manifest", side_effect=manifest)
-            )
-            stack.enter_context(
-                patch.object(_wheel_builder, "run_pixi", side_effect=lock)
-            )
-            stack.enter_context(
-                patch.object(_wheel_builder, "install_locked", side_effect=install)
-            )
-            target = _wheel_builder.prepare_wheel_builder(root / "cache", "linux-64")
-        else:
-            stack.enter_context(
-                patch.object(command_witness, "_architecture", return_value="x86_64")
-            )
-            stack.enter_context(
-                patch.object(command_witness, "_recipe_digest", side_effect=recipe)
-            )
-            stack.enter_context(
-                patch.object(
-                    command_witness,
-                    "prepare_native_environment",
-                    return_value=SimpleNamespace(digest="a" * 64),
-                )
-            )
-            stack.enter_context(
-                patch.object(command_witness, "_compile", side_effect=compile_witness)
-            )
-            stack.enter_context(
-                patch.object(
-                    command_witness,
-                    "verify_command_witness",
-                    side_effect=verify_witness,
-                )
-            )
-            target = command_witness.prepare_command_witness(root / "cache")
+        source = "other-source" if role == "other" else "source"
+        target = native.prepare_native_environment(
+            Environment.from_pixi(root / source / "pixi.toml"),
+            cache_root=root / "cache",
+        )
     print(target.model_dump_json(), flush=True)
 
 

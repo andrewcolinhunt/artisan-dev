@@ -88,7 +88,6 @@ class ArtifactValidationError(ArtisanError):
             code=ErrorCode.ARTIFACT_VALIDATION_FAILED,
             error_type="validation",
             message=message,
-            recovery_hint="REPORT_TO_USER",
             **fields,
         )
 
@@ -105,7 +104,6 @@ class LineageCompletenessError(ArtisanError):
             code=ErrorCode.LINEAGE_INCOMPLETE,
             error_type="validation",
             message=message,
-            recovery_hint="REPORT_TO_USER",
             **fields,
         )
 
@@ -125,7 +123,6 @@ class LineageIntegrityError(ArtisanError):
             code=ErrorCode.LINEAGE_INTEGRITY_FAILED,
             error_type="validation",
             message=message,
-            recovery_hint="REPORT_TO_USER",
             **fields,
         )
 
@@ -144,6 +141,5 @@ class PassthroughValidationError(ArtisanError):
             code=ErrorCode.PASSTHROUGH_VALIDATION_FAILED,
             error_type="validation",
             message=message,
-            recovery_hint="REPORT_TO_USER",
             **fields,
         )

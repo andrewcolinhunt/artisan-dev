@@ -312,30 +312,6 @@ class TestOpDescribe:
         assert "generate_and_score" in human_list
         assert "composite " in human_list
 
-        rc = main(["op", "describe", "generate_and_score", "--retention"])
-        assert rc == 0
-        human_retention = capsys.readouterr().out
-        assert "Retention: generate_and_score (composite)" in human_retention
-        assert "Ephemeral composite outputs (1):" in human_retention
-        assert "_artisan/diagnostics/" in human_retention
-
-        rc = main(
-            [
-                "op",
-                "describe",
-                "generate_and_score",
-                "--retention",
-                "--params",
-                '{"count": 3}',
-                "--json",
-            ]
-        )
-        assert rc == 0
-        json_retention = json.loads(capsys.readouterr().out)
-        assert json_retention["name"] == "generate_and_score"
-        assert json_retention["kind"] == "composite"
-        assert len(json_retention["ephemeral_composite_outputs"]) == 1
-
         rc = main(
             [
                 "op",
@@ -349,6 +325,7 @@ class TestOpDescribe:
         assert rc == 0
         recompiled = json.loads(capsys.readouterr().out)
         assert recompiled["composition"]["status"] == "compiled_params"
+        assert len(recompiled["composition"]["ephemeral_outputs"]) == 1
 
     def test_describe_params_errors_emit_structured_envelopes(self, capsys):
         from artisan.composites.examples import GenerateAndScore
@@ -383,7 +360,6 @@ class TestOpDescribe:
                 "op",
                 "describe",
                 "generate_and_score",
-                "--retention",
                 "--params",
                 '{"unknown_field": 1}',
                 "--json",
@@ -403,7 +379,6 @@ class TestRuns:
         assert rc == 1
         envelope = json.loads(capsys.readouterr().out)
         assert envelope["code"] == "delta_root_unset"
-        assert envelope["recovery_hint"] == "CHECK_INPUT"
 
         assert main(["runs"]) == 1
         assert capsys.readouterr().err.endswith(f"\nHint: {envelope['hint']}\n")
@@ -590,6 +565,65 @@ def test_store_repair_rejected_application_performs_no_repair(
     repair.assert_not_called()
 
 
+@pytest.mark.parametrize("vacuum", [False, True])
+def test_store_gc_forwards_vacuum_and_files_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    vacuum: bool,
+) -> None:
+    from artisan.storage.io import repair
+    from artisan.storage.io.repair import GCReport
+
+    expected = GCReport(
+        removed_provenance_rows=2,
+        removed_artifact_rows=1,
+        removed_carrier_files=3,
+        removed_temp_files=1,
+        vacuumed_tables=("artifacts/index",) if vacuum else (),
+    )
+    gc_mock = MagicMock(return_value=expected)
+    monkeypatch.setattr(repair, "gc_store", gc_mock)
+    arguments = [
+        "store",
+        "gc",
+        "--delta-root",
+        str(tmp_path / "delta"),
+        "--files-root",
+        str(tmp_path / "files"),
+        "--json",
+    ]
+    if vacuum:
+        arguments.append("--vacuum")
+    assert main(arguments) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["removed_provenance_rows"] == 2
+    assert payload["removed_artifact_rows"] == 1
+    assert payload["removed_carrier_files"] == 3
+    assert payload["removed_temp_files"] == 1
+    assert payload["vacuumed_tables"] == (["artifacts/index"] if vacuum else [])
+    kwargs = gc_mock.call_args.kwargs
+    assert kwargs["delta_root"] == str(tmp_path / "delta")
+    assert kwargs["files_root"] == str(tmp_path / "files")
+    assert kwargs["vacuum"] is vacuum
+
+
+def test_store_gc_on_empty_store_returns_zero_counts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    delta_root = tmp_path / "delta"
+    _seed_steps(delta_root, [])
+    assert main(["store", "gc", "--delta-root", str(delta_root), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == {
+        "removed_provenance_rows": 0,
+        "removed_artifact_rows": 0,
+        "removed_carrier_files": 0,
+        "removed_temp_files": 0,
+        "vacuumed_tables": [],
+    }
+
+
 @pytest.mark.parametrize(
     ("command", "expected_code", "expected_name"),
     [
@@ -658,7 +692,6 @@ def test_store_bootstrap_diagnostics_leave_one_json_response(
     payload = json.loads(output.out)
     if failure:
         assert payload["code"] == "store_not_found"
-        assert payload["recovery_hint"] == "CHECK_INPUT"
     else:
         assert [item["pipeline_run_id"] for item in payload["items"]] == [
             "bootstrap-run"
@@ -780,3 +813,137 @@ def test_op_list_and_describe_accept_load_module_and_expand_catalog(
     described = json.loads(capfd.readouterr().out)
     assert described["name"] == "cli_catalog_sample"
     assert described["source_module"] == "cli_catalog_app.sample_op"
+
+
+class TestReuse:
+    """artisan reuse."""
+
+    def test_reuse_json_and_human_output_with_step_selectors(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from artisan.schemas.execution.cache_reuse import CacheReuse
+        from artisan.visualization.reuse import ReuseExplanation
+
+        explanation = ReuseExplanation(
+            pipeline_run_id="run-2",
+            step_name="transform",
+            step_number=1,
+            step_run_id="2" * 32,
+            operation="synthetic.Op",
+            cache_reuse=CacheReuse(no_match=2),
+            compared_pipeline_run_id="run-1",
+            compared_step_run_id="1" * 32,
+            software_changed=False,
+            settings_changed=["params.scale_factor"],
+            inputs_changed=[],
+            note=None,
+        )
+        reader = MagicMock(return_value=explanation)
+        monkeypatch.setattr("artisan.visualization.reuse.explain_reuse", reader)
+
+        # --step with name
+        rc = main(
+            [
+                "reuse",
+                "run-2",
+                "--delta-root",
+                str(tmp_path),
+                "--step",
+                "transform",
+                "--json",
+            ]
+        )
+        assert rc == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["settings_changed"] == ["params.scale_factor"]
+        assert reader.call_args.kwargs["step_name"] == "transform"
+        assert reader.call_args.kwargs["step_number"] is None
+
+        # --step with digits parses as step_number
+        rc = main(
+            [
+                "reuse",
+                "run-2",
+                "--delta-root",
+                str(tmp_path),
+                "--step",
+                "1",
+                "--json",
+            ]
+        )
+        assert rc == 0
+        capsys.readouterr()
+        assert reader.call_args.kwargs["step_name"] is None
+        assert reader.call_args.kwargs["step_number"] == 1
+
+        # explicit --step-name / --step-number / --step-run-id and human output
+        rc = main(
+            [
+                "reuse",
+                "run-2",
+                "--delta-root",
+                str(tmp_path),
+                "--step-name",
+                "transform",
+                "--step-number",
+                "1",
+                "--step-run-id",
+                "2" * 32,
+            ]
+        )
+        assert rc == 0
+        human = capsys.readouterr().out
+        assert '"params.scale_factor"' in human
+        assert reader.call_args.kwargs["step_name"] == "transform"
+        assert reader.call_args.kwargs["step_number"] == 1
+        assert reader.call_args.kwargs["step_run_id"] == "2" * 32
+
+        # default (no step selector) passes None
+        rc = main(["reuse", "run-2", "--delta-root", str(tmp_path), "--json"])
+        assert rc == 0
+        capsys.readouterr()
+        assert reader.call_args.kwargs["step_name"] is None
+        assert reader.call_args.kwargs["step_number"] is None
+        assert reader.call_args.kwargs["step_run_id"] is None
+
+    def test_reuse_rejects_conflicting_step_flags(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        rc = main(
+            [
+                "reuse",
+                "run-2",
+                "--delta-root",
+                str(tmp_path),
+                "--step",
+                "transform",
+                "--step-name",
+                "other",
+                "--json",
+            ]
+        )
+        assert rc == 1
+        envelope = json.loads(capsys.readouterr().out)
+        assert envelope["code"] == "param_type_mismatch"
+
+    def test_reuse_unknown_step_emits_envelope(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _seed_steps(tmp_path, ["run-a"])
+        rc = main(
+            [
+                "reuse",
+                "run-a",
+                "--delta-root",
+                str(tmp_path),
+                "--step-name",
+                "missing",
+                "--json",
+            ]
+        )
+        assert rc == 1
+        envelope = json.loads(capsys.readouterr().out)
+        assert envelope["code"] == "outcome_selection_invalid"

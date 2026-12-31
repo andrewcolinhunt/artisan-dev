@@ -14,7 +14,7 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
-from conftest import InMemoryVolume
+from fixtures.modal_test_volume import InMemoryVolume
 from fixtures.retained_inspection import commit_inspection_attempt, inspection_store
 from fsspec.implementations.local import LocalFileSystem
 
@@ -82,6 +82,7 @@ def _seed_empty_admission(
     )
     record = AdmissionRecord(
         attempt=attempt,
+        pipeline_run_id="synthetic-pipeline",
         step_number=0,
         recipe=plan.recipe,
         boundary=boundary,
@@ -151,10 +152,10 @@ def test_invoke_unit_watcher_uploads_redacted_progress_and_survives_upload_error
             cancelled=False,
         )
 
+    exit_mock = Mock()
+    monkeypatch.setattr(unit_runtime.os, "_exit", exit_mock)
     monkeypatch.setattr(unit_runtime, "execute_call", _fake_execute_call)
-    monkeypatch.setattr(
-        unit_runtime, "try_capture_modal_task_id", lambda _r: "ta-ok123"
-    )
+    monkeypatch.setattr(unit_runtime, "try_capture_modal_task_id", lambda: "ta-ok123")
 
     request = ModalUnitCall(
         nonce=uuid4(),
@@ -165,9 +166,8 @@ def test_invoke_unit_watcher_uploads_redacted_progress_and_survives_upload_error
     raw = unit_runtime.invoke_unit(request.model_dump_json().encode())
     result = ModalUnitResult.model_validate_json(raw)
     assert result.outcome.ownership == OwnershipState.CLOSED
-    # Process lease must be released despite the first transient upload failure.
-    assert unit_runtime._lease.acquire(blocking=False)
-    unit_runtime._lease.release()
+    # Healthy warm container must not exit despite the first transient upload failure.
+    exit_mock.assert_not_called()
 
     assert "/progress/unit-0.json" in volume.files
     uploaded = json.loads(volume.files["/progress/unit-0.json"].decode("utf-8"))
@@ -176,7 +176,7 @@ def test_invoke_unit_watcher_uploads_redacted_progress_and_survives_upload_error
     assert "<redacted>" in uploaded["message"]
 
 
-def test_invoke_unit_input_cancellation_joins_watcher_and_releases_lease(
+def test_invoke_unit_input_cancellation_joins_watcher_without_exiting(
     unit_runtime: ModuleType,
     modal_call: ModalCall,
     monkeypatch: pytest.MonkeyPatch,
@@ -186,6 +186,8 @@ def test_invoke_unit_input_cancellation_joins_watcher_and_releases_lease(
 
     volume = InMemoryVolume()
     prepared_call, _ = _seed_empty_admission(volume, modal_call)
+    exit_mock = Mock()
+    monkeypatch.setattr(unit_runtime.os, "_exit", exit_mock)
 
     monkeypatch.setattr(unit_runtime, "_open_transfer_volume", lambda _vid: volume)
     monkeypatch.setattr(unit_runtime, "_PROGRESS_CHECK_INTERVAL_SECONDS", 0.02)
@@ -212,8 +214,7 @@ def test_invoke_unit_input_cancellation_joins_watcher_and_releases_lease(
     )
     with pytest.raises(_FakeInputCancellation):
         unit_runtime.invoke_unit(request.model_dump_json().encode())
-    assert unit_runtime._lease.acquire(blocking=False)
-    unit_runtime._lease.release()
+    exit_mock.assert_not_called()
 
 
 def test_modal_group_owner_emits_dispatch_receipts_and_observes_progress(
@@ -529,27 +530,31 @@ def test_inspect_modal_run_handles_expired_call_graph_honestly(
         status="running",
         committer=committer,
     )
-    from artisan.orchestration.engine.retained_step_results import RetainedStepResults
     from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
-    from artisan.schemas.enums import FailurePolicy
     from artisan.schemas.orchestration.step_lifecycle import CancellationAcknowledgement
-    from artisan.storage.io.step_result_plan import StepUnitFailure
+    from artisan.schemas.orchestration.step_result import StepResult
 
     tracker = RetainedStepTracker(committer, "run-expired")
     tracker.record_cancellation(
         step_run_id,
-        StepStatus.RUNNING,
         CancellationAcknowledgement(CancellationStatus.REQUESTED),
     )
     tracker.record_cancellation(
         step_run_id,
-        StepStatus.RUNNING,
         CancellationAcknowledgement(CancellationStatus.UNKNOWN, "cleanup timed out"),
     )
-    RetainedStepResults(tracker).publish_step_result(
+    tracker.transition(
         step_run_id,
-        failures={0: StepUnitFailure(error="cleanup timed out")},
-        failure_policy=FailurePolicy.CONTINUE,
+        StepStatus.RUNNING,
+        StepStatus.FAILED,
+        result=StepResult(
+            step_run_id=step_run_id,
+            step_number=0,
+            step_name="rfd4",
+            status=StepStatus.FAILED,
+            cancellation_status=CancellationStatus.UNKNOWN,
+            error="cleanup timed out",
+        ),
     )
     publish_ownership_resolution(
         OwnershipResolution(
@@ -590,16 +595,18 @@ def test_inspect_modal_run_handles_expired_call_graph_honestly(
     assert report.steps[0].units[0].remote_status == "EXPIRED_OR_NOT_FOUND"
 
 
-def test_mcp_run_status_never_imports_modal(tmp_path: Path) -> None:
+def test_run_status_never_imports_modal(tmp_path: Path) -> None:
     import subprocess
 
     root = tmp_path / "delta"
-    commit_inspection_attempt(root, run_id="run-mcp-local", name="op", status="running")
+    commit_inspection_attempt(
+        root, run_id="run-status-local", name="op", status="running"
+    )
     program = (
         "import sys; "
-        "from artisan.inspection.runs import status_payload; "
-        f"payload = status_payload({str(root)!r}, 'run-mcp-local'); "
-        "assert payload['pipeline_run_id'] == 'run-mcp-local'; "
+        "from artisan.orchestration import run_status; "
+        f"status = run_status({str(root)!r}, 'run-status-local'); "
+        "assert status.pipeline_run_id == 'run-status-local'; "
         "assert 'modal' not in sys.modules; "
         "assert 'artisan.modal' not in sys.modules"
     )

@@ -27,16 +27,15 @@ from artisan.execution.worker_bootstrap import PreparedProcessCall
 from artisan.schemas.execution.assignment import (
     AssignmentAttempt,
     AssignmentIdentity,
-    SealedDelivery,
+    StagedDelivery,
     SuccessfulDelivery,
 )
 from artisan.schemas.execution.prepared_environment import PreparedNativeEnvironment
 from artisan.schemas.execution.worker_transport import TRANSPORT_PACKAGES
 from artisan.schemas.orchestration.step_lifecycle import CancellationStatus
-from artisan.storage.io.retained_seal import (
-    capture_retained_delivery,
-    stage_retained_result,
-)
+from artisan.storage.core.provenance_rows import frames_to_projection
+from artisan.storage.io.retained_artifacts import verified_artifact_content
+from artisan.storage.io.retained_seal import load_done_marker, stage_retained_result
 from prepared_local_application import ApplicationMetric, TwoToolSequence
 
 
@@ -48,12 +47,14 @@ class Seal:
 
     def __call__(
         self, completion: SuccessfulDelivery, result: PlanExecution
-    ) -> SealedDelivery:
+    ) -> StagedDelivery:
         return stage_retained_result(
             self.root,
             completion,
             result.projection,
             result.retained_artifacts,
+            pipeline_run_id="probe-pipeline",
+            step_number=0,
             fs=fsspec.filesystem("file"),
         )
 
@@ -167,55 +168,71 @@ def admit(plan: CompiledPlan, software_digest: str, unit: int) -> Assignment:
 
 
 def inspect(
-    receipt: SealedDelivery,
+    receipt: StagedDelivery,
     assignment: Assignment,
     expected: int,
     *,
     selected: str = "synthetic-selected",
 ) -> dict[str, object]:
-    """Hydrate sealed selected output after its source worker and scratch exit."""
-    boundary = {
-        entry.boundary: assignment.inputs[entry.boundary.role][entry.boundary.index]
-        for entry in assignment.input_attribution
+    """Hydrate staged selected output after its source worker and scratch exit."""
+    import polars as pl
+
+    from artisan.schemas.enums import TablePath
+
+    marker = load_done_marker(receipt.done_uri)
+    unit_dir = Path(receipt.done_uri).parent
+    by_path = {table.table_path: unit_dir / table.filename for table in marker.tables}
+    projection = frames_to_projection(
+        edges_df=pl.read_parquet(by_path[TablePath.PROVENANCE_EDGES.value]),
+        occurrences_df=pl.read_parquet(by_path[TablePath.PROVENANCE_OCCURRENCES.value]),
+        context_df=pl.read_parquet(by_path[TablePath.PROVENANCE_CONTEXT.value]),
+        assignment_id=assignment.attempt.assignment.assignment_id,
+    )
+    content_tables = {
+        table.table_path: str(unit_dir / table.filename)
+        for table in marker.tables
+        if table.table_path.startswith("artifacts/")
+        and table.table_path
+        not in {TablePath.ARTIFACT_INDEX.value, TablePath.ARTIFACT_LOCATIONS.value}
     }
-    with capture_retained_delivery(
-        receipt,
-        boundary,
-        expected_recipe=assignment.plan.recipe,
-        fs=fsspec.filesystem("file"),
-    ) as captured:
-        exports = captured.projection.export_roles()
-        metric = captured.artifacts[exports["metrics"][0]]
-        values = metric.values
-        assert values["value"] == expected
-        assert values["native_selected"] == selected
-        assert values["native_literal"] == "a literal $value with spaces"
-        assert (
-            values["preprocess_pid"]
-            == values["worker_pid"]
-            == values["postprocess_pid"]
-        )
-        assert [tool["packaging"] for tool in values["tools"]] == ["24.2", "25.0"]
-        assert [tool["activation"] for tool in values["tools"]] == ["a", "b"]
-        assert len({tool["python"] for tool in values["tools"]}) == 2
-        for tool in values["tools"]:
-            assert tool["pythonpath"] is None
-            assert tool["loader"] is None
-            assert tool["literal"] == "a literal $value with spaces"
-            assert tool["selected"] == selected
-            assert not Path(tool["scratch"]).exists()
-        file = captured.artifacts[exports["files"][0]]
-        assert json.loads(file.read_content())["value"] == expected
-        assert len(captured.projection.associations) == 1
-        assert captured.projection.associations[0].source == exports["files"][0]
-        assert captured.projection.associations[0].target == exports["metrics"][0]
-        return {
-            "value": expected,
-            "worker_python": values["worker_python"],
-            "worker_pid": values["worker_pid"],
-            "tools": values["tools"],
-            "delivery_id": receipt.delivery.delivery_id,
-        }
+    artifacts_by_id = verified_artifact_content(
+        content_tables,
+        {c.filename: str(unit_dir / c.filename) for c in marker.carriers},
+        {b.artifact_id: b.filename for b in marker.external_bindings},
+    )
+    by_addr = {
+        occ.address: artifacts_by_id[occ.artifact_id]
+        for occ in projection.occurrences
+        if occ.artifact_id in artifacts_by_id
+    }
+    exports = projection.export_roles()
+    metric = by_addr[exports["metrics"][0]]
+    values = metric.values
+    assert values["value"] == expected
+    assert values["native_selected"] == selected
+    assert values["native_literal"] == "a literal $value with spaces"
+    assert values["preprocess_pid"] == values["worker_pid"] == values["postprocess_pid"]
+    assert [tool["packaging"] for tool in values["tools"]] == ["24.2", "25.0"]
+    assert [tool["activation"] for tool in values["tools"]] == ["a", "b"]
+    assert len({tool["python"] for tool in values["tools"]}) == 2
+    for tool in values["tools"]:
+        assert tool["pythonpath"] is None
+        assert tool["loader"] is None
+        assert tool["literal"] == "a literal $value with spaces"
+        assert tool["selected"] == selected
+        assert not Path(tool["scratch"]).exists()
+    file = by_addr[exports["files"][0]]
+    assert json.loads(file.read_content())["value"] == expected
+    assert len(projection.associations) == 1
+    assert projection.associations[0].source == exports["files"][0]
+    assert projection.associations[0].target == exports["metrics"][0]
+    return {
+        "value": expected,
+        "worker_python": values["worker_python"],
+        "worker_pid": values["worker_pid"],
+        "tools": values["tools"],
+        "delivery_id": receipt.delivery.delivery_id,
+    }
 
 
 def assert_dead(pid: int) -> None:
@@ -312,7 +329,7 @@ def run(args: argparse.Namespace) -> dict[str, object]:
         assert_dead(pid)
     sibling_receipt = sibling.result(timeout=120)
     evidence.append(inspect(sibling_receipt, sibling_assignment, 16))
-    assert len(list((args.work / "sealed").glob("*/retained-result.json"))) == 4
+    assert len(list((args.work / "sealed").rglob("done.json"))) == 4
     assert not list((args.work / "workers").iterdir())
     from prepared_local_application.packing import run_packing
 

@@ -2,17 +2,16 @@
   "status": "Preparation manifest; execute only after final source, wheel and profile freeze and launch authorization.",
   "substitution": "Substitute complete argv elements, without shell evaluation. All paths are absolute. Unresolved placeholders reject execution.",
   "variables": {
-    "PIXI": "Absolute path to the verified Pixi 0.83.0 executable.",
-    "CHECKOUT": "Assigned build checkout with its own locked dev environment; used only to prepare the task-owned pinned builder.",
+    "PIXI": "Absolute path to the verified Pixi executable.",
+    "UV": "Absolute path to the uv executable used to build PEP 517 wheels.",
+    "CHECKOUT": "Assigned build checkout with its own locked dev environment.",
     "OWNED": "Fresh /dev/shm/artisan-modal-final-<unique> owned by the current user; no symlink, maximum6GiB.",
     "CORE_SOURCE": "Exact frozen core source snapshot under OWNED/source/core; exclude all installed environments.",
     "APPLICATION_SOURCE": "Exact frozen qualification/application snapshot under OWNED/source/application.",
     "PROFILE": "OWNED/profile; canonical pixi.toml, pixi.lock and ordinary wheels/ files.",
     "HARNESS": "OWNED/harness; exact hashed qualification .py files, including final_apps.py/final_launch.py.",
     "PYTHON": "PROFILE/.pixi/envs/controller/bin/python; own ordinary installed Artisan, application and Modal SDK.",
-    "INPUTS": "OWNED/launch-inputs.json; frozen LaunchInputs descriptor generated after installation.",
-    "BUILDER_PYTHON": "Verified interpreter from the freshly prepared task-owned core Hatchling builder binding.",
-    "BACKEND_SCRIPT": "CORE_SOURCE/src/artisan/execution/environments/_hatch_backend.py; frozen existing backend bridge."
+    "INPUTS": "OWNED/launch-inputs.json; frozen LaunchInputs descriptor generated after installation."
   },
   "environment": {
     "PYTHONDONTWRITEBYTECODE": "1",
@@ -20,8 +19,7 @@
     "XDG_CACHE_HOME": "${OWNED}/cache/xdg",
     "PIXI_CACHE_DIR": "${OWNED}/cache/pixi",
     "UV_CACHE_DIR": "${OWNED}/cache/uv",
-    "PIP_CACHE_DIR": "${OWNED}/cache/pip",
-    "MODAL_IMAGE_BUILDER_VERSION": "2025.06"
+    "PIP_CACHE_DIR": "${OWNED}/cache/pip"
   },
   "environment_rules": [
     "Keep credentials live in existing selected SDK configuration; do not copy home, print environment or put credential values in this manifest.",
@@ -31,45 +29,27 @@
   ],
   "preparation": [
     {
-      "id": "builder-prepare",
-      "timeout_seconds": 300,
-      "argv": [
-        "${PIXI}",
-        "run",
-        "--locked",
-        "--manifest-path",
-        "${CHECKOUT}/pyproject.toml",
-        "-e",
-        "dev",
-        "python",
-        "-c",
-        "import sys; from pathlib import Path; from artisan.execution.environments._wheel_builder import prepare_wheel_builder; from artisan.execution.environments.pixi import native_platform; target = prepare_wheel_builder(Path(sys.argv[1]), native_platform()); Path(sys.argv[2]).write_text(target.model_dump_json(indent=2) + \"\\n\")",
-        "${OWNED}/cache",
-        "${OWNED}/builder.json"
-      ]
-    },
-    {
       "id": "core-wheel",
       "timeout_seconds": 120,
       "argv": [
-        "${BUILDER_PYTHON}",
-        "${BACKEND_SCRIPT}",
+        "${UV}",
         "build",
-        "${CORE_SOURCE}",
-        "--output",
-        "${PROFILE}/wheels"
+        "--wheel",
+        "--out-dir",
+        "${PROFILE}/wheels",
+        "${CORE_SOURCE}"
       ]
     },
     {
       "id": "application-wheel",
       "timeout_seconds": 120,
       "argv": [
-        "${BUILDER_PYTHON}",
-        "${BACKEND_SCRIPT}",
+        "${UV}",
         "build",
-        "${APPLICATION_SOURCE}",
-        "--output",
-        "${PROFILE}/wheels"
+        "--wheel",
+        "--out-dir",
+        "${PROFILE}/wheels",
+        "${APPLICATION_SOURCE}"
       ]
     },
     {
@@ -92,8 +72,7 @@
     }
   ],
   "freeze_gate": [
-    "Record the fresh builder canonical manifest/lock, verified prefix inventory, Hatchling1.31.0 RECORD/payload and exact existing backend bridge SHA256; never install Hatchling into the assigned prefix or borrow another builder environment.",
-    "Review exact source diffs/inventories, both ordinary wheel hashes, canonical manifest/lock, pinned builder/base/Pixi, controller executable/import paths, and every installed Artisan, application and Modal SDK RECORD payload file.",
+    "Review exact source diffs/inventories, both ordinary wheel hashes, canonical manifest/lock, base/Pixi, controller executable/import paths, and every installed Artisan, application and Modal SDK RECORD payload file.",
     "Populate LaunchInputs files with all those local files plus the unchanged qualification harness; wheel paths must remain inside the canonical profile root.",
     "Verify the exact source hash mapping before and after every individual phase. Preserve earlier receipts and prefixes; never update a measured image in place.",
     "Use the installed controller interpreter directly for launch, so runtime cannot solve or install. Canonical worker startup/tool activation still uses the pinned Pixi run contract."

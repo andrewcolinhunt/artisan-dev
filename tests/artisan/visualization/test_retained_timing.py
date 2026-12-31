@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from functools import partial
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import polars as pl
 import pytest
-from fixtures.candidate_outputs import external_case, prepare_scientific
+from fixtures.candidate_outputs import (
+    external_case,
+    lookup_prepared_step_hit,
+    prepare_scientific,
+    publish_prepared_step,
+    reuse_prepared_step,
+)
 from fixtures.pipeline_store import pipeline_store
-from fixtures.retained_readers import lookup_step_hit
+from fixtures.retained_acceptance import commit_receipt
 from fixtures.retained_results import retained_case
 
 from artisan.errors import StoreIntegrityError
@@ -19,24 +25,21 @@ from artisan.execution.recording.delivery_diagnostics import (
     _path,
     publish_delivery_diagnostics,
 )
-from artisan.inspection.timings import run_timings_payload
 from artisan.operations.curator import Merge
 from artisan.operations.examples import DataGenerator, DataTransformer
 from artisan.orchestration import PipelineManager
+from artisan.orchestration.engine.retained_step_results import StepUnitFailure
 from artisan.schemas.enums import CachePolicy, FailurePolicy, TablePath
-from artisan.schemas.execution.assignment import SealedDelivery
+from artisan.schemas.execution.assignment import StagedDelivery
 from artisan.schemas.execution.command_record import CommandRecording
 from artisan.schemas.execution.delivery_diagnostics import (
     DeliveryDiagnostics,
     InvocationDiagnostic,
 )
 from artisan.schemas.execution.storage_config import StorageConfig
-from artisan.storage.cache.retained_reuse import verify_cache_source
-from artisan.storage.core.retained_reader import RetainedReader
-from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.retained_read import RetainedControlProof
+from artisan.schemas.execution.store_snapshot import StoreSnapshot
+from artisan.storage.io.retained_commit import RetainedCommitter, ReusedUnitCommit
 from artisan.storage.io.retained_store import create_retained_store
-from artisan.storage.io.step_result_plan import StepUnitFailure
 from artisan.utils.hashing import canonical_json_bytes
 from artisan.utils.path import uri_join
 from artisan.visualization import retained_timing
@@ -55,10 +58,10 @@ def committer(tmp_path: Path) -> RetainedCommitter:
     )
 
 
-def _accepted(committer: RetainedCommitter, scratch: Path) -> SealedDelivery:
+def _accepted(committer: RetainedCommitter, scratch: Path) -> StagedDelivery:
     results, admission, receipts = prepare_scientific(committer, external_case(scratch))
-    committer.accept(receipts[0])
-    results.publish_step_result(admission.step_run_id)
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(results, admission)
     return receipts[0]
 
 
@@ -110,7 +113,7 @@ def _invocation(identity: str) -> InvocationDiagnostic:
 
 
 def _diagnostic(
-    receipt: SealedDelivery,
+    receipt: StagedDelivery,
     *,
     groups: tuple[InvocationDiagnostic, ...] = (),
     omitted: int = 0,
@@ -118,7 +121,6 @@ def _diagnostic(
     return DeliveryDiagnostics(
         timestamp_start=datetime(2024, 1, 1, tzinfo=UTC),
         delivery=receipt.delivery,
-        seal_digest=receipt.seal_digest,
         outcome="success",
         cleanup="closed",
         duration_seconds=0.75,
@@ -156,22 +158,6 @@ def test_absent_and_observed_empty_timings_keep_outer_identity_and_nullable_valu
     assert present.command_timings(7)["coverage_status"].to_list() == ["complete"]
     assert present.command_timings(7)["omitted_invocations"].to_list() == [0]
     assert present.data["steps"][0]["executions"][0]["invocations"] == []
-
-
-def _inspected_stats(
-    committer: RetainedCommitter, timings: PipelineTimings
-) -> list[dict[str, Any]]:
-    """Read the same phases through the inspection view."""
-    payload = run_timings_payload(
-        committer.delta_root,
-        pipeline_run_id=timings.data["pipeline_run_id"],
-        view="execution_stats",
-        files_root=committer.files_root,
-    )
-    return [
-        {name: row[name] for name in ("step_number", *_STATS)}
-        for row in payload["items"]
-    ]
 
 
 def _stats(timings: PipelineTimings) -> list[dict[str, Any]]:
@@ -213,7 +199,6 @@ def test_a_stored_creator_and_curator_have_phases_stats_and_bars(
     phases = {"setup", "preprocess", "execute", "postprocess"}
     assert phases <= set(creator.columns)
     assert phases & set(curator.columns) == {"execute"}
-    assert _stats(timings) == _inspected_stats(store, timings)
     assert {row["step_number"] for row in _stats(timings)} == {0, 1, 2}
     assert timings.command_timings(2)["entry_type"].to_list() == ["empty_recording"]
 
@@ -232,13 +217,12 @@ def test_plot_marks_a_step_whose_executions_miss_a_phase(
         committer, retained_case(tmp_path, kind="alias"), count=2
     )
     for receipt in receipts:
-        committer.accept(receipt)
-    results.publish_step_result(admission.step_run_id)
+        commit_receipt(committer, receipt)
+    publish_prepared_step(results, admission)
     _publish(committer, _diagnostic(receipts[0], groups=(_invocation("only"),)))
     timings = read_retained_timings(committer)
     (row,) = _stats(timings)
     assert (row["observed_count"], row["total_count"]) == (1, 2)
-    assert [row] == _inspected_stats(committer, timings)
     axes = timings.plot_execution_stats().axes[0]
     assert [text.get_text() for text in axes.texts] == ["Timing unavailable"]
 
@@ -253,9 +237,11 @@ def test_phases_sum_nested_invocations_that_keep_their_groups_and_commands(
             receipt, groups=(_invocation("second"), _invocation("first")), omitted=1
         ),
     )
-    with committer._read_snapshot() as read:
-        plan = read.verified_plan(receipt)
-    committer.fs.rm(uri_join(committer.files_root, plan.carriers[0].relative_path))
+    carriers = [
+        path for path in Path(committer.files_root).rglob("*") if path.is_file()
+    ]
+    assert len(carriers) == 1
+    carriers[0].unlink()
     result = read_retained_timings(committer)
     frame = result.execution_timings(7)
     assert frame.height == 1
@@ -284,34 +270,48 @@ def test_cache_selection_never_adds_historical_worker_duration(
 ) -> None:
     case = retained_case(tmp_path, kind="alias")
     results, admission, receipts = prepare_scientific(committer, case, count=2)
-    committer.accept(receipts[0])
-    results.publish_step_result(
-        admission.step_run_id, failures={1: StepUnitFailure(error="failed sibling")}
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(
+        results, admission, failures={1: StepUnitFailure(error="failed sibling")}
     )
     _publish(committer, _diagnostic(receipts[0], groups=(_invocation("only"),)))
     first = read_retained_timings(committer)
     assert first.execution_timings(7)["execute"].to_list() == [0.2]
-    assert _stats(first) == _inspected_stats(committer, first)
     current, admitted, _ = prepare_scientific(
         committer, case, step_run_id="b" * 32, count=2 if whole else 1
     )
     if whole:
-        hit = lookup_step_hit(current, admitted.step_run_id, CachePolicy.STEP_COMPLETED)
+        hit = lookup_prepared_step_hit(current, admitted, CachePolicy.STEP_COMPLETED)
         assert hit is not None
-        current.reuse(hit)
+        reuse_prepared_step(current, admitted, hit)
     else:
-        committer.journal.reuse(
-            admitted.assignments[0],
-            receipts[0],
-            verify_source=partial(
-                verify_cache_source, reader=RetainedReader(committer)
-            ),
+        attempt = admitted.assignments[0].attempt
+        unit = admitted.units[0]
+        committer.commit_reused_batch(
+            [
+                ReusedUnitCommit(
+                    unit_id=uuid4().hex,
+                    pipeline_run_id=admitted.pipeline_run_id,
+                    step_run_id=admitted.step_run_id,
+                    step_number=admitted.step_number,
+                    unit_index=0,
+                    match_key=attempt.match_key,
+                    recipe_digest=attempt.recipe_digest,
+                    software_digest=attempt.software_digest,
+                    software_cacheable=attempt.software_cacheable,
+                    source_unit_id=receipts[0].delivery.delivery_id,
+                    target_boundary=unit.boundary,
+                    assignment_id=attempt.assignment.assignment_id,
+                    input_roles=tuple(g.role for g in unit.boundary.boundary_inputs),
+                    output_roles=tuple(o.role for o in admitted.recipe.outputs),
+                )
+            ]
         )
-        current.publish_step_result(admitted.step_run_id)
+        publish_prepared_step(current, admitted)
     timing = read_retained_timings(committer)
     assert timing.execution_timings(7).is_empty()
     assert timing.command_timings(7).is_empty()
-    assert _stats(timing) == _inspected_stats(committer, timing) == []
+    assert _stats(timing) == []
 
 
 def test_pending_retry_masks_timing_without_reading_older_diagnostics(
@@ -337,11 +337,11 @@ def test_failed_outer_step_excludes_its_successful_unit_observation(
         count=2,
         failure_policy=FailurePolicy.FAIL_FAST,
     )
-    committer.accept(receipts[0])
-    results.publish_step_result(
-        admission.step_run_id,
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(
+        results,
+        admission,
         failures={1: StepUnitFailure(error="failed sibling")},
-        failure_policy=FailurePolicy.FAIL_FAST,
     )
     _publish(committer, _diagnostic(receipts[0]))
 
@@ -353,15 +353,15 @@ def test_timing_lifecycle_and_sources_use_one_proof_and_next_call_is_fresh(
     committer: RetainedCommitter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     receipt = _accepted(committer, tmp_path)
-    prove = committer._control_proof
+    capture = committer.capture_snapshot
     calls = 0
 
-    def counted() -> RetainedControlProof:
+    def counted() -> StoreSnapshot:
         nonlocal calls
         calls += 1
-        return prove()
+        return capture()
 
-    monkeypatch.setattr(committer, "_control_proof", counted)
+    monkeypatch.setattr(committer, "capture_snapshot", counted)
     observations = retained_timing._observations
     appended = False
 
@@ -395,16 +395,14 @@ def test_timing_lifecycle_and_sources_use_one_proof_and_next_call_is_fresh(
     assert calls == 2
 
 
-@pytest.mark.parametrize("tamper", ["seal", "owner", "malformed"])
+@pytest.mark.parametrize("tamper", ["owner", "malformed"])
 def test_present_diagnostics_must_match_exact_source(
     committer: RetainedCommitter, tmp_path: Path, tamper: str
 ) -> None:
     receipt = _accepted(committer, tmp_path)
     diagnostic = _diagnostic(receipt)
     _publish(committer, diagnostic)
-    if tamper == "seal":
-        diagnostic = diagnostic.model_copy(update={"seal_digest": "f" * 32})
-    elif tamper == "owner":
+    if tamper == "owner":
         diagnostic = diagnostic.model_copy(
             update={
                 "delivery": diagnostic.delivery.model_copy(

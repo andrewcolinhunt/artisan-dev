@@ -1,4 +1,4 @@
-"""Integration tests for adopting verified sealed results after a controller crash."""
+"""Integration tests for adopting staged unit results after a controller crash."""
 
 from __future__ import annotations
 
@@ -60,11 +60,11 @@ from artisan.orchestration.runners.assignment import (
     AssignmentHandle,
     AssignmentSoftware,
 )
-from artisan.schemas.enums import CachePolicy, FailurePolicy
+from artisan.schemas.enums import CachePolicy, FailurePolicy, TablePath
 from artisan.schemas.execution.assignment import (
     AssignmentAttempt,
     DeliveryIdentity,
-    SealedDelivery,
+    StagedDelivery,
 )
 from artisan.schemas.execution.batch_strategy import BatchStrategy
 from artisan.schemas.execution.worker_ownership import OwnershipState
@@ -75,18 +75,17 @@ from artisan.schemas.orchestration.step_lifecycle import (
 )
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.storage.core.execution_source import (
-    FailedScientificExecutionSource,
+    UnitExecutionSource,
     read_execution_source,
 )
 from artisan.storage.io.repair import repair_store
-from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.retained_seal import RETAINED_SEAL_FILENAME
+from artisan.storage.io.retained_commit import FailedUnitCommit, RetainedCommitter
+from artisan.storage.io.retained_seal import DONE_FILENAME, unit_staging_directory
 from artisan.storage.io.retained_store import open_configured_store
 from artisan.visualization import (
     inspect_failures,
     read_history,
 )
-from artisan.visualization.inspect import diagnose_run
 
 from .conftest import create_native_pipeline
 
@@ -113,7 +112,7 @@ def _resume(
     )
 
 
-def _repair_clean(root: Path, *, allow_unplanned: bool = False) -> None:
+def _repair_clean(root: Path) -> None:
     report = repair_store(
         delta_root=str(root / "delta"),
         staging_root=str(root / "staging"),
@@ -121,13 +120,7 @@ def _repair_clean(root: Path, *, allow_unplanned: bool = False) -> None:
         apply=False,
     )
     assert not report.blocking, report.blocking_items
-    unexpected = [
-        (item.evidence_id, item.classification, item.detail)
-        for item in report.items
-        if item.classification not in {"complete", "abandoned"}
-        and not (allow_unplanned and item.classification == "unplanned")
-    ]
-    assert not unexpected, unexpected
+    assert not report.items, report.items
 
 
 def _abandon(
@@ -154,7 +147,7 @@ class _ScriptedHandle(AssignmentHandle):
     def __init__(
         self,
         attempt: AssignmentAttempt,
-        future: Future[SealedDelivery],
+        future: Future[StagedDelivery],
         *,
         closed: bool = True,
     ) -> None:
@@ -169,7 +162,7 @@ class _ScriptedHandle(AssignmentHandle):
     def done(self) -> bool:
         return self._future.done()
 
-    def result(self, timeout: float | None = None) -> SealedDelivery:
+    def result(self, timeout: float | None = None) -> StagedDelivery:
         return self._future.result(timeout=timeout)
 
     def cancel(self) -> CancellationAcknowledgement:
@@ -196,7 +189,7 @@ class _ScriptedUnitRunner(NativePipelineRunner):
         super().__init__()
         self.outcomes = outcomes
         self.on_before_accept = on_before_accept
-        self.sealed: dict[int, SealedDelivery] = {}
+        self.sealed: dict[int, StagedDelivery] = {}
         self.failed_deliveries: dict[int, DeliveryIdentity] = {}
 
     def launch(
@@ -216,17 +209,11 @@ class _ScriptedUnitRunner(NativePipelineRunner):
                 )
                 receipt = real_handle.result(timeout=30)
                 self.sealed[idx] = receipt
-                if mode == "seal_only":
-                    fut: Future[SealedDelivery] = Future()
-                    handles.append(
-                        _ScriptedHandle(assignment.attempt, fut, closed=False)
-                    )
-                else:
-                    handles.append(real_handle)
+                handles.append(real_handle)
             elif mode == "raise":
                 delivery = DeliveryIdentity.new(assignment.attempt)
                 self.failed_deliveries[idx] = delivery
-                fut = Future()
+                fut: Future[StagedDelivery] = Future()
                 fut.set_exception(
                     AssignmentExecutionError(
                         f"unit {idx} authored failure",
@@ -286,49 +273,66 @@ def _kill_after_step_loop(
     """Run a scripted DataTransformer step and abort controller at the chosen point."""
     gen_out = pipeline.get_step(0).output("datasets")
     run_id = pipeline.config.pipeline_run_id
-    step_run_id_box: list[str] = []
+    seal_only_indices = {
+        idx for idx, mode in runner.outcomes.items() if mode == "seal_only"
+    }
+    has_unsealed = any(mode == "unsealed" for mode in runner.outcomes.values())
 
     orig_publish = RetainedStepResults.publish_step_result
-    orig_accept_group = RetainedCommitter.accept_group
-    accept_calls = 0
+    orig_commit_staged = UnitStep._commit_staged_batch
+    orig_dispatch = UnitStep._dispatch_and_collect
+    orig_collect = UnitStep._collect_finished_unit
+    orig_sleep = time.sleep
+    captured_failures: dict[int, Any] | None = None
 
     def abort_publish(
         self: RetainedStepResults, step_run_id: str, **kwargs: Any
     ) -> Any:
-        step_run_id_box.append(step_run_id)
-        if kill_at == "before_publish":
+        if kill_at in {"before_publish", "mid_dispatch"}:
             msg = "controller died before publish"
             raise _SimulatedCrashError(msg)
         return orig_publish(self, step_run_id, **kwargs)
 
-    def abort_accept(self: RetainedCommitter, receipts: Any, **kwargs: Any) -> Any:
-        nonlocal accept_calls
-        accept_calls += 1
-        if kill_at == "before_second_accept" and accept_calls == 2:
-            msg = "controller died before second accept"
-            raise _SimulatedCrashError(msg)
-        if kill_at == "before_first_accept":
-            msg = "controller died before first accept"
-            raise _SimulatedCrashError(msg)
-        return orig_accept_group(self, receipts, **kwargs)
+    def skip_seal_only_commits(
+        self: UnitStep,
+        batch: Sequence[Any],
+        failures: dict[int, Any],
+        unit_metadata: dict[str, Any],
+    ) -> None:
+        kept = [
+            item for item in batch if item[1].marker.unit_index not in seal_only_indices
+        ]
+        if kept:
+            orig_commit_staged(self, kept, failures, unit_metadata)
 
-    # Also stop dispatch loop once all non-running units are observed when some are seal_only/unsealed.
-    orig_sleep = time.sleep
-    unsealed_or_sealed = {
-        idx
-        for idx, mode in runner.outcomes.items()
-        if mode in {"seal_only", "unsealed"}
-    }
+    def capture_collect(
+        self: UnitStep,
+        handle: Any,
+        running: Any,
+        failures: dict[int, Any],
+        **kwargs: Any,
+    ) -> Any:
+        nonlocal captured_failures
+        captured_failures = failures
+        return orig_collect(self, handle, running, failures, **kwargs)
+
+    def dispatch_and_flush_failures(
+        self: UnitStep, assignments: Any, software: Any
+    ) -> Any:
+        try:
+            return orig_dispatch(self, assignments, software)
+        except _SimulatedCrashError:
+            if captured_failures:
+                self._persist_unsettled_failures(
+                    self._terminal_failures(captured_failures), None
+                )
+            raise
 
     def crash_on_wait(seconds: float) -> None:
         if (
             kill_at == "mid_dispatch"
-            and unsealed_or_sealed
-            and all(
-                idx in runner.sealed
-                for idx, mode in runner.outcomes.items()
-                if mode == "seal_only"
-            )
+            and has_unsealed
+            and all(idx in runner.sealed for idx in seal_only_indices)
         ):
             msg = "controller died mid-dispatch"
             raise _SimulatedCrashError(msg)
@@ -336,8 +340,10 @@ def _kill_after_step_loop(
 
     with monkeypatch.context() as patch:
         patch.setattr(RetainedStepResults, "publish_step_result", abort_publish)
-        patch.setattr(RetainedCommitter, "accept_group", abort_accept)
-        if kill_at == "mid_dispatch":
+        patch.setattr(UnitStep, "_commit_staged_batch", skip_seal_only_commits)
+        patch.setattr(UnitStep, "_collect_finished_unit", capture_collect)
+        patch.setattr(UnitStep, "_dispatch_and_collect", dispatch_and_flush_failures)
+        if kill_at == "mid_dispatch" and has_unsealed:
             patch.setattr(time, "sleep", crash_on_wait)
         future = pipeline.submit(
             DataTransformer,
@@ -385,20 +391,20 @@ def test_mixed_states_resume_adopts_sealed_and_names_only_unsealed(
     assert "artisan store abandon-step" in msg
     assert "--confirm-terminated" in msg
 
-    # Unit 2's adopted seal stayed accepted in the journal!
+    # Unit 2's adopted done.json stayed committed in orchestration/units.
     with closing(open_configured_store(str(tmp_path / "delta"))) as check:
-        journal_states = check.journal.all_states()
-        by_unit = {
-            s.attempt.assignment.unit_index: s
-            for s in journal_states
-            if s.attempt.assignment.step_run_id == step_run_id
-        }
-        assert by_unit[0].winner is not None
-        assert by_unit[1].cancelled
-        assert by_unit[1].failed_delivery == runner.failed_deliveries[1]
-        assert by_unit[2].winner is not None
-        assert by_unit[3].winner is None
-        assert not by_unit[3].cancelled
+        unit_rows = (
+            check.scan_table(TablePath.UNITS)
+            .filter(pl.col("step_run_id") == step_run_id)
+            .collect()
+            .to_dicts()
+        )
+        by_unit = {int(row["unit_index"]): row for row in unit_rows}
+        assert by_unit[0]["status"] == "completed"
+        assert by_unit[1]["status"] == "failed"
+        assert by_unit[1]["unit_id"] == runner.failed_deliveries[1].delivery_id
+        assert by_unit[2]["status"] == "completed"
+        assert 3 not in by_unit
 
     # Abandoning fences only unit 3, preserves unit 0 & 2 and unit 1's pre-crash reason!
     abandoned = _abandon(tmp_path, step_run_id)
@@ -418,10 +424,11 @@ def test_mixed_states_resume_adopts_sealed_and_names_only_unsealed(
     assert "unit 1 authored failure" in exec_rows[0]["error"]
     assert len(unit_rows) == 1
     assert unit_rows[0]["units"] == "3"
-    assert "Abandoned by operator" in unit_rows[0]["error"]
+    assert "abandoned by operator" in unit_rows[0]["error"].lower()
     with closing(open_configured_store(str(tmp_path / "delta"))) as check:
         src = read_execution_source(check, runner.failed_deliveries[1].delivery_id)
-        assert isinstance(src, FailedScientificExecutionSource)
+        assert isinstance(src, UnitExecutionSource)
+        assert src.is_failed
 
     # Resume now succeeds cleanly!
     with _resume(tmp_path, run_id, default_step_runner=pipeline.runner) as resumed:
@@ -452,19 +459,12 @@ def test_all_settled_with_sealed_units_matches_uninterrupted_status_and_reasons(
     runner = _ScriptedUnitRunner(
         outcomes={0: "succeed", 1: "raise", 2: "seal_only"},
     )
-    if policy is FailurePolicy.FAIL_FAST:
-
-        def crash_before_cancel_live(self: UnitStep, **_kwargs: Any) -> Any:
-            msg = "died before fail_fast _cancel_live"
-            raise _SimulatedCrashError(msg)
-
-        monkeypatch.setattr(UnitStep, "_cancel_live", crash_before_cancel_live)
     run_id, step_run_id = _kill_after_step_loop(
         pipeline,
         runner,
         failure_policy=policy,
         max_workers=3,
-        kill_at="mid_dispatch",
+        kill_at="before_publish",
         monkeypatch=monkeypatch,
     )
 
@@ -498,12 +498,10 @@ def test_all_settled_with_sealed_units_matches_uninterrupted_status_and_reasons(
     failures = inspect_failures(str(tmp_path / "delta"), pipeline_run_id=run_id)
     assert failures.height == 1
     assert "unit 1 authored failure" in failures["error"][0]
-    diag_report = diagnose_run(str(tmp_path / "delta"), run_id)
-    assert len(diag_report.failed_steps) == 1
-    assert "unit 1 authored failure" in diag_report.failed_steps[0]["error"]
     with closing(open_configured_store(str(tmp_path / "delta"))) as check:
         src = read_execution_source(check, runner.failed_deliveries[1].delivery_id)
-        assert isinstance(src, FailedScientificExecutionSource)
+        assert isinstance(src, UnitExecutionSource)
+        assert src.is_failed
     _repair_clean(tmp_path)
 
 
@@ -601,35 +599,37 @@ def test_one_or_two_worker_crashes_under_continue_with_settled_sibling_publishes
     _repair_clean(tmp_path)
 
 
-def test_crash_between_fence_unclaimed_and_cancellation_requested_does_not_adopt(
+def test_crash_after_cancellation_requested_does_not_adopt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run_id, pipeline = _seed_datasets(tmp_path, count=2)
-    runner = _ScriptedUnitRunner(outcomes={0: "succeed", 1: "succeed"})
+    runner = _ScriptedUnitRunner(outcomes={0: "seal_only", 1: "seal_only"})
 
-    orig_fence = UnitStep._fence_unclaimed
-
-    def crash_after_fence(self: UnitStep, receipts: Any, failures: Any) -> Any:
-        orig_fence(self, receipts, failures)
-        msg = "died between _fence_unclaimed and REQUESTED"
+    def record_cancel_and_crash(
+        self: RetainedStepResults, step_run_id: str, **kwargs: Any
+    ) -> Any:
+        del kwargs
+        self.record_cancellation(
+            step_run_id, CancellationAcknowledgement(CancellationStatus.REQUESTED)
+        )
+        msg = "controller died after cancellation_status=REQUESTED"
         raise _SimulatedCrashError(msg)
 
-    def trigger_user_cancel_before_accept(
-        self: RetainedCommitter, receipts: Any, **kwargs: Any
-    ) -> Any:
-        check = kwargs.get("check_cancelled")
-        # Simulate user cancellation flag set before REQUESTED was persisted.
-        if check is not None:
-            step_obj = getattr(check, "__self__", None)
-            if step_obj is not None:
-                step_obj._user_cancelled = True
-            check()
-        return ()
+    orig_commit_staged = UnitStep._commit_staged_batch
 
+    def skip_commits(
+        self: UnitStep,
+        batch: Sequence[Any],
+        failures: dict[int, Any],
+        unit_metadata: dict[str, Any],
+    ) -> None:
+        del self, batch, failures, unit_metadata
+
+    del orig_commit_staged
     with monkeypatch.context() as patch:
-        patch.setattr(UnitStep, "_fence_unclaimed", crash_after_fence)
+        patch.setattr(UnitStep, "_commit_staged_batch", skip_commits)
         patch.setattr(
-            RetainedCommitter, "accept_group", trigger_user_cancel_before_accept
+            RetainedStepResults, "publish_step_result", record_cancel_and_crash
         )
         future = pipeline.submit(
             DataTransformer,
@@ -644,21 +644,22 @@ def test_crash_between_fence_unclaimed_and_cancellation_requested_does_not_adopt
     step_run_id = future.output("dataset").source.step_run_id
     pipeline._committer.close()
 
-    # Step has cancellation_status=None in STEPS, but cancel_kind="step_cancel" in journal.
+    # Step has cancellation_status=REQUESTED in orchestration/steps; adoption is skipped.
     with pytest.raises(PersistenceIntegrityError, match="unresolved cancellation"):
         _resume(tmp_path, run_id, default_step_runner=pipeline.runner)
 
-    # abandon-step must skip adoption and publish FAILED with abandon_error.
+    # abandon-step must skip adoption and close the step as CANCELLED.
     abandoned = _abandon(tmp_path, step_run_id)
     assert abandoned.adopted_units == 0
-    assert abandoned.new_status is StepStatus.FAILED
+    assert abandoned.fenced_units == 2
+    assert abandoned.new_status is StepStatus.CANCELLED
     assert (
         _resume(tmp_path, run_id, default_step_runner=pipeline.runner).finalize()[
             "overall_success"
         ]
         is False
     )
-    _repair_clean(tmp_path, allow_unplanned=True)
+    _repair_clean(tmp_path)
 
 
 # ---------------------------------------------------------------------------
@@ -804,11 +805,11 @@ def test_standalone_pending_and_hidden_pending_and_missing_admission_still_raise
     with pytest.raises(PersistenceIntegrityError) as exc_c:
         _resume(noadm_root, run_c)
     assert running_id in str(exc_c.value)
-    assert "without step admission" in str(exc_c.value)
+    assert "without recorded units" in str(exc_c.value)
     assert "artisan store abandon-step" in str(exc_c.value)
 
 
-def test_crash_at_reuse_fenced_requires_abandon_and_rerun_reuses_original(
+def test_crash_during_whole_step_reuse_requires_abandon_and_rerun_reuses_original(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Run 1 succeeds with a cacheable native runner so Run 2 hits whole-step reuse.
@@ -822,10 +823,10 @@ def test_crash_at_reuse_fenced_requires_abandon_and_rerun_reuses_original(
         res1 = first.run(DataGenerator, params={"count": 2, "seed": 19}, name="gen")
         assert res1.status is StepStatus.SUCCEEDED
 
-    # Run 2 hits whole-step reuse and crashes right at `reuse_fenced`.
-    def crash_at_reuse_fenced(_self: RetainedStepResults, reached: str) -> None:
-        if reached == "reuse_fenced":
-            msg = "died at reuse_fenced"
+    # Run 2 hits whole-step reuse and crashes before Phase 4 writes orchestration/units.
+    def crash_before_units(stage: str, _table_path: str | None) -> None:
+        if stage == "phase3_provenance":
+            msg = "died during whole-step reuse before phase4_units"
             raise _SimulatedCrashError(msg)
 
     second = PipelineManager.create(
@@ -840,7 +841,9 @@ def test_crash_at_reuse_fenced_requires_abandon_and_rerun_reuses_original(
     )
     run2 = second.config.pipeline_run_id
     with monkeypatch.context() as patch:
-        patch.setattr(RetainedStepResults, "_checkpoint", crash_at_reuse_fenced)
+        patch.setattr(
+            RetainedCommitter, "_checkpoint", staticmethod(crash_before_units)
+        )
         future = second.submit(
             DataGenerator, params={"count": 2, "seed": 19}, name="gen"
         )
@@ -853,14 +856,14 @@ def test_crash_at_reuse_fenced_requires_abandon_and_rerun_reuses_original(
     with pytest.raises(PersistenceIntegrityError) as exc_info:
         _resume(tmp_path, run2, default_step_runner=first_runner)
     assert step_run_id in str(exc_info.value)
-    assert "whole-step reuse" in str(exc_info.value)
+    assert "unsettled units [0]" in str(exc_info.value)
     assert "artisan store abandon-step" in str(exc_info.value)
 
-    # abandon-step always publishes FAILED with abandon_error for whole_step_reuse.
+    # abandon-step fences the unsettled unit and publishes FAILED.
     abandoned = _abandon(tmp_path, step_run_id)
     assert abandoned.new_status is StepStatus.FAILED
     assert abandoned.adopted_units == 0
-    assert abandoned.fenced_units == 0
+    assert abandoned.fenced_units == 1
 
     # A rerun reuses the original step cleanly without recomputing!
     with PipelineManager.create(
@@ -976,20 +979,29 @@ def test_every_builtin_curator_adopts_after_later_commit_and_matches_fresh_run(
 def test_cancel_after_seal_and_late_seal_after_abandon_never_appear(
     tmp_path: Path,
 ) -> None:
-    # A. Cancel unit 1 after it seals, then resume -> unit 1's result must NOT appear.
+    # A. Cancel unit 1 after it stages done.json, then resume -> unit 1 must NOT appear.
     root_a = tmp_path / "cancel_after_seal"
     run_id, step_run_id = interrupt_pipeline(root_a, "group", None, "before_accept")
     with closing(open_configured_store(str(root_a / "delta"), writer="cancel")) as comm:
-        states = [
-            s
-            for s in comm.journal.all_states()
-            if s.attempt.assignment.step_run_id == step_run_id
-        ]
-        unit1 = next(s for s in states if s.attempt.assignment.unit_index == 1)
-        comm.journal.cancel(
-            unit1.attempt,
-            reason="Unit cancelled before controller acceptance",
-            kind="failure",
+        comm.commit_failed_or_cancelled_units(
+            [
+                FailedUnitCommit(
+                    unit_id=uuid4().hex,
+                    pipeline_run_id=run_id,
+                    step_run_id=step_run_id,
+                    step_number=1,
+                    unit_index=1,
+                    status="cancelled",
+                    match_key=None,
+                    recipe_digest="0" * 64,
+                    software_digest="0" * 64,
+                    software_cacheable=False,
+                    read_beyond_inputs=False,
+                    input_roles=(),
+                    output_roles=(),
+                    error="Unit cancelled before controller acceptance",
+                )
+            ]
         )
 
     # recover_staging=False adopts nothing!
@@ -1035,168 +1047,61 @@ def test_cancel_after_seal_and_late_seal_after_abandon_never_appear(
 
 
 # ---------------------------------------------------------------------------
-# 6. Damaged sealed file, damaged referenced stored input, copied seal
+# 6. Damaged staged file, mismatched unit directory, malformed & unrelated markers
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("corruption", ["damaged_seal_file", "copied_seal"])
-def test_damaged_or_copied_seal_rejected_by_resume_and_reported_by_abandon(
+@pytest.mark.parametrize("corruption", ["damaged_staged_file", "mismatched_unit_dir"])
+def test_damaged_or_mismatched_staged_result_rejected_by_resume_and_reported_by_abandon(
     tmp_path: Path, corruption: str
 ) -> None:
     run_id, step_run_id = interrupt_pipeline(tmp_path, "group", None, "before_accept")
-    seals = sorted((tmp_path / "staging").glob(f"*/{RETAINED_SEAL_FILENAME}"))
-    assert len(seals) == 2
-    target_dir = seals[0].parent
-    if corruption == "damaged_seal_file":
+    step_dir = tmp_path / "staging" / run_id / step_run_id
+    markers = sorted(step_dir.glob(f"unit_*/{DONE_FILENAME}"))
+    assert len(markers) == 2
+    target_dir = markers[0].parent
+    if corruption == "damaged_staged_file":
         parquet = next(target_dir.glob("*.parquet"))
         parquet.write_bytes(b"corrupted-parquet-bytes")
-        expected_names = [target_dir.name]
+        expected_name = target_dir.name
     else:
-        copy_dir = tmp_path / "staging" / "copied-second-folder"
-        shutil.copytree(target_dir, copy_dir)
-        expected_names = [target_dir.name, "copied-second-folder"]
+        relocated = step_dir / "unit_99"
+        shutil.move(str(target_dir), str(relocated))
+        expected_name = relocated.name
 
-    # resume raises StoreIntegrityError naming the bad/duplicate seal(s).
+    # resume raises StoreIntegrityError naming the bad/mismatched directory.
     with pytest.raises(StoreIntegrityError) as exc_info:
         _resume(tmp_path, run_id)
-    for name in expected_names:
-        assert name in str(exc_info.value)
+    assert expected_name in str(exc_info.value)
 
-    # abandon-step refuses the damaged/duplicate seal(s), reports refused_seals,
-    # cancels that unit, and preserves the healthy sibling!
+    # abandon-step refuses the bad marker, reports refused_seals,
+    # fences that unit, and preserves the healthy sibling!
     abandoned = _abandon(tmp_path, step_run_id)
     assert abandoned.new_status is StepStatus.FAILED
     assert abandoned.fenced_units == 1
     assert abandoned.preserved_units == 1
     assert abandoned.refused_seals
-    joined = " ".join(abandoned.refused_seals)
-    for name in expected_names:
-        assert name in joined
+    assert expected_name in " ".join(abandoned.refused_seals)
 
 
-def test_damaged_referenced_stored_input_refused_on_adoption(tmp_path: Path) -> None:
-    """Any path accepting a result must verify referenced stored inputs."""
-    run_id, step_run_id = interrupt_pipeline(
-        tmp_path, "consolidate", None, "before_accept"
-    )
-    # Damage one of the referenced stored appendable files under files/!
-    managed_files = sorted(
-        path for path in (tmp_path / "files").rglob("*") if path.is_file()
-    )
-    assert managed_files
-    managed_files[0].write_bytes(b"corrupted-stored-input")
-
-    # resume MUST refuse the seal with StoreIntegrityError!
-    with pytest.raises(StoreIntegrityError) as exc_info:
-        _resume(tmp_path, run_id)
-    assert str(exc_info.value)
-    # And the unit must NOT have been claimed in the journal!
-    with closing(open_configured_store(str(tmp_path / "delta"))) as check:
-        states = [
-            s
-            for s in check.journal.all_states()
-            if s.attempt.assignment.step_run_id == step_run_id
-        ]
-        assert len(states) == 1
-        assert states[0].winner is None
-
-    # abandon-step must also refuse because the store itself has a damaged carrier.
-    with pytest.raises(StoreIntegrityError, match="Managed retained carrier changed"):
-        _abandon(tmp_path, step_run_id)
-
-
-def test_damaged_referenced_stored_input_refused_after_unit_commit_before_step_plan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Finishing already-committed units before StepResultPlan must verify stored inputs."""
-    from artisan.operations.curator import Merge
-    from artisan.operations.examples import AppendableGenerator
-    from artisan.storage.io.step_result_plan import read_step_result_plan
-
-    # Run 1 produces managed AppendableArtifact carriers under files/.
-    with open_pipeline(tmp_path, "producer") as producer:
-        gen = producer.run(
-            AppendableGenerator,
-            params={"count": 4, "num_files": 2, "seed": 7},
-            name="gen",
-        )
-        assert gen.status is StepStatus.SUCCEEDED
-        producer_run_id = producer.config.pipeline_run_id
-    run1_files = sorted(
-        path for path in (tmp_path / "files").rglob("*") if path.is_file()
-    )
-    assert run1_files
-
-    # Run 2 runs Merge referencing Run 1's outputs and crashes after unit commit
-    # completes in LOGICAL_COMMITS, right before StepResultPlan is written.
-    consumer = open_pipeline(tmp_path, "consumer")
-    consumer_run_id = consumer.config.pipeline_run_id
-    source_out = consumer.get_step(0, pipeline_run_id=producer_run_id).output("records")
-
-    def crash_before_step_plan(
-        _self: RetainedStepResults, _step_run_id: str, **_kwargs: Any
-    ) -> Any:
-        msg = "controller died after unit commit before StepResultPlan"
-        raise _SimulatedCrashError(msg)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(
-            RetainedStepResults, "publish_step_result", crash_before_step_plan
-        )
-        future = consumer.submit(
-            Merge,
-            inputs={"left": source_out, "right": source_out},
-            name="merged",
-        )
-        with pytest.raises(_SimulatedCrashError):
-            future.result()
-    step_run_id = future.output("merged").source.step_run_id
-    consumer._committer.close()
-
-    with closing(open_configured_store(str(tmp_path / "delta"))) as check:
-        assert read_step_result_plan(check.delta_root, step_run_id, check.fs) is None
-        states = [
-            s
-            for s in check.journal.all_states()
-            if s.attempt.assignment.step_run_id == step_run_id
-        ]
-        assert len(states) == 1
-        assert states[0].winner is not None
-        owner = f"retained_result:{states[0].attempt.assignment.assignment_id}"
-        controls = check._controls().filter(pl.col("logical_commit_id") == owner)
-        assert controls["state"].to_list() == ["complete"]
-
-    # Corrupt ONLY Run 1's stored input carrier (Run 2 wrote no carriers of its own).
-    run1_files[0].write_bytes(b"corrupted-stored-input")
-
-    with pytest.raises(StoreIntegrityError, match="Selected full carrier changed"):
-        _resume(tmp_path, consumer_run_id)
-
-    with closing(open_configured_store(str(tmp_path / "delta"))) as check:
-        assert read_step_result_plan(check.delta_root, step_run_id, check.fs) is None
-    steps_df = pl.read_delta(str(tmp_path / "delta/orchestration/steps")).filter(
-        pl.col("step_run_id") == step_run_id
-    )
-    assert "succeeded" not in steps_df["status"].to_list()
-
-
-@pytest.mark.parametrize("corruption", ["damaged_seal_file", "copied_seal"])
+@pytest.mark.parametrize("corruption", ["damaged_staged_file", "mismatched_unit_dir"])
 def test_direct_abandon_adopts_healthy_sibling_and_refuses_bad_seal_in_one_call(
     tmp_path: Path, corruption: str
 ) -> None:
-    """Calling abandon-step directly (without prior resume) adopts healthy seals."""
+    """Calling abandon-step directly (without prior resume) adopts healthy markers."""
     run_id, step_run_id = interrupt_pipeline(tmp_path, "group", None, "before_accept")
-    seals = sorted((tmp_path / "staging").glob(f"*/{RETAINED_SEAL_FILENAME}"))
-    assert len(seals) == 2
-    target_dir = seals[0].parent
-    if corruption == "damaged_seal_file":
+    step_dir = tmp_path / "staging" / run_id / step_run_id
+    markers = sorted(step_dir.glob(f"unit_*/{DONE_FILENAME}"))
+    assert len(markers) == 2
+    target_dir = markers[0].parent
+    if corruption == "damaged_staged_file":
         parquet = next(target_dir.glob("*.parquet"))
         parquet.write_bytes(b"corrupted-parquet-bytes")
-        expected_names = [target_dir.name]
+        expected_name = target_dir.name
     else:
-        copy_dir = tmp_path / "staging" / "copied-second-folder"
-        shutil.copytree(target_dir, copy_dir)
-        expected_names = [target_dir.name, "copied-second-folder"]
+        relocated = step_dir / "unit_99"
+        shutil.move(str(target_dir), str(relocated))
+        expected_name = relocated.name
 
     abandoned = _abandon(tmp_path, step_run_id)
     assert abandoned.new_status is StepStatus.FAILED
@@ -1204,9 +1109,7 @@ def test_direct_abandon_adopts_healthy_sibling_and_refuses_bad_seal_in_one_call(
     assert abandoned.preserved_units == 1
     assert abandoned.fenced_units == 1
     assert abandoned.refused_seals
-    joined = " ".join(abandoned.refused_seals)
-    for name in expected_names:
-        assert name in joined
+    assert expected_name in " ".join(abandoned.refused_seals)
 
     with _resume(tmp_path, run_id) as resumed:
         assert resumed[-1].status is StepStatus.FAILED
@@ -1214,50 +1117,50 @@ def test_direct_abandon_adopts_healthy_sibling_and_refuses_bad_seal_in_one_call(
         assert resumed[-1].metadata.get("abandoned_by_operator") is True
 
 
-def test_malformed_step_seal_without_unit_index_and_unrelated_unreadable_seal(
+def test_malformed_step_done_marker_and_unrelated_unreadable_marker(
     tmp_path: Path,
 ) -> None:
-    # A. Malformed seal naming this step_run_id without unit_index blocks adoption
-    # across repeated resume calls and fences all unsettled units in abandon-step.
+    # A. Malformed done.json markers inside this step's staging directory block
+    # adoption across repeated resume calls and fence all unsettled units in abandon-step.
     bad_root = tmp_path / "malformed"
     run_a, step_a = interrupt_pipeline(bad_root, "group", None, "before_accept")
-    malformed_dir = bad_root / "staging" / "ambiguous-step-seal"
-    malformed_dir.mkdir(parents=True)
-    (malformed_dir / RETAINED_SEAL_FILENAME).write_text(
-        f'{{"completion":{{"delivery":{{"attempt":{{"assignment":{{"step_run_id":"{step_a}"}}}}}}}}}}'
-    )
+    for idx in (0, 1):
+        unit_dir = unit_staging_directory(bad_root / "staging", run_a, step_a, idx)
+        (unit_dir / DONE_FILENAME).write_text(f'{{"step_run_id":"{step_a}"}}')
     for _ in range(2):
-        with pytest.raises(StoreIntegrityError, match="ambiguous-step-seal"):
+        with pytest.raises(StoreIntegrityError, match="unit_0"):
             _resume(bad_root, run_a)
     with closing(open_configured_store(str(bad_root / "delta"))) as check:
-        states = [
-            s
-            for s in check.journal.all_states()
-            if s.attempt.assignment.step_run_id == step_a
-        ]
-        assert all(s.winner is None for s in states)
+        rows = (
+            check.scan_table(TablePath.UNITS)
+            .filter(pl.col("step_run_id") == step_a)
+            .collect()
+        )
+        assert rows.is_empty()
 
     abandoned = _abandon(bad_root, step_a)
     assert abandoned.new_status is StepStatus.FAILED
     assert abandoned.adopted_units == 0
     assert abandoned.fenced_units == 2
-    assert any("ambiguous-step-seal" in item for item in abandoned.refused_seals)
+    assert any("unit_0" in item for item in abandoned.refused_seals)
     with _resume(bad_root, run_a) as resumed_a:
         assert resumed_a[-1].metadata.get("abandoned_by_operator") is True
 
-    # B. An unrelated unreadable seal in shared staging_root does NOT block a step
-    # whose unsettled units all have valid seals.
+    # B. An unrelated unreadable done.json in another pipeline's staging directory
+    # does NOT block a step whose unsettled units all have valid done.json markers.
     clean_root = tmp_path / "unrelated_unreadable"
     run_b, step_b = interrupt_pipeline(clean_root, "group", None, "before_accept")
-    garbage_dir = clean_root / "staging" / "unrelated-corrupt-seal"
+    garbage_dir = (
+        clean_root / "staging" / "unrelated-pipeline" / "unrelated-step" / "unit_0"
+    )
     garbage_dir.mkdir(parents=True)
-    (garbage_dir / RETAINED_SEAL_FILENAME).write_bytes(b"corrupt-json-garbage")
+    (garbage_dir / DONE_FILENAME).write_bytes(b"corrupt-json-garbage")
 
     with _resume(clean_root, run_b) as resumed_b:
         step = next(s for s in resumed_b if s.step_run_id == step_b)
         assert step.status is StepStatus.SUCCEEDED
         assert step.succeeded_count == 2
-    _repair_clean(clean_root, allow_unplanned=True)
+    _repair_clean(clean_root)
 
 
 # ---------------------------------------------------------------------------
@@ -1295,12 +1198,12 @@ def test_held_lock_and_unsupported_flock_refuse_adoption(
 
         # Verify nothing was adopted and the queued PENDING step was NOT closed.
         with closing(open_configured_store(str(nolock_root / "delta"))) as check:
-            states = [
-                s
-                for s in check.journal.all_states()
-                if s.attempt.assignment.step_run_id == step_run_id
-            ]
-            assert all(s.winner is None for s in states)
+            rows = (
+                check.scan_table(TablePath.UNITS)
+                .filter(pl.col("step_run_id") == step_run_id)
+                .collect()
+            )
+            assert rows.is_empty()
         steps_df = pl.read_delta(str(nolock_root / "delta/orchestration/steps"))
         queued = steps_df.filter(pl.col("step_name") == "queued_0")
         assert queued["status"].to_list() == ["pending"]

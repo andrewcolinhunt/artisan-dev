@@ -39,7 +39,7 @@ from artisan.utils.command_supervisor import (
 
 if TYPE_CHECKING:
     from artisan.execution.executor_runtime import ExecutorRuntime
-    from artisan.utils.command_supervisor import _Invocation
+    from artisan.utils.command_supervisor import CommandScope
 
 
 class Executor:
@@ -67,8 +67,8 @@ class Executor:
         self._preserve_working = preserve_working
         self._diagnostics = diagnostics
         self._root: Path | None = None
-        self._scope: AbstractContextManager[_Invocation] | None = None
-        self._invocation: _Invocation | None = None
+        self._scope: AbstractContextManager[CommandScope] | None = None
+        self._invocation: CommandScope | None = None
         self._cleanup_complete = False
         self._tool_backend = tool_backend
         self._runtime: ExecutorRuntime | None = None

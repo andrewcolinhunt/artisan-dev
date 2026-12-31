@@ -2,7 +2,7 @@
 
 Provides lightweight entry-point discovery (``artisan.skills``), deterministic
 skill digesting, offline validation, and canonical ``.agents/skills/`` syncing
-without importing heavy storage, orchestration, or optional MCP modules.
+without importing heavy storage or orchestration modules.
 """
 
 from __future__ import annotations
@@ -10,7 +10,6 @@ from __future__ import annotations
 from artisan.skills._discovery import (
     SKILL_ENTRY_POINT_GROUP,
     SkillProviderRoot,
-    discover_skill_directories,
     discover_skills,
     read_skill_topic,
     resolve_package_skills_root,
@@ -51,7 +50,6 @@ __all__ = [
     "SkillTopicRecord",
     "SkillValidationIssue",
     "SkillValidationReport",
-    "discover_skill_directories",
     "discover_skills",
     "list_skills_with_status",
     "read_skill_topic",

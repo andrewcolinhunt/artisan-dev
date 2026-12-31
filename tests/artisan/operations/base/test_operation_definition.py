@@ -691,47 +691,51 @@ class TestResourcesAndExecutionDefaults:
 class TestRoleEnumValidation:
     """Tests for InputRole/OutputRole StrEnum requirements."""
 
-    def test_missing_output_role_raises_type_error(self):
-        """Op with outputs but no OutputRole raises TypeError."""
-        with pytest.raises(TypeError, match="must define OutputRole"):
+    def test_missing_output_role_is_allowed(self):
+        """Op with outputs and no OutputRole defines and registers cleanly."""
 
-            class NoOutputRole(OperationDefinition):
-                name: ClassVar[str] = "no_output_role"
-                inputs: ClassVar[dict[str, InputSpec]] = {}
-                outputs: ClassVar[dict[str, OutputSpec]] = {
-                    "result": OutputSpec(
-                        artifact_type=ArtifactTypes.CSV,
-                        derives_from={"inputs": []},
-                    ),
-                }
+        class NoOutputRole(OperationDefinition):
+            name: ClassVar[str] = "no_output_role"
+            inputs: ClassVar[dict[str, InputSpec]] = {}
+            outputs: ClassVar[dict[str, OutputSpec]] = {
+                "result": OutputSpec(
+                    artifact_type=ArtifactTypes.CSV,
+                    derives_from={"inputs": []},
+                ),
+            }
 
-                def execute_function(self, inputs: ExecuteInput) -> None:
-                    pass
+            def execute_function(self, inputs: ExecuteInput) -> None:
+                pass
 
-    def test_missing_input_role_raises_type_error(self):
-        """Op with inputs but no InputRole raises TypeError."""
-        with pytest.raises(TypeError, match="must define InputRole"):
+        assert OperationDefinition.get("no_output_role") is NoOutputRole
+        assert not hasattr(NoOutputRole, "OutputRole")
 
-            class NoInputRole(OperationDefinition):
-                class OutputRole(StrEnum):
-                    result = auto()
+    def test_missing_input_role_is_allowed(self):
+        """Op with inputs and no InputRole defines and registers cleanly."""
 
-                name: ClassVar[str] = "no_input_role"
-                inputs: ClassVar[dict[str, InputSpec]] = {
-                    "data": InputSpec(artifact_type=ArtifactTypes.CSV),
-                }
-                outputs: ClassVar[dict[str, OutputSpec]] = {
-                    "result": OutputSpec(
-                        artifact_type=ArtifactTypes.CSV,
-                        derives_from={"inputs": ["data"]},
-                    ),
-                }
+        class NoInputRole(OperationDefinition):
+            class OutputRole(StrEnum):
+                result = auto()
 
-                def preprocess(self, inputs):
-                    return {}
+            name: ClassVar[str] = "no_input_role"
+            inputs: ClassVar[dict[str, InputSpec]] = {
+                "data": InputSpec(artifact_type=ArtifactTypes.CSV),
+            }
+            outputs: ClassVar[dict[str, OutputSpec]] = {
+                "result": OutputSpec(
+                    artifact_type=ArtifactTypes.CSV,
+                    derives_from={"inputs": ["data"]},
+                ),
+            }
 
-                def execute_function(self, inputs: ExecuteInput) -> None:
-                    pass
+            def preprocess(self, inputs):
+                return {}
+
+            def execute_function(self, inputs: ExecuteInput) -> None:
+                pass
+
+        assert OperationDefinition.get("no_input_role") is NoInputRole
+        assert not hasattr(NoInputRole, "InputRole")
 
     def test_mismatched_output_role_raises_type_error(self):
         """OutputRole members != outputs keys raises TypeError."""

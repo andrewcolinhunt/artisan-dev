@@ -95,9 +95,10 @@ composites:
   `tool_output`, GPU/resource observations, failure logs, and replay snapshots
   live under `_artisan/diagnostics/` and are excluded from `PublicationExport`.
 
-Preview a composite's persisted and ephemeral roles before running via
-`artisan.registry.describe_retention(Composite, params=...)` or
-`artisan op describe <name> --retention [--params JSON]`.
+Preview a composite's persisted outer outputs and compiled child wiring
+(`composition.exports` and `composition.ephemeral_outputs`) before running via
+`artisan.registry.describe(Composite, params=...)` or
+`artisan op describe <name> [--params JSON]`.
 
 For prediction followed by measurement, export the structure and its metric to
 keep their direct relationship. For repeated refinement, export the final

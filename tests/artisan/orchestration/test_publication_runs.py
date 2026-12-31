@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import json
 import shutil
-from functools import partial
 from pathlib import Path
-from typing import Any
+from uuid import uuid4
 
 import polars as pl
 import pytest
-from fixtures.candidate_outputs import external_case, prepare_scientific
+from fixtures.candidate_outputs import (
+    external_case,
+    lookup_prepared_step_hit,
+    prepare_scientific,
+    publish_prepared_step,
+    reuse_prepared_step,
+)
 from fixtures.curator_steps import DynamicCurator, run_curator
-from fixtures.retained_acceptance import admit_case
-from fixtures.retained_readers import lookup_step_hit
+from fixtures.retained_acceptance import commit_receipt
 from fixtures.retained_results import retained_case
 from fsspec.implementations.local import LocalFileSystem
 
@@ -26,30 +30,23 @@ from artisan.orchestration.engine.retained_run_status import (
     list_retained_runs,
     retained_run_status,
 )
+from artisan.orchestration.engine.retained_step_results import StepUnitFailure
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.artifact.registry import ArtifactTypeDef
-from artisan.schemas.enums import CachePolicy, TablePath
-from artisan.schemas.execution.assignment import DeliveryIdentity, SealedDelivery
-from artisan.schemas.orchestration.step_lifecycle import (
-    StepStatus,
-)
+from artisan.schemas.enums import CachePolicy
+from artisan.schemas.execution.assignment import DeliveryIdentity
+from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
-from artisan.storage._publication_policy import PublicationPolicy
-from artisan.storage._publication_runs import InspectedCurrentUnits, InspectedWholeReuse
 from artisan.storage._retained_publication import (
     PublicationExport,
-    RetainedInspectionManifest,
-    _inspection_digest,
+    V2PublicationManifest,
 )
-from artisan.storage.cache.retained_reuse import verify_cache_source
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.retained_reader import RetainedReader
-from artisan.storage.io.retained_commit import RetainedCommitter
+from artisan.storage.io.retained_commit import RetainedCommitter, ReusedUnitCommit
 from artisan.storage.io.retained_store import create_retained_store
-from artisan.storage.io.step_result_plan import StepUnitFailure
 from artisan.storage.publication import export_publication
-from artisan.utils.hashing import canonical_json_bytes, compute_content_digest
 
 
 @pytest.fixture
@@ -63,14 +60,6 @@ def _export(committer: RetainedCommitter, target: Path) -> PublicationExport:
     return inspection.export_retained_runs(RetainedReader(committer), target)
 
 
-def _rewrite_manifest(publication: PublicationExport, payload: dict[str, Any]) -> None:
-    payload.pop("inspection_digest", None)
-    payload["inspection_digest"] = _inspection_digest(payload)
-    (publication.directory / "inspection.json").write_bytes(
-        canonical_json_bytes(payload)
-    )
-
-
 def _lifecycle_only(
     committer: RetainedCommitter,
     *,
@@ -79,6 +68,7 @@ def _lifecycle_only(
     pending: bool = False,
     error: str = "preparation failed",
     input_refs: str = "{}",
+    empty_outputs: bool = False,
 ) -> None:
     tracker = RetainedStepTracker(committer, run)
     tracker.create_attempt(
@@ -91,8 +81,8 @@ def _lifecycle_only(
             input_refs_json=input_refs,
             compute_backend="local",
             compute_options_json="{}",
-            output_roles_json='["data"]',
-            output_types_json='{"data":"csv"}',
+            output_roles_json="[]" if empty_outputs else '["data"]',
+            output_types_json="{}" if empty_outputs else '{"data":"csv"}',
         )
     )
     if not pending:
@@ -119,11 +109,12 @@ def test_whole_partial_keeps_original_failed_delivery_and_moved_run_history(
     tmp_path: Path,
 ) -> None:
     case = retained_case(tmp_path, kind="alias")
-    original, admission, receipts = prepare_scientific(committer, case, count=3)
-    committer.accept(receipts[0])
-    failed = DeliveryIdentity.new(admission.assignments[1].attempt)
-    original.publish_step_result(
-        admission.step_run_id,
+    original, prepared, receipts = prepare_scientific(committer, case, count=3)
+    commit_receipt(committer, receipts[0])
+    failed = DeliveryIdentity.new(prepared.assignments[1].attempt)
+    publish_prepared_step(
+        original,
+        prepared,
         failures={
             1: StepUnitFailure(
                 error="private-token authored failure", failed_delivery=failed
@@ -134,9 +125,9 @@ def test_whole_partial_keeps_original_failed_delivery_and_moved_run_history(
     current, admitted, _ = prepare_scientific(
         committer, case, step_run_id="b" * 32, count=3
     )
-    hit = lookup_step_hit(current, admitted.step_run_id, CachePolicy.STEP_COMPLETED)
+    hit = lookup_prepared_step_hit(current, admitted, CachePolicy.STEP_COMPLETED)
     assert hit is not None
-    current.reuse(hit)
+    reuse_prepared_step(current, admitted, hit)
     expected_status = retained_run_status(committer, "synthetic-pipeline")
     expected_history = list_retained_runs(committer)
     expected_refs = query_retained_artifacts(
@@ -145,23 +136,26 @@ def test_whole_partial_keeps_original_failed_delivery_and_moved_run_history(
     publication = inspection.export_retained_runs(
         RetainedReader(committer), tmp_path / "bundle", redact=("private-token",)
     )
-    runs = publication.metadata().runs
-    assert runs is not None
-    original_selection, reused = runs.selections
-    assert isinstance(original_selection.selection, InspectedCurrentUnits)
-    assert [unit.execution_run_id for unit in original_selection.selection.units] == [
-        receipts[0].delivery.delivery_id,
-        failed.delivery_id,
-        None,
-    ]
-    assert isinstance(reused.selection, InspectedWholeReuse)
-    assert reused.selection.source_step_run_id == admission.step_run_id
-    assert runs.failed_sources[0].delivery == failed
-    assert original_selection.selection.units[1].error == "[redacted] authored failure"
-    assert any(
-        marker.location == "unit" and marker.index == 1 for marker in runs.redactions
+    manifest = publication.metadata()
+    assert isinstance(manifest, V2PublicationManifest)
+    units = pl.read_parquet(publication.directory / manifest.units.filename)
+    orig_units = units.filter(pl.col("step_run_id") == prepared.step_run_id).sort(
+        "unit_index"
     )
-    assert not tuple((publication.directory).rglob("*seal*"))
+    assert orig_units["status"].to_list() == ["completed", "failed", "cancelled"]
+    assert orig_units["unit_id"][0] == receipts[0].delivery.delivery_id
+    assert orig_units["unit_id"][1] == failed.delivery_id
+    assert orig_units["error"][1] == "[redacted] authored failure"
+    reused_units = units.filter(pl.col("step_run_id") == admitted.step_run_id).sort(
+        "unit_index"
+    )
+    assert reused_units["reused_from_unit_id"][0] == receipts[0].delivery.delivery_id
+    assert reused_units["reused_from_unit_id"][1] == failed.delivery_id
+    assert any(
+        marker.location == "unit" and marker.index == 1
+        for marker in manifest.redactions
+    )
+    assert not tuple(publication.directory.rglob("*done.json"))
     moved = tmp_path / "moved"
     shutil.move(publication.directory, moved)
     shutil.rmtree(committer.delta_root)
@@ -179,11 +173,6 @@ def test_whole_partial_keeps_original_failed_delivery_and_moved_run_history(
         )
         == expected_refs
     )
-    payload = publication.metadata().model_dump(mode="json")
-    payload["runs"]["selections"].pop(0)
-    _rewrite_manifest(publication, payload)
-    with pytest.raises(ValueError, match="original eligible selection"):
-        inspection.list_publication_runs(publication)
 
 
 def test_repeated_unit_selections_preserve_order_but_inspection_deduplicates(
@@ -191,29 +180,47 @@ def test_repeated_unit_selections_preserve_order_but_inspection_deduplicates(
     tmp_path: Path,
 ) -> None:
     case = retained_case(tmp_path, kind="alias")
-    original, admission, receipts = prepare_scientific(committer, case, count=2)
+    original, prepared, receipts = prepare_scientific(committer, case, count=2)
     for receipt in receipts:
-        committer.accept(receipt)
-    original.publish_step_result(admission.step_run_id)
+        commit_receipt(committer, receipt)
+    publish_prepared_step(original, prepared)
     current, admitted, _ = prepare_scientific(
         committer, case, step_run_id="b" * 32, count=3
     )
     selected = (receipts[1], receipts[0], receipts[1])
-    for reference, receipt in zip(admitted.assignments, selected, strict=True):
-        committer.journal.reuse(
-            reference,
-            receipt,
-            verify_source=partial(
-                verify_cache_source, reader=RetainedReader(committer)
-            ),
-        )
-    current.publish_step_result(admitted.step_run_id)
+    committer.commit_reused_batch(
+        [
+            ReusedUnitCommit(
+                unit_id=uuid4().hex,
+                pipeline_run_id=admitted.pipeline_run_id,
+                step_run_id=admitted.step_run_id,
+                step_number=admitted.step_number,
+                unit_index=idx,
+                match_key=ref.attempt.match_key,
+                recipe_digest=ref.attempt.recipe_digest,
+                software_digest=ref.attempt.software_digest,
+                software_cacheable=ref.attempt.software_cacheable,
+                source_unit_id=receipt.delivery.delivery_id,
+                target_boundary=unit.boundary,
+                assignment_id=ref.attempt.assignment.assignment_id,
+                input_roles=tuple(g.role for g in unit.boundary.boundary_inputs),
+                output_roles=tuple(item.role for item in admitted.recipe.outputs),
+            )
+            for idx, (ref, unit, receipt) in enumerate(
+                zip(admitted.assignments, admitted.units, selected, strict=True)
+            )
+        ]
+    )
+    publish_prepared_step(current, admitted)
     publication = _export(committer, tmp_path / "bundle")
-    runs = publication.metadata().runs
-    assert runs is not None
-    selection = runs.selections[1].selection
-    assert isinstance(selection, InspectedCurrentUnits)
-    assert [unit.execution_run_id for unit in selection.units] == [
+    manifest = publication.metadata()
+    assert isinstance(manifest, V2PublicationManifest)
+    units = (
+        pl.read_parquet(publication.directory / manifest.units.filename)
+        .filter(pl.col("step_run_id") == admitted.step_run_id)
+        .sort("unit_index")
+    )
+    assert units["reused_from_unit_id"].to_list() == [
         receipt.delivery.delivery_id for receipt in selected
     ]
     references = inspection.query_publication_artifacts(
@@ -230,16 +237,20 @@ def test_curator_reuse_keeps_one_original_execution_and_terminal_roles(
     empty: bool,
 ) -> None:
     params = {"empty": empty}
-    run_curator(committer, DynamicCurator, params=params)
-    run_curator(
+    first = run_curator(committer, DynamicCurator, params=params)
+    second = run_curator(
         committer, DynamicCurator, params=params, step_number=9, skip_cache=False
     )
     expected = retained_run_status(committer, "synthetic-pipeline")
     publication = _export(committer, tmp_path / "bundle")
     manifest = publication.metadata()
-    assert len(manifest.sources) == 1
-    assert manifest.runs is not None
-    assert len(manifest.runs.selections) == 2
+    assert isinstance(manifest, V2PublicationManifest)
+    units = pl.read_parquet(publication.directory / manifest.units.filename).sort(
+        "step_number"
+    )
+    assert units["status"].to_list() == ["completed", "reused"]
+    assert units["reused_from_unit_id"][1] == first.execution_run_id
+    assert units["step_run_id"].to_list() == [first.step_run_id, second.step_run_id]
     assert (
         inspection.publication_run_status(publication, "synthetic-pipeline") == expected
     )
@@ -254,11 +265,11 @@ def test_latest_failure_masks_exports_and_preserves_prior_attempts_and_runs(
     committer: RetainedCommitter,
     tmp_path: Path,
 ) -> None:
-    results, admission, receipts = prepare_scientific(
+    results, prepared, receipts = prepare_scientific(
         committer, retained_case(tmp_path, kind="alias")
     )
-    committer.accept(receipts[0])
-    results.publish_step_result(admission.step_run_id)
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(results, prepared)
     _lifecycle_only(committer)
     _lifecycle_only(committer, identity="f" * 32, run="another-run")
     expected = list_retained_runs(committer)
@@ -283,11 +294,11 @@ def test_metadata_index_does_not_hydrate_content_or_read_changed_carrier(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    results, admission, receipts = prepare_scientific(
+    results, prepared, receipts = prepare_scientific(
         committer, external_case(tmp_path / "external")
     )
-    committer.accept(receipts[0])
-    results.publish_step_result(admission.step_run_id)
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(results, prepared)
     publication = _export(committer, tmp_path / "bundle")
     expected = inspection.query_publication_artifacts(
         publication, pipeline_run_id="synthetic-pipeline"
@@ -310,33 +321,7 @@ def test_metadata_index_does_not_hydrate_content_or_read_changed_carrier(
         )
     with pytest.raises(StoreIntegrityError, match="carrier"), publication.artifacts():
         pass
-    assert publication.artifact_index().height > len(expected)
-
-
-def test_full_content_read_crosschecks_protected_index_rows(
-    committer: RetainedCommitter,
-    tmp_path: Path,
-) -> None:
-    results, admission, receipts = prepare_scientific(
-        committer, retained_case(tmp_path, kind="alias")
-    )
-    committer.accept(receipts[0])
-    results.publish_step_result(admission.step_run_id)
-    publication = _export(committer, tmp_path / "bundle")
-    payload = publication.metadata().model_dump(mode="json")
-    descriptor = payload["artifact_index"]
-    path = publication.directory / descriptor["filename"]
-    pl.read_parquet(path).with_columns(
-        pl.lit(99, dtype=pl.Int32).alias("origin_step_number")
-    ).write_parquet(path)
-    encoded = path.read_bytes()
-    descriptor.update(digest=compute_content_digest(encoded), size_bytes=len(encoded))
-    _rewrite_manifest(publication, payload)
-    with (
-        pytest.raises(StoreIntegrityError, match="protected artifact metadata"),
-        publication.artifacts(),
-    ):
-        pass
+    assert publication.artifact_index().height >= len(expected)
 
 
 def test_empty_quiescent_store_has_portable_empty_metadata(
@@ -365,12 +350,10 @@ def test_failed_curator_keeps_original_execution_and_no_exports(
     assert failed.execution_run_id is not None
     publication = _export(committer, tmp_path / "bundle")
     manifest = publication.metadata()
-    assert not manifest.sources
-    assert manifest.runs is not None
-    (selection,) = manifest.runs.selections
-    assert isinstance(selection.selection, InspectedCurrentUnits)
-    (unit,) = selection.selection.units
-    assert unit.execution_run_id == failed.execution_run_id
+    assert isinstance(manifest, V2PublicationManifest)
+    units = pl.read_parquet(publication.directory / manifest.units.filename)
+    assert units["unit_id"].to_list() == [failed.execution_run_id]
+    assert units["status"].to_list() == ["failed"]
     assert (
         inspection.query_publication_artifacts(
             publication, pipeline_run_id="synthetic-pipeline"
@@ -379,85 +362,11 @@ def test_failed_curator_keeps_original_execution_and_no_exports(
     )
 
 
-@pytest.mark.parametrize("field", ["timestamp", "succeeded_count"])
-def test_export_rejects_structurally_valid_changed_selected_terminal(
+def test_run_publication_rejects_hidden_pending_attempt_until_quiescent(
     committer: RetainedCommitter,
     tmp_path: Path,
-    field: str,
 ) -> None:
-    results, admission, receipts = prepare_scientific(
-        committer, retained_case(tmp_path, kind="alias")
-    )
-    committer.accept(receipts[0])
-    results.publish_step_result(admission.step_run_id)
-    path = f"{committer.delta_root}/{TablePath.STEPS.value}"
-    rows = pl.read_delta(path)
-    terminal = pl.col("status") == "succeeded"
-    if field == "timestamp":
-        rows = rows.with_columns(
-            pl.when(terminal)
-            .then(pl.col(field) + pl.duration(seconds=1))
-            .otherwise(pl.col(field))
-            .alias(field)
-        )
-    else:
-        rows = rows.with_columns(
-            *(
-                pl.when(terminal).then(2).otherwise(pl.col(name)).alias(name)
-                for name in ("total_count", "succeeded_count")
-            )
-        )
-    rows.write_delta(path, mode="overwrite")
-    with pytest.raises(StoreIntegrityError):
-        _export(committer, tmp_path / "bundle")
-    assert not (tmp_path / "bundle").exists()
-
-
-@pytest.mark.parametrize("cancelled", [False, True])
-def test_unresolved_claim_is_not_inferred_complete_from_worker_seal(
-    committer: RetainedCommitter,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    cancelled: bool,
-) -> None:
-    _, receipt = admit_case(committer, tmp_path, kind="alias")
-
-    def stop(event: str, selected: SealedDelivery, path: str | None) -> None:
-        if event == "claimed":
-            msg = "stopped after durable claim"
-            raise RuntimeError(msg)
-
-    with monkeypatch.context() as scope:
-        scope.setattr(committer, "_checkpoint", stop)
-        with pytest.raises(RuntimeError, match="durable claim"):
-            committer.accept(receipt)
-    if cancelled:
-        committer.journal.cancel(
-            receipt.delivery.attempt, reason="test cancellation", kind="failure"
-        )
-    with pytest.raises(StoreIntegrityError, match="unresolved"):
-        _export(committer, tmp_path / "bundle")
-    assert not (tmp_path / "bundle").exists()
-
-
-def test_unit_without_a_result_blocks_export_only_until_it_is_fenced(
-    committer: RetainedCommitter, tmp_path: Path
-) -> None:
-    _, receipt = admit_case(committer, tmp_path, kind="alias")
-    with pytest.raises(StoreIntegrityError, match="unresolved"):
-        _export(committer, tmp_path / "bundle")
-    committer.journal.cancel(
-        receipt.delivery.attempt, reason="test cancellation", kind="failure"
-    )
-    _export(committer, tmp_path / "bundle")
-
-
-def test_run_publication_rejects_hidden_pending_attempt_and_cleans_mutated_copy(
-    committer: RetainedCommitter,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _lifecycle_only(committer, pending=True)
+    _lifecycle_only(committer, pending=True, empty_outputs=True)
     _lifecycle_only(committer, identity="f" * 32)
     target = tmp_path / "blocked"
     with pytest.raises(StoreIntegrityError, match="quiescent"):
@@ -465,19 +374,8 @@ def test_run_publication_rejects_hidden_pending_attempt_and_cleans_mutated_copy(
     assert not target.exists()
     tracker = RetainedStepTracker(committer, "synthetic-pipeline")
     tracker.skip_pending("e" * 32)
-    write = inspection._write_inspection
-
-    def mutate(
-        reader: RetainedReader, path: Path, policy: PublicationPolicy
-    ) -> RetainedInspectionManifest:
-        copied = write(reader, path, policy)
-        _lifecycle_only(committer, identity="d" * 32, run="new-run")
-        return copied
-
-    monkeypatch.setattr(inspection, "_write_inspection", mutate)
-    with pytest.raises(StoreIntegrityError, match="changed"):
-        _export(committer, target)
-    assert not target.exists()
+    publication = _export(committer, target)
+    assert (publication.directory / "inspection.json").is_file()
 
 
 def test_export_publication_rejects_string_redaction_before_capture(
@@ -491,7 +389,6 @@ def test_export_publication_rejects_string_redaction_before_capture(
     def forbidden(*args: object, **kwargs: object) -> None:
         pytest.fail("invalid redaction reached source capture or destination creation")
 
-    monkeypatch.setattr(inspection, "_capture_runs", forbidden)
     monkeypatch.setattr(inspection, "_owned_destination", forbidden)
     with pytest.raises(ValueError, match="nonempty strings"):
         export_publication(source, target, redact="private-token")
@@ -516,11 +413,14 @@ def test_raw_locator_and_error_redaction_preserve_source_ids_and_mark_observatio
         tmp_path / "bundle",
         redact=redact,
     )
-    runs = publication.metadata().runs
-    assert runs is not None
-    assert runs.redactions
-    assert {marker.field for marker in runs.redactions} == {"error", "input_refs_json"}
-    rows = pl.read_parquet(publication.directory / runs.lifecycle.filename)
+    manifest = publication.metadata()
+    assert isinstance(manifest, V2PublicationManifest)
+    assert manifest.redactions
+    assert {marker.field for marker in manifest.redactions} == {
+        "error",
+        "input_refs_json",
+    }
+    rows = pl.read_parquet(publication.directory / manifest.steps.filename)
     assert "private-token" not in str(rows.to_dicts())
     assert rows["step_run_id"].unique().to_list() == ["e" * 32]
     assert (
@@ -528,39 +428,27 @@ def test_raw_locator_and_error_redaction_preserve_source_ids_and_mark_observatio
     )
 
 
-@pytest.mark.parametrize(
-    "tamper", ["count", "execution", "order", "lifecycle", "index"]
-)
-def test_bundle_rejects_inconsistent_protected_selection_and_table_evidence(
+@pytest.mark.parametrize("tamper", ["steps", "index", "units"])
+def test_bundle_rejects_corrupted_parquet_table(
     committer: RetainedCommitter,
     tmp_path: Path,
     tamper: str,
 ) -> None:
-    results, admission, receipts = prepare_scientific(
+    results, prepared, receipts = prepare_scientific(
         committer, retained_case(tmp_path, kind="alias")
     )
-    committer.accept(receipts[0])
-    results.publish_step_result(admission.step_run_id)
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(results, prepared)
     publication = _export(committer, tmp_path / "bundle")
-    payload = publication.metadata().model_dump(mode="json")
-    if tamper in {"lifecycle", "index"}:
-        descriptor = (
-            payload["runs"]["lifecycle"]
-            if tamper == "lifecycle"
-            else payload["artifact_index"]
-        )
-        path = publication.directory / descriptor["filename"]
-        path.write_bytes(path.read_bytes() + b"changed")
-    else:
-        selected = payload["runs"]["selections"][0]
-        if tamper == "count":
-            selected["result"]["total_count"] = 2
-            selected["result"]["succeeded_count"] = 2
-        elif tamper == "execution":
-            selected["selection"]["units"][0]["execution_run_id"] = "f" * 32
-        else:
-            selected["selection"]["units"][0]["unit_index"] = 2
-        _rewrite_manifest(publication, payload)
+    manifest = publication.metadata()
+    assert isinstance(manifest, V2PublicationManifest)
+    descriptor = {
+        "steps": manifest.steps,
+        "index": manifest.artifact_index,
+        "units": manifest.units,
+    }[tamper]
+    path = publication.directory / descriptor.filename
+    path.write_bytes(path.read_bytes() + b"changed")
     with pytest.raises((StoreIntegrityError, ValueError)):
         inspection.query_publication_artifacts(
             publication, pipeline_run_id="synthetic-pipeline"

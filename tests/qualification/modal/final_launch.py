@@ -28,11 +28,9 @@ from final_apps import app_control, app_ids, check_sdk_hooks, observe_apps, writ
 from pydantic import BaseModel, ConfigDict, Field
 
 from artisan.utils.command_supervisor import (
-    CommandSupervisor,
-    ManagedCommand,
-    strip_internal_attachment,
+    CommandScope,
+    ManagedProcess,
 )
-from artisan.utils.configuration_secrets import COMMAND_ATTACHMENT_ENV
 
 MIB = 1024**2
 WORK_SECONDS = 900
@@ -168,7 +166,7 @@ def supervised(
     guard_root: Path | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Use the existing exact-subtree owner; retain uncertainty and collector state."""
-    environment = strip_internal_attachment(os.environ)
+    environment = dict(os.environ)
     environment.update(
         PYTHONDONTWRITEBYTECODE="1",
         TMPDIR=str(runtime / "tmp"),
@@ -179,9 +177,9 @@ def supervised(
         NO_COLOR="1",
     )
     environment.pop("PYTHONPATH", None)
-    owner = CommandSupervisor.start()
-    result: dict[str, Any] = {"owner_pid": owner.process.pid, "ownership": "unknown"}
-    command: ManagedCommand | None = None
+    scope = CommandScope()
+    result: dict[str, Any] = {"owner_pid": None, "ownership": "unknown"}
+    command: ManagedProcess | None = None
     collector: threading.Thread | None = None
     stopped = threading.Event()
     captured: list[str] = []
@@ -210,14 +208,15 @@ def supervised(
 
     started = time.monotonic()
     try:
-        command = ManagedCommand(
-            owner.attachment,
+        command = ManagedProcess(
             argv,
             environment,
             str(runtime),
             merged=False,
             external=False,
+            scope=scope,
         )
+        result["owner_pid"] = command.helper_pid
         collector = threading.Thread(target=collect, daemon=True)
         collector.start()
         next_guard = started
@@ -237,8 +236,8 @@ def supervised(
         deadline = time.monotonic() + LOCAL_CLOSE_SECONDS
         try:
             if stop_reason is not None:
-                owner.request_close(deadline)
-            result["ownership"] = owner.finish(deadline).state
+                scope.request_close(deadline)
+            result["ownership"] = scope.finish(deadline).state
         except BaseException as error:
             result["owner_error"] = type(error).__name__
         if collector is not None and collector.ident is not None:
@@ -246,7 +245,7 @@ def supervised(
         result.update(
             collector_stopped=collector is None or not collector.is_alive(),
             collection_complete=command is not None and command.collection_complete,
-            owner_exited=owner.process.poll() is not None,
+            owner_exited=result["ownership"] == "closed",
             elapsed_seconds=time.monotonic() - started,
             stop_reason=stop_reason,
             discarded_output_bytes=output_bytes,
@@ -407,7 +406,7 @@ def launch(inputs: LaunchInputs, phase: Phase) -> int:
     report: dict[str, Any] = {"phase": phase, "passed": False, "runtime": str(runtime)}
     report_path = runtime / "outer.json"
     started = time.monotonic()
-    environment = strip_internal_attachment(os.environ)
+    environment = dict(os.environ)
     environment.update(PYTHONDONTWRITEBYTECODE="1", TMPDIR=str(runtime / "tmp"))
     environment.pop("PYTHONPATH", None)
     watch = subprocess.Popen(
@@ -534,8 +533,6 @@ def main() -> int:
         )
         return 0
     if len(sys.argv) > 1 and sys.argv[1] == "child":
-        for key in COMMAND_ATTACHMENT_ENV:
-            os.environ.pop(key, None)
         registry, target, *arguments = sys.argv[2:]
         sys.argv = [target, *arguments]
         with observe_apps(Path(registry)):

@@ -43,7 +43,7 @@ from artisan.schemas.execution.assignment import (
     AssignmentAttempt,
     AssignmentIdentity,
     DeliveryIdentity,
-    SealedDelivery,
+    StagedDelivery,
     SuccessfulDelivery,
 )
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
@@ -51,7 +51,7 @@ from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.operation_config.tool_spec import ToolSpec
 from artisan.schemas.specs.input_models import PostprocessInput, PreprocessInput
 from artisan.storage.io.retained_seal import (
-    capture_retained_delivery,
+    load_done_marker,
     stage_retained_result,
 )
 from artisan.utils.command_supervisor import CommandOwnershipError
@@ -150,7 +150,6 @@ class _StructuredFailure(_CommandMetric):
                 error_type="validation",
                 field=f"params.{_SECRET}",
                 suggestions=[_SECRET],
-                recovery_hint="CHECK_INPUT",
             ) from cause
 
 
@@ -186,7 +185,7 @@ class _DirectSoftware:
             pixi=Path("unused-test-launcher"),
             system_env=Path("/usr/bin/env"),
             runtime_env=runtime_env,
-            command_environment=lambda _root, _witness: IdentityCommandEnvironment(
+            command_environment=lambda _root: IdentityCommandEnvironment(
                 env=runtime_env, public_env=public_runtime_env
             ),
         )
@@ -223,13 +222,15 @@ def _run(
     assignment: Assignment | None = None,
     runtime_env: Mapping[str, str] | None = None,
     public_runtime_env: tuple[str, ...] = (),
-) -> SealedDelivery:
-    def seal(success: SuccessfulDelivery, result: PlanExecution) -> SealedDelivery:
+) -> StagedDelivery:
+    def seal(success: SuccessfulDelivery, result: PlanExecution) -> StagedDelivery:
         return stage_retained_result(
             str(tmp_path / "staging"),
             success,
             result.projection,
             result.retained_artifacts,
+            pipeline_run_id="synthetic-pipeline",
+            step_number=0,
             fs=LocalFileSystem(),
         )
 
@@ -258,7 +259,6 @@ def test_delivery_captures_commands_before_cleanup_and_keeps_only_declared_outpu
     assert len(captured) == 1
     diagnostic = captured[0]
     assert diagnostic.delivery == receipt.delivery
-    assert diagnostic.seal_digest == receipt.seal_digest
     assert diagnostic.outcome == "success"
     assert diagnostic.cleanup == "closed"
     assert diagnostic.omitted_invocations == 0
@@ -285,12 +285,11 @@ def test_delivery_captures_commands_before_cleanup_and_keeps_only_declared_outpu
         assert command.requested_argv[-2] == "<redacted>"
         assert not Path(command.cwd).exists()
     assert not list((tmp_path / "work").rglob("artisan-executor-*"))
-    with capture_retained_delivery(
-        receipt, {}, expected_recipe=assignment.plan.recipe, fs=LocalFileSystem()
-    ) as retained:
-        assert len(retained.artifacts) == 1
-        assert len(retained.projection.occurrences) == 1
-        assert retained.projection.exports[0].role == "metrics"
+    marker = load_done_marker(receipt.done_uri)
+    assert marker.output_roles == ("metrics",)
+    tables = {table.table_path: table for table in marker.tables}
+    assert tables["artifacts/metrics"].row_count == 1
+    assert tables["provenance/occurrences"].row_count == 1
 
 
 @pytest.mark.parametrize("phase", ["preprocess", "postprocess"])
@@ -309,7 +308,6 @@ def test_delivery_failure_preserves_phase_redacts_secrets_and_never_seals(
     assert diagnostic.outcome == "science"
     assert error.value.delivery == diagnostic.delivery
     assert diagnostic.phase == phase
-    assert diagnostic.seal_digest is None
     assert diagnostic.cleanup == "closed"
     assert len(diagnostic.invocations) == 1
     assert not diagnostic.invocations[0].succeeded
@@ -378,11 +376,9 @@ def test_closed_structured_failure_preserves_cause_and_redacts_fields(
     assert raised.value.delivery == diagnostic.delivery
     assert diagnostic.outcome == "science"
     assert diagnostic.cleanup == "closed"
-    assert diagnostic.seal_digest is None
     assert diagnostic.call_path == (("failure",) if nested else ())
     assert diagnostic.error_envelope is not None
     assert diagnostic.error_envelope["code"] == "synthetic_failure"
-    assert diagnostic.error_envelope["recovery_hint"] == "CHECK_INPUT"
     assert diagnostic.error_envelope["cause"]["type"] == "ValueError"
     assert diagnostic.error_envelope["suggestions"] == ["<redacted>"]
     assert diagnostic.invocations[0].error_envelope == diagnostic.error_envelope
@@ -464,7 +460,6 @@ def test_unqualified_command_failure_does_not_claim_a_scientific_exit(
     diagnostic = captured[0]
     assert diagnostic.outcome == "infrastructure"
     assert diagnostic.phase is None
-    assert diagnostic.seal_digest is None
     child = diagnostic.invocations[0]
     assert not child.succeeded
     assert child.command_recording.commands[0].outcome == "failed"
@@ -642,7 +637,6 @@ def test_unresolved_session_keeps_original_infrastructure_or_cancellation_outcom
     assert diagnostic.outcome == ("cancelled" if cancelled else "infrastructure")
     assert diagnostic.cleanup == "unknown"
     assert diagnostic.invocations[0].cleanup == "closed"
-    assert diagnostic.seal_digest is None
 
 
 @pytest.mark.parametrize("authored_failure", [False, True])
@@ -675,23 +669,22 @@ def test_collector_teardown_cannot_replace_authored_outcome(
     assert current_recorder() is None
 
 
-def test_late_redaction_covers_secrets_across_log_and_error_cuts(
+def test_late_redaction_covers_whole_secrets_in_truncated_logs_and_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    secret = "private-prefix\nprivate-middle\nprivate-suffix"
     log = tmp_path / "command.log"
     monkeypatch.setattr(
         recording,
         "_read_tool_output",
-        lambda _: "[truncated]\npartial-line\nprivate-middle\nprivate-suffix\nend",
+        lambda _: "[truncated]\npartial-line\nprivate-log-secret\nend",
     )
     monkeypatch.setattr(
-        recording, "format_error", lambda _: "message " + secret + " tail"
+        recording, "format_error", lambda _: "message private-error-secret tail"
     )
     monkeypatch.setattr(
         recording,
         "MAX_DIAGNOSTIC_MESSAGE",
-        len("message private-prefix") + len("\n[truncated]"),
+        len("message private-error-secret") + len("\n[truncated]"),
     )
     recorder = recording.DeliveryRecorder(sensitive_values=())
     with (
@@ -702,22 +695,21 @@ def test_late_redaction_covers_secrets_across_log_and_error_cuts(
         observed.log_path = str(log)
         msg = "authored error"
         raise RuntimeError(msg)
-    assert "private-middle" in recorder.invocations[0].tool_output
-    assert "private-prefix" in recorder.invocations[0].error
+    assert "private-log-secret" in recorder.invocations[0].tool_output
+    assert "private-error-secret" in recorder.invocations[0].error
     with recorder.invocation(_CommandMetric(), "second", ()) as observed:
         observed.cleanup = "closed"
         commands = current_recorder()
         assert commands is not None
-        commands.add_sensitive_data((secret, "private-suffix", "private-prefix"))
+        commands.add_sensitive_data(("private-log-secret", "private-error-secret"))
     diagnostic = recorder.finish(
         DeliveryIdentity.new(_assignment().attempt),
         started=time.perf_counter(),
         failure=CancelledError("cancelled"),
     )
     encoded = diagnostic.model_dump_json()
-    assert "private-prefix" not in encoded
-    assert "private-middle" not in encoded
-    assert "private-suffix" not in encoded
+    assert "private-log-secret" not in encoded
+    assert "private-error-secret" not in encoded
     assert "[truncated]" in encoded
 
 
@@ -727,8 +719,6 @@ def test_execute_assignment_records_and_persists_observed_gpu_host(
     monkeypatch: pytest.MonkeyPatch,
     science_failure: bool,
 ) -> None:
-    from unittest.mock import Mock
-
     from artisan.execution.local_assignment import PreparedLocalBindings
     from artisan.execution.local_profile import LocalLauncherIdentity
     from artisan.schemas.execution.gpu import NativeGPUAllocation, ObservedGPUHost
@@ -749,22 +739,7 @@ def test_execute_assignment_records_and_persists_observed_gpu_host(
             "driver": {
                 "driver_version": "570.133.20",
                 "device_models": ["NVIDIA A100-SXM4-80GB"],
-                "libcuda_sha256": "a" * 64,
-                "nvidia_smi_sha256": "b" * 64,
             },
-            "libraries": [
-                {
-                    "name": "libcuda.so.1",
-                    "path": "/driver/libcuda.so.1",
-                    "sha256": "a" * 64,
-                },
-                {
-                    "name": "libnvidia-ptxjitcompiler.so.1",
-                    "path": "/driver/libnvidia-ptxjitcompiler.so.1",
-                    "sha256": "c" * 64,
-                },
-            ],
-            "shell_sha256": "d" * 64,
         }
     )
     pixi = tmp_path / "pixi"
@@ -798,13 +773,8 @@ def test_execute_assignment_records_and_persists_observed_gpu_host(
         tools=(),
         pixi=pixi,
         system_env=Path("/usr/bin/env"),
-        launcher=LocalLauncherIdentity(
-            "pixi 0.83.0", "1" * 64, "2" * 64, ("glibc", "2.35")
-        ),
+        launcher=LocalLauncherIdentity("pixi 0.83.0", ("glibc", "2.35")),
         native_gpu=allocation,
-    )
-    monkeypatch.setattr(
-        "artisan.execution.local_assignment.verify_native_gpu_loader", Mock()
     )
     monkeypatch.setattr(PreparedLocalBindings, "verify", lambda *_a, **_kw: None)
     monkeypatch.setattr(
@@ -815,7 +785,7 @@ def test_execute_assignment_records_and_persists_observed_gpu_host(
             pixi=pixi,
             system_env=Path("/usr/bin/env"),
             runtime_env={},
-            command_environment=lambda _root, _witness: IdentityCommandEnvironment(),
+            command_environment=lambda _root: IdentityCommandEnvironment(),
             gpu=self.native_gpu,
         ),
     )
@@ -833,12 +803,14 @@ def test_execute_assignment_records_and_persists_observed_gpu_host(
     )
     captured: list[DeliveryDiagnostics] = []
 
-    def seal(success: SuccessfulDelivery, result: PlanExecution) -> SealedDelivery:
+    def seal(success: SuccessfulDelivery, result: PlanExecution) -> StagedDelivery:
         return stage_retained_result(
             str(tmp_path / "staging"),
             success,
             result.projection,
             result.retained_artifacts,
+            pipeline_run_id="synthetic-pipeline",
+            step_number=0,
             fs=LocalFileSystem(),
         )
 
@@ -875,7 +847,6 @@ def test_execute_assignment_records_and_persists_observed_gpu_host(
         diagnostic.delivery,
         delta_root=delta_root,
         fs=fs,
-        expected_seal_digest=diagnostic.seal_digest,
     )
     assert persisted == diagnostic
 
@@ -913,12 +884,14 @@ def test_execute_assignment_ignores_non_observed_gpu_host_attribute(
 
     captured: list[DeliveryDiagnostics] = []
 
-    def seal(success: SuccessfulDelivery, result: PlanExecution) -> SealedDelivery:
+    def seal(success: SuccessfulDelivery, result: PlanExecution) -> StagedDelivery:
         return stage_retained_result(
             str(tmp_path / "staging"),
             success,
             result.projection,
             result.retained_artifacts,
+            pipeline_run_id="synthetic-pipeline",
+            step_number=0,
             fs=LocalFileSystem(),
         )
 
@@ -973,7 +946,8 @@ class _StderrDiagnosticMetric(_CommandMetric):
 def test_delivery_captures_exit_zero_stderr_truncates_redacts_and_omits_from_publication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from fixtures.candidate_outputs import prepare_scientific
+    from fixtures.candidate_outputs import prepare_scientific, publish_prepared_step
+    from fixtures.retained_acceptance import commit_receipt
     from fixtures.retained_results import retained_case
 
     from artisan.execution.recording import tool_output as tool_output_mod
@@ -1033,8 +1007,8 @@ def test_delivery_captures_exit_zero_stderr_truncates_redacts_and_omits_from_pub
     )
     case = retained_case(tmp_path / "case", kind="metric")
     results, admitted, receipts = prepare_scientific(committer, case)
-    committer.accept(receipts[0])
-    results.publish_step_result(admitted.step_run_id)
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(results, admitted)
     recording.publish_delivery_diagnostics(
         diagnostic, delta_root=committer.delta_root, fs=LocalFileSystem()
     )
@@ -1053,24 +1027,37 @@ def test_delivery_captures_exit_zero_stderr_truncates_redacts_and_omits_from_pub
 def test_interrupted_command_retains_prior_stdout_and_stderr_in_closed_diagnostics(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from artisan.utils.command_supervisor import ManagedCommand
+    from artisan.utils.command_supervisor import ManagedProcess
     from artisan.utils.external_tools import run_command
 
     log = tmp_path / "tool_output.log"
-    original_poll = ManagedCommand.poll
+    original_communicate = ManagedProcess.communicate
     triggered = False
 
-    def cancel_once_logged(self: ManagedCommand) -> None:
-        nonlocal triggered
-        original_poll(self)
-        if not triggered and log.exists():
-            text = log.read_text()
-            if "before-cancel-out\n" in text and "before-cancel-err\n" in text:
-                triggered = True
-                msg = "cancelled mid-command"
-                raise CancelledError(msg)
+    def cancel_once_logged(
+        self: ManagedProcess,
+        on_line: Any = None,
+        *,
+        decode_errors: str = "strict",
+    ) -> tuple[str, str]:
+        def wrapped_line(line: str) -> None:
+            nonlocal triggered
+            if on_line is not None:
+                on_line(line)
+            if not triggered and log.exists():
+                text = log.read_text()
+                if "before-cancel-out\n" in text and "before-cancel-err\n" in text:
+                    triggered = True
+                    msg = "cancelled mid-command"
+                    raise CancelledError(msg)
 
-    monkeypatch.setattr(ManagedCommand, "poll", cancel_once_logged)
+        return original_communicate(
+            self,
+            wrapped_line,
+            decode_errors=decode_errors,  # type: ignore[arg-type]
+        )
+
+    monkeypatch.setattr(ManagedProcess, "communicate", cancel_once_logged)
     recorder = recording.DeliveryRecorder(sensitive_values=())
     command = [
         sys.executable,

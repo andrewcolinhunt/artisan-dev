@@ -86,7 +86,6 @@ def test_registered_list_artifact_rejects_wrong_schema(
     schema = {
         **list_score_type.polars_schema(),
         "pair_values": wrong_type,
-        "logical_commit_id": pl.String,
     }
     pl.DataFrame(schema=schema).write_delta(
         f"{root}/{list_score_type.table_path}",
@@ -105,9 +104,9 @@ def test_manifest_round_trip_for_initialized_store(tmp_path: Path) -> None:
     create_retained_store(root, files, fs=fs)
     assert_retained_store(root, fs)
     assert STORE_FORMAT == "artisan.store"
-    assert STORE_VERSION == 4
+    assert STORE_VERSION == 7
     assert (tmp_path / "delta" / STORE_MANIFEST_PATH).read_bytes() == (
-        b'{"format":"artisan.store","version":4}'
+        b'{"format":"artisan.store","version":7}'
     )
     assert fs.exists(f"{root}/artifacts/file_refs")
     assert fs.exists(f"{root}/artifacts/csvs")
@@ -196,44 +195,44 @@ def test_manifest_alone_does_not_authorize_reading_missing_tables(
             r"Invalid Artisan store manifest \(_artisan/store\.json\); version must be an integer",
         ),
         (
-            b'{"format":"artisan.store","version":3}',
-            r"Unsupported Artisan store version 3 \(supported version: 4\)",
+            b'{"format":"artisan.store","version":6}',
+            r"Unsupported Artisan store version 6 \(supported version: 7\)",
         ),
         (
-            b'{"format":"artisan.store","version":5}',
-            r"Unsupported Artisan store version 5 \(supported version: 4\)",
+            b'{"format":"artisan.store","version":8}',
+            r"Unsupported Artisan store version 8 \(supported version: 7\)",
         ),
         (
-            b'{"format": "artisan.store", "version": 4}',
+            b'{"format": "artisan.store", "version": 7}',
             r"Artisan store manifest \(_artisan/store\.json\) is not canonically encoded",
         ),
         (
-            b'{"version":4,"format":"artisan.store"}',
+            b'{"version":7,"format":"artisan.store"}',
             r"Artisan store manifest \(_artisan/store\.json\) is not canonically encoded",
         ),
         (
-            b'{"format":"artisan.store","version":4}\n',
+            b'{"format":"artisan.store","version":7}\n',
             r"Artisan store manifest \(_artisan/store\.json\) is not canonically encoded",
         ),
         (
             b"{}",
-            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 4\)",
+            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 7\)",
         ),
         (
             b'{"format":"artisan.store"}',
-            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 4\)",
+            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 7\)",
         ),
         (
-            b'{"format":"artisan.store","version":4,"extra":true}',
-            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 4\)",
+            b'{"format":"artisan.store","version":7,"extra":true}',
+            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 7\)",
         ),
         (
-            b'{"format":"other.store","version":4}',
-            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 4\)",
+            b'{"format":"other.store","version":7}',
+            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 7\)",
         ),
         (
-            b'{"format":123,"version":4}',
-            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 4\)",
+            b'{"format":123,"version":7}',
+            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 7\)",
         ),
     ],
 )
@@ -292,7 +291,7 @@ def test_previous_manifest_rejected_even_with_current_tables(
         ),
         (
             b'{"format":"artisan.store","version":1}',
-            r"Unsupported Artisan store version 1 \(supported version: 4\); "
+            r"Unsupported Artisan store version 1 \(supported version: 7\); "
             "open it with the Artisan version that wrote it",
         ),
     ],

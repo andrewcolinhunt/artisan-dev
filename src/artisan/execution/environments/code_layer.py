@@ -12,7 +12,7 @@ import shlex
 import subprocess
 from pathlib import Path
 
-from artisan.execution.environments.wheels import verify_wheel_installation
+from artisan.execution.environments.wheels import install_wheels
 
 LAYER_STARTUP_FILENAME = "_artisan_layer.pth"
 # Some packages locate their data through sys.prefix, which a virtual
@@ -43,7 +43,6 @@ def create_code_layer(
     prefix: Path,
     wheels: tuple[Path, ...],
     package_names: tuple[str, ...],
-    builder_python: Path,
     preparation_lock: int,
 ) -> None:
     """Install local wheels over a dependency prefix without changing it.
@@ -65,8 +64,7 @@ def create_code_layer(
         preparation_lock=preparation_lock,
     )
     python = layer / "bin/python"
-    _install_wheels(builder_python, python, wheels, preparation_lock=preparation_lock)
-    verify_wheel_installation(wheels, interpreter=python)
+    install_wheels(python, wheels, preparation_lock=preparation_lock)
     site = _site_packages(python)
     _reject_shared_names(site, _site_packages(prefix / "bin/python"))
     _link_programs(prefix, layer)
@@ -154,39 +152,10 @@ def _python_output(python: Path, program: str, *arguments: str) -> str:
     ).strip()
 
 
-def _install_wheels(
-    builder_python: Path,
-    target_python: Path,
-    wheels: tuple[Path, ...],
-    *,
-    preparation_lock: int,
-) -> None:
-    _run(
-        [
-            str(builder_python),
-            "-I",
-            "-m",
-            "pip",
-            "--isolated",
-            "--python",
-            str(target_python),
-            "install",
-            "--no-index",
-            "--no-deps",
-            "--no-compile",
-            *map(str, wheels),
-        ],
-        preparation_lock=preparation_lock,
-    )
-
-
 def _run(command: list[str], *, preparation_lock: int) -> None:
     subprocess.run(
         command,
-        env={
-            "PATH": f"{Path(command[0]).parent}{os.pathsep}/usr/bin{os.pathsep}/bin",
-            "PIP_CONFIG_FILE": os.devnull,
-        },
+        env={"PATH": f"{Path(command[0]).parent}{os.pathsep}/usr/bin{os.pathsep}/bin"},
         check=True,
         text=True,
         capture_output=True,

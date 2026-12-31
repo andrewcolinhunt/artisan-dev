@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
 from heapq import nsmallest
 
+import polars as pl
+
 from artisan.execution.exceptions import WORKER_OUTPUT_HEADING
 from artisan.execution.recording.delivery_diagnostics import read_delivery_diagnostics
+from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.assignment import DeliveryIdentity
 from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.step_result_plan import CurrentStepUnits, StepResultPlan
 from artisan.utils.configuration_secrets import safe_text
 from artisan.utils.log_paths import failure_log_relative_path
 from artisan.utils.path import uri_join, uri_parent
@@ -157,26 +159,38 @@ def group_failures(
 
 
 def summarize_failures(
-    plan: StepResultPlan,
+    step_run_id: str,
     run_id: str,
+    failed_count: int,
+    infrastructure_error: str | None,
     first: DeliveryIdentity | None,
     committer: RetainedCommitter,
+    *,
+    failed_deliveries: Mapping[int, DeliveryIdentity] | None = None,
 ) -> FailureSummary:
-    """Group selected resolutions, preserving missing evidence in the total."""
-    selection = plan.selection
-    if not isinstance(selection, CurrentStepUnits):
-        return FailureSummary()
+    """Group failed units for one step attempt from orchestration/units."""
+    rows = (
+        committer.scan_table(TablePath.UNITS)
+        .filter(
+            (pl.col("step_run_id") == step_run_id)
+            & pl.col("status").is_in(["failed", "cancelled"])
+            & pl.col("error").is_not_null()
+        )
+        .sort("unit_index")
+        .select("unit_index", "error")
+        .collect()
+    )
+    deliveries = failed_deliveries or {}
     summary, sample = group_failures(
         (
-            (index, unit.error, unit.failed_delivery)
-            for index, unit in enumerate(selection.units)
-            if unit.error is not None
+            (int(unit_index), str(error), deliveries.get(int(unit_index)))
+            for unit_index, error in rows.iter_rows()
         ),
-        plan.result.failed_count,
-        selection.infrastructure_error,
+        failed_count,
+        infrastructure_error,
         first,
     )
-    pointer = f"Run {safe_text(run_id)} · step attempt {plan.step_run_id}"
+    pointer = f"Run {safe_text(run_id)} · step attempt {step_run_id}"
     if sample is not None and (delivery := sample[1]) is not None:
         example = sample[0]
         pointer += f" · delivery {delivery.delivery_id}"

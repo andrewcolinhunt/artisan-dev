@@ -91,8 +91,7 @@ def test_cached_attempt_records_current_application_selection(tmp_path: Path) ->
             second = pending.result()
             assert second.disposition == StepDisposition.CACHE_HIT, second
             tracker = pipeline_tracker(manager)
-            with tracker.committer._read_snapshot() as read:
-                rows, states = read_step_history(read)
+            rows, states = read_step_history(tracker.committer)
             selected = rows.filter(pl.col("step_run_id") == second.step_run_id)
             assert all(json.loads(value)["application_modules"] == ["json"] for value in selected["compute_options_json"])
             original = rows.filter(pl.col("step_run_id") == first.step_run_id)

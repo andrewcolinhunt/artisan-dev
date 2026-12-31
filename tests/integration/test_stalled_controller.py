@@ -21,18 +21,22 @@ def _stall_first_acceptance(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     """Stop every thread of this process while it accepts its next result."""
     pause = ctypes.PyDLL(None).usleep  # A PyDLL call keeps the interpreter lock.
     pause.argtypes = [ctypes.c_uint]
-    accept = RetainedCommitter.accept_group
+    accept = RetainedCommitter.commit_completed_batch
     stalls = [CLEANUP_SECONDS + 0.5]
     done: list[float] = []
 
-    def accept_group(self: RetainedCommitter, *args: Any, **kwargs: Any) -> Any:
+    def commit_completed_batch(
+        self: RetainedCommitter, *args: Any, **kwargs: Any
+    ) -> Any:
         if stalls:
             seconds = stalls.pop()
             pause(int(seconds * 1e6))
             done.append(seconds)
         return accept(self, *args, **kwargs)
 
-    monkeypatch.setattr(RetainedCommitter, "accept_group", accept_group)
+    monkeypatch.setattr(
+        RetainedCommitter, "commit_completed_batch", commit_completed_batch
+    )
     return done
 
 

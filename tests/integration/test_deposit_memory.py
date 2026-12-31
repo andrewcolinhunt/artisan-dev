@@ -69,10 +69,8 @@ def _submit_second(root: Path, count: int, size: int, *, interrupt: bool) -> Non
         _compare(pipeline, result, count, size, count - 1)
 
 
-def _stop_after_first_table(
-    _boundary: str, _receipt: object, table_path: str | None
-) -> None:
-    if table_path == "artifacts/csvs":
+def _stop_after_first_table(stage: str, table_path: str | None) -> None:
+    if stage == "phase2_content" and table_path == "artifacts/csvs":
         _report(Path(sys.argv[2]))
         os._exit(0)
 

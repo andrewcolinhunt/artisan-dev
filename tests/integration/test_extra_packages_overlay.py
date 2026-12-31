@@ -37,7 +37,7 @@ def _write_overlay_package(root: Path, *, multiplier: float) -> Path:
         dedent(
             """
             [build-system]
-            requires = ["hatchling==1.31.0"]
+            requires = ["hatchling"]
             build-backend = "hatchling.build"
 
             [project]

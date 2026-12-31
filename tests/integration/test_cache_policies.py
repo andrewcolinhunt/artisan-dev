@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import ClassVar
 
 import pytest
-from fixtures.output_references import reused_by
 from fixtures.pipeline_store import pipeline_store, pipeline_tracker
 from fixtures.retained_pipeline import NativePipelineRunner
 
@@ -22,9 +21,12 @@ from artisan.operations.examples import DataGenerator, DataTransformer
 from artisan.orchestration import PipelineManager
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.schemas import CSVArtifact, InputSpec, OutputSpec
+from artisan.schemas.composites.plan import ExecutionRecipe
 from artisan.schemas.enums import CachePolicy
+from artisan.schemas.execution.assignment import AssignmentIdentity
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
+from artisan.storage.core.retained_reader import AcceptedRole
 
 from .conftest import FailingTransformer
 
@@ -72,6 +74,24 @@ def _transform(pipeline: PipelineManager, source: StepResult, **options) -> Step
     )
 
 
+def _assert_reused_outputs(
+    step_run_id: str,
+    recorded: tuple[AcceptedRole, ...],
+    original: tuple[AcceptedRole, ...],
+) -> None:
+    assert [group.role for group in recorded] == [group.role for group in original]
+    for rec_group, orig_group in zip(recorded, original, strict=True):
+        assert len(rec_group.occurrences) == len(orig_group.occurrences)
+        for rec_item, orig_item in zip(
+            rec_group.occurrences, orig_group.occurrences, strict=True
+        ):
+            assert rec_item.artifact == orig_item.artifact
+            assert rec_item.reference.accepted_by == AssignmentIdentity(
+                step_run_id=step_run_id,
+                unit_index=orig_item.reference.accepted_by.unit_index,
+            )
+
+
 def _seed(roots: dict[str, str]) -> tuple[PipelineManager, StepResult]:
     with _pipeline(roots) as (pipeline, _):
         result = _transform(pipeline, _generate(pipeline))
@@ -108,7 +128,7 @@ def test_step_override_controls_whole_step_and_unit_reuse(
         recorded = read_current_step_outputs(
             pipeline_store(current), result.step_run_id
         )
-        assert recorded == reused_by(result.step_run_id, selected)
+        _assert_reused_outputs(result.step_run_id, recorded, selected)
         units = [unit for pack in runner.packs for unit in pack]
         if policy is CachePolicy.STEP_COMPLETED:
             assert result.disposition == StepDisposition.CACHE_HIT
@@ -160,9 +180,11 @@ def test_cache_bypass_precedence_preserves_recipe(
     expected: bool,
 ) -> None:
     original, _source = _seed(pipeline_env)
-    source_recipe = (
-        pipeline_tracker(original).read_admission(_source.step_run_id).recipe
+    source_recipe_json = (
+        pipeline_tracker(original).current_state(_source.step_run_id).recipe_json
     )
+    assert source_recipe_json is not None
+    source_recipe = ExecutionRecipe.model_validate_json(source_recipe_json)
     with _pipeline(pipeline_env, policy=policy, skip_cache=pipeline_skip) as (
         current,
         runner,
@@ -172,10 +194,11 @@ def test_cache_bypass_precedence_preserves_recipe(
         result = _transform(current, generated, skip_cache=step_skip)
         assert result.status == StepStatus.PARTIAL
         units = [unit for pack in runner.packs for unit in pack]
-        assert (
-            pipeline_tracker(current).read_admission(result.step_run_id).recipe
-            == source_recipe
+        result_recipe_json = (
+            pipeline_tracker(current).current_state(result.step_run_id).recipe_json
         )
+        assert result_recipe_json is not None
+        assert ExecutionRecipe.model_validate_json(result_recipe_json) == source_recipe
         assert len(units) == (
             3 if expected else 0 if policy == CachePolicy.STEP_COMPLETED else 1
         )
@@ -291,4 +314,4 @@ def test_cached_creator_chain_keeps_original_output_references(
                     == StepDisposition.CACHE_HIT
                 )
                 assert runner.packs == []
-    assert selections[1] == reused_by(transformed.step_run_id, selections[0])
+    _assert_reused_outputs(transformed.step_run_id, selections[1], selections[0])

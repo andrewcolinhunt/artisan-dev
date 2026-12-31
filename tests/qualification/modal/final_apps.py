@@ -50,9 +50,9 @@ def write_json(path: Path, value: object) -> None:
 def check_sdk_hooks() -> None:
     from modal import runner
 
-    if importlib.metadata.version("modal") != "1.4.1":
-        message = "Qualification App observation requires the pinned Modal SDK"
-        raise ValueError(message)
+    from artisan.modal.runtime import validate_modal_sdk_version
+
+    validate_modal_sdk_version(importlib.metadata.version("modal"))
     for name, names in _SIGNATURES.items():
         function = getattr(runner, name)
         parameters = inspect.signature(function).parameters

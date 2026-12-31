@@ -7,13 +7,11 @@ description: Write or update an Artisan pipeline script that submits operations 
 
 Build the requested workflow from existing operations and composites where
 possible. Inspect available definitions, input/output roles, parameter
-contracts, and static retention boundaries through the catalog
+contracts, and compiled composite wiring through the catalog
 (`artisan op list [--kind {creator,curator,composite}] --load-module <app>`,
-`artisan op describe <name> [--params JSON] [--retention] --load-module <app>`,
-`artisan.registry.describe_retention(...)`, or
-`artisan inspect run describe_operation --load-module <app> --json`); otherwise
-use installed definitions and examples. Do not infer role names from class
-names.
+`artisan op describe <name> [--params JSON] --load-module <app>`, or
+`artisan.registry.describe(...)`); otherwise use installed definitions and
+examples. Do not infer role names from class names.
 
 Use [execution and policies](references/execution-and-policies.md) for wiring
 examples, execution policies, batching, caching, and software preparation, and
@@ -37,9 +35,10 @@ Every submitted step follows one three-bucket retention rule:
 
 Use a composite when creators should share a worker and temporary intermediates;
 use separate steps for independently retained and recoverable results. Before
-paying for compute, check what a step persists and discards with
-`artisan op describe <name> --retention [--params JSON]` (or
-`describe_retention(Definition, params=..., called_operations=...)` in Python).
+paying for compute, inspect declared outputs and composite wiring
+(`composition.exports` and `composition.ephemeral_outputs`) with
+`artisan op describe <name> [--params JSON]` (or
+`artisan.registry.describe(...)` in Python).
 Submit both operations and composites with `pipeline.run` or `pipeline.submit`.
 There is no separate composite submission API. Curators such as ingestion,
 `Filter`, and `Merge` remain top-level steps.

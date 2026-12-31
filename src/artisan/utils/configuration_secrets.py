@@ -7,36 +7,19 @@ import re
 import unicodedata
 from collections.abc import Mapping, Sequence, Set
 from enum import Enum
-from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-import httpx
 from pydantic import BaseModel, SecretBytes, SecretStr
 
-from artisan.utils._attachment_env import COMMAND_ATTACHMENT_ENV
-
 __all__ = [
-    "COMMAND_ATTACHMENT_ENV",
     "credential_url",
     "guessed_credential",
     "possible_credential",
     "safe_text",
     "safe_uri_display",
     "sensitive_environment",
-    "strip_command_attachment",
     "validate_public_env",
 ]
-
-
-def strip_command_attachment(value: Any) -> Any:
-    """Exclude transient command metadata from an authored environment mapping."""
-    if isinstance(value, Mapping):
-        return {
-            key: item
-            for key, item in value.items()
-            if key not in COMMAND_ATTACHMENT_ENV
-        }
-    return value
 
 
 _CREDENTIAL = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_KEY", re.I)
@@ -157,6 +140,7 @@ def sensitive_environment(
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _MAX_SAFE_URI_DISPLAY = 256
+_DNS_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 
 def _normalize_host(host: str | None) -> str:
@@ -166,22 +150,22 @@ def _normalize_host(host: str | None) -> str:
     if "%" in host or any(char.isspace() for char in host):
         msg = "URI host contains invalid characters"
         raise ValueError(msg)
-    value = host
     try:
-        return ipaddress.ip_address(value).compressed.lower()
+        return ipaddress.ip_address(host).compressed.lower()
     except ValueError:
-        try:
-            normalized = (
-                httpx.URL(f"http://{_format_authority(value, None)}")
-                .raw_host.decode("ascii")
-                .lower()
-            )
-        except (UnicodeError, httpx.InvalidURL) as exc:
-            msg = "URI host is invalid"
-            raise ValueError(msg) from exc
+        pass
+    try:
+        normalized = host.encode("idna").decode("ascii").lower()
+    except UnicodeError as exc:
+        msg = "URI host is invalid"
+        raise ValueError(msg) from exc
     if normalized.endswith("."):
         normalized = normalized[:-1]
-    if not normalized or normalized.endswith("."):
+    if (
+        not normalized
+        or len(normalized) > 253
+        or not all(_DNS_LABEL.fullmatch(label) for label in normalized.split("."))
+    ):
         msg = "URI host is invalid"
         raise ValueError(msg)
     return normalized

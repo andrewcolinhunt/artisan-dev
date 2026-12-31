@@ -1,4 +1,4 @@
-"""Immutable scientific input admission, independent of optional diagnostics."""
+"""Transient per-unit worker input staging records."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from artisan.schemas.composites.plan import ExecutionRecipe
 from artisan.schemas.execution.assignment import AssignmentAttempt, ContentDigest
-from artisan.schemas.execution.retained_result import RetainedTableFile
+from artisan.schemas.execution.retained_result import StagedTableFile
 from artisan.schemas.execution.store_view import StoreView
 from artisan.schemas.provenance.projection import BoundaryProjection
 
@@ -20,45 +20,45 @@ class _AdmissionModel(BaseModel):
 
 
 class ManagedCarrier(_AdmissionModel):
-    """Complete managed file identity, separate from an artifact's record hash."""
+    """Complete managed file identity in files_root."""
 
     digest: ContentDigest
     size_bytes: int = Field(ge=0, strict=True)
 
     @property
     def relative_path(self) -> str:
-        """Return the deterministic path within the configured managed files root."""
+        """Return the deterministic path within files_root."""
         return f"carriers/{self.digest[:2]}/{self.digest}.bin"
 
 
 class ManagedArtifactBinding(_AdmissionModel):
-    """Associate externally backed artifact content with its complete carrier."""
+    """Associate an externally backed artifact ID with its carrier digest."""
 
     artifact_id: ContentDigest
     carrier_digest: ContentDigest
 
 
 class AdmissionReference(_AdmissionModel):
-    """Expected immutable record identity, bound by the controller journal."""
+    """Locator identifying one transient staged worker input directory."""
 
     attempt: AssignmentAttempt
     record_digest: ContentDigest
 
 
 class AdmissionRecord(_AdmissionModel):
-    """Required recipe and exact input evidence persisted before dispatch.
+    """Transient recipe and input bundle staged for a worker process.
 
-    An admission holds a copy of all input content, or a ``view``. A view lets a
-    curator query the store as it was when it was admitted, so the content of its
-    inputs stays there. Creators cannot reach the store, so they always get copies.
+    Creators receive staged Parquet copies of their inputs. Curators receive a
+    pinned ``StoreView`` so their input content stays in the store.
     """
 
     domain: Literal["artisan.assignment-admission"] = "artisan.assignment-admission"
+    pipeline_run_id: str = Field(min_length=1, strict=True)
     attempt: AssignmentAttempt
     step_number: int = Field(ge=0, strict=True)
     recipe: ExecutionRecipe
     boundary: BoundaryProjection
-    tables: tuple[RetainedTableFile, ...]
+    tables: tuple[StagedTableFile, ...]
     carriers: tuple[ManagedCarrier, ...] = ()
     external_bindings: tuple[ManagedArtifactBinding, ...] = ()
     access_digest: ContentDigest | None = None

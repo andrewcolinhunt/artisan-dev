@@ -7,7 +7,6 @@ from pathlib import Path
 
 import polars as pl
 import pytest
-from deltalake import DeltaTable
 from fixtures.interrupted_pipeline import (
     interrupt_pipeline,
     open_pipeline,
@@ -17,7 +16,6 @@ from fixtures.interrupted_pipeline import (
 )
 from fsspec.implementations.local import LocalFileSystem
 
-from artisan.errors import StoreIntegrityError
 from artisan.operations.curator import Filter, IngestCSV
 from artisan.orchestration import (
     PipelineManager,
@@ -25,13 +23,13 @@ from artisan.orchestration import (
     abandon_unfinished_step,
     replay_execution,
 )
+from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.store_view import StoreView
 from artisan.storage.core.accepted_membership import ACCEPTED_STEP_VIEW
 from artisan.storage.core.fixed_store_view import capture_store_view, open_store_view
 from artisan.storage.core.table_schemas import FRAMEWORK_SCHEMAS
 from artisan.storage.io.repair import repair_store
 from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.retained_plan import RetainedCommitPlan, retained_table_paths
 from artisan.storage.io.retained_store import open_configured_store
 
 pytestmark = pytest.mark.integration
@@ -41,26 +39,22 @@ def _store(root: Path) -> RetainedCommitter:
     return open_configured_store(str(root / "delta"), fs=LocalFileSystem())
 
 
-def _commit_states(root: Path) -> list[str]:
-    controls = pl.read_delta(str(root / "delta/orchestration/logical_commits"))
-    return controls["state"].to_list()
-
-
 def _take_view(root: Path) -> StoreView:
-    with closing(_store(root)) as store, store._read_snapshot() as read:
-        return capture_store_view(read)
+    with closing(_store(root)) as store:
+        return capture_store_view(store)
 
 
 def _rows(root: Path, view: StoreView, run_ids: list[str]) -> dict[str, list[str]]:
     """Read every table, and what each run accepted, through one view."""
     with closing(_store(root)) as store:
         opened = open_store_view(store, view)
-        frames = {
-            path: opened.scan(path).collect()
-            for path in sorted(
-                {*retained_table_paths(), *(item.value for item in FRAMEWORK_SCHEMAS)}
-            )
-        }
+        table_paths = sorted(
+            {
+                *store._discover_content_tables(),
+                *(item.value for item in FRAMEWORK_SCHEMAS),
+            }
+        )
+        frames = {path: opened.scan(path).collect() for path in table_paths}
         frames["direct edges"] = opened.artifact_edges(direct=True).collect()
         for run_id in run_ids:
             frames[f"accepted {run_id}"] = opened.accepted_membership_df(
@@ -73,7 +67,15 @@ def _rows(root: Path, view: StoreView, run_ids: list[str]) -> dict[str, list[str
     return {name: sorted(map(str, frame.rows())) for name, frame in frames.items()}
 
 
-@pytest.mark.parametrize("location", ["planned", "artifacts/csvs", "step_terminal"])
+def _finished(root: Path, step_run_id: str) -> bool:
+    steps = pl.read_delta(str(root / "delta/orchestration/steps"))
+    statuses = steps.filter(pl.col("step_run_id") == step_run_id)["status"].to_list()
+    return StepStatus.SUCCEEDED.value in statuses
+
+
+@pytest.mark.parametrize(
+    "location", ["before_accept", "artifacts/csvs", "phase3_provenance", "phase4_units"]
+)
 def test_a_view_does_not_change_when_the_store_does(
     tmp_path: Path, location: str
 ) -> None:
@@ -89,7 +91,6 @@ def test_a_view_does_not_change_when_the_store_does(
     runs = [earlier, interrupted]
 
     view = _take_view(tmp_path)
-    assert "planned" in _commit_states(tmp_path)
     before = _rows(tmp_path, view, runs)
     for table in ("orchestration/steps", "artifacts/index", f"accepted {earlier}"):
         assert before[table]
@@ -102,7 +103,7 @@ def test_a_view_does_not_change_when_the_store_does(
     )
     assert not [item for item in report.items if item.classification == "corrupt"]
     assert _rows(tmp_path, view, runs) == before
-    if location != "step_terminal":
+    if not _finished(tmp_path, step_run_id):
         abandon_unfinished_step(
             str(tmp_path / "delta"),
             step_run_id=step_run_id,
@@ -121,52 +122,41 @@ def test_a_view_does_not_change_when_the_store_does(
             retried = submit_source(pipeline, "generate", tmp_path)
             merged = submit_merge(pipeline, retried, "datasets").result()
             assert merged.status is StepStatus.SUCCEEDED, merged.error
-    assert "planned" not in _commit_states(tmp_path)
     assert _rows(tmp_path, view, runs) == before
     assert _rows(tmp_path, _take_view(tmp_path), runs) != before
 
 
-@pytest.mark.parametrize("change", ["removed", "replaced", "renumbered"])
-def test_a_view_of_a_missing_commit_is_an_error(tmp_path: Path, change: str) -> None:
-    with open_pipeline(tmp_path, "run") as pipeline:
-        submit_source(pipeline, "generate", tmp_path).result()
-    view = _take_view(tmp_path)
-    controls = DeltaTable(str(tmp_path / "delta/orchestration/logical_commits"))
-    first = "store_sequence = 3"
-    if change == "removed":
-        controls.delete(first)
-    elif change == "replaced":
-        view = StoreView(sequence=view.sequence, digest="0" * 32)
-    else:
-        controls.update(
-            predicate=first, updates={"store_sequence": str(view.sequence + 1)}
-        )
-    with closing(_store(tmp_path)) as store, pytest.raises(StoreIntegrityError):
-        open_store_view(store, view)
+def test_fixed_view_hides_uncommitted_phase2_artifacts_until_units_settle(
+    tmp_path: Path,
+) -> None:
+    """Crash after phase2_index leaves index rows invisible via committed_index()."""
+    interrupt_pipeline(tmp_path, "generate", None, "phase2_index")
+    raw_index = pl.read_delta(str(tmp_path / "delta/artifacts/index"))
+    assert raw_index.height > 0
 
-
-@pytest.mark.parametrize("change", ["missing", "changed", "changed result", "added"])
-def test_a_view_of_a_damaged_step_row_is_an_error(tmp_path: Path, change: str) -> None:
-    with open_pipeline(tmp_path, "run") as pipeline:
-        submit_source(pipeline, "generate", tmp_path).result()
     view = _take_view(tmp_path)
     with closing(_store(tmp_path)) as store:
-        open_store_view(store, view)
-    path = str(tmp_path / "delta/orchestration/steps")
-    steps = DeltaTable(path)
-    if change == "missing":
-        steps.delete("status = 'running'")
-    elif change == "added":
-        row = pl.read_delta(path).filter(pl.col("status") == "running")
-        row.with_columns(step_run_id=pl.lit("0" * 32)).write_delta(path, mode="append")
-    else:
-        status = "succeeded" if change == "changed result" else "running"
-        steps.update(predicate=f"status = '{status}'", updates={"step_name": "'other'"})
-    with (
-        closing(_store(tmp_path)) as store,
-        pytest.raises(StoreIntegrityError, match="step row"),
-    ):
-        open_store_view(store, view)
+        opened = open_store_view(store, view)
+        visible = opened.scan(TablePath.ARTIFACT_INDEX).collect()
+        assert visible.is_empty()
+
+    report = repair_store(
+        delta_root=str(tmp_path / "delta"),
+        staging_root=str(tmp_path / "staging"),
+        fs=LocalFileSystem(),
+        apply=True,
+    )
+    assert not report.blocking
+    # Earlier pinned view stays empty; a fresh view now sees the settled artifacts.
+    with closing(_store(tmp_path)) as store:
+        assert (
+            open_store_view(store, view)
+            .scan(TablePath.ARTIFACT_INDEX)
+            .collect()
+            .is_empty()
+        )
+        fresh = open_store_view(store, capture_store_view(store))
+        assert fresh.scan(TablePath.ARTIFACT_INDEX).collect().height == raw_index.height
 
 
 def test_a_worker_process_reads_the_view_of_its_run(tmp_path: Path) -> None:
@@ -177,13 +167,14 @@ def test_a_worker_process_reads_the_view_of_its_run(tmp_path: Path) -> None:
     diagnostics = step.metadata["diagnostics"]
     assert diagnostics["total_passed"] == 2
 
-    with closing(_store(tmp_path)) as store, store._read_snapshot() as read:
-        (source,) = [
-            plan.receipt.delivery.delivery_id
-            for plan in read.control_plans()
-            if isinstance(plan, RetainedCommitPlan)
-            and plan.step_run_id == step.step_run_id
-        ]
+    with closing(_store(tmp_path)) as store:
+        (source,) = (
+            store.scan_table(TablePath.UNITS)
+            .filter(pl.col("step_run_id") == step.step_run_id)
+            .select("unit_id")
+            .collect()["unit_id"]
+            .to_list()
+        )
     again = replay_execution(
         source,
         delta_root=str(tmp_path / "delta"),

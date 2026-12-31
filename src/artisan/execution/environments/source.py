@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import stat
+import tomllib
 from collections.abc import Container, Mapping
 from dataclasses import dataclass
 from importlib.resources.abc import Traversable
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal, cast
 
-import tomli
 import yaml  # type: ignore[import-untyped]
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
@@ -69,6 +69,18 @@ _PROJECT_PACKAGING_KEYS = (
     "license-files",
     "dynamic",
 )
+_BUILD_TOOL_TABLES = (
+    "flit",
+    "hatch",
+    "maturin",
+    "meson-python",
+    "pdm",
+    "poetry",
+    "scikit-build",
+    "setuptools",
+    "setuptools_scm",
+    "uv",
+)
 
 
 @dataclass(frozen=True)
@@ -119,8 +131,7 @@ class CapturedEnvironment:
         Args:
             destination: Directory to create.
             only: Source files to write besides the manifest and lock. Defaults to
-                all of them. When omitted, local package README placeholders are
-                also written as empty files for wheel builds.
+                all of them.
             placeholders: Empty files to write for wheels that only other
                 environments install. Defaults to those the source records.
         """
@@ -144,12 +155,6 @@ class CapturedEnvironment:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(b"")
             target.chmod(0o644)
-        if only is None:
-            for name in self.source.readme_placeholders:
-                target = destination / name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(b"")
-                target.chmod(0o644)
 
 
 def base_dependency_paths(
@@ -228,7 +233,7 @@ def read_environment_inputs(
         raise ValueError(msg)
     manifest_name = declaration.manifest.name
     manifest_bytes = source_entry(root, manifest_name).read_bytes()
-    document = tomli.loads(manifest_bytes.decode("utf-8"))
+    document = tomllib.loads(manifest_bytes.decode("utf-8"))
     project = document if manifest_name == "pixi.toml" else document["tool"]["pixi"]
     sections = _selected_sections(project, declaration.name, platform=platform)
     paths = set(_extra_assets(document))
@@ -240,7 +245,6 @@ def read_environment_inputs(
     local_files, placeholders, packages = _locked_local_inputs(
         lock, declaration.name, platform
     )
-    _validate_unselected_metadata(root, local_files)
     paths.update(local_files)
     paths.discard(manifest_name)
     paths.discard("pixi.lock")
@@ -320,7 +324,7 @@ def resolve_overlay_roots(declaration: Environment) -> dict[str, Path]:
         if not pyproject.is_file():
             msg = f"Overlay package requires a pyproject.toml: {overlay_dir}"
             raise ValueError(msg)
-        document = tomli.loads(pyproject.read_bytes().decode("utf-8"))
+        document = tomllib.loads(pyproject.read_bytes().decode("utf-8"))
         project = _table(document.get("project", {}), "overlay project")
         raw_name = project.get("name")
         if not isinstance(raw_name, str) or not raw_name:
@@ -338,29 +342,31 @@ def capture_environment_source(
     inputs: EnvironmentInputs,
     packages: tuple[LocalPackageSource, ...] = (),
 ) -> CapturedEnvironment:
-    """Capture inferred inputs and the qualified backend's selected package files."""
+    """Capture inferred inputs and base local package manifests for Pixi lock checks."""
     if {package.root for package in packages} != {
         package.root for package in inputs.packages
     }:
-        msg = "Every locked local package requires a bounded source snapshot"
+        msg = "Every locked local package requires a captured package descriptor"
         raise ValueError(msg)
     manifest_name = cast(
         "Literal['pixi.toml', 'pyproject.toml']",
         inputs.declaration.manifest.name,
     )
-    overlay_map = dict(inputs.overlay_roots)
     entries: dict[str, Path | Traversable] = {
         path: source_entry(inputs.root, path) for path in inputs.paths
     }
     for package in packages:
-        overlay_dir = overlay_map.get(package.root)
-        for path in package.files:
-            rel = relative_path(path)
-            virtual = str(PurePosixPath(package.root) / rel)
-            if overlay_dir is not None:
-                entries[virtual] = source_entry(overlay_dir, rel)
-            else:
-                entries[virtual] = source_entry(inputs.root, virtual)
+        if is_overlay_root(package.root):
+            continue
+        pkg_manifest = (
+            "pyproject.toml"
+            if package.root == "."
+            else str(PurePosixPath(package.root) / "pyproject.toml")
+        )
+        if pkg_manifest != manifest_name:
+            entry = source_entry(inputs.root, pkg_manifest)
+            if entry.is_file():
+                entries[pkg_manifest] = entry
     if manifest_name in entries or "pixi.lock" in entries:
         msg = (
             "Environment source files must not duplicate raw manifest or lock; "
@@ -368,13 +374,6 @@ def capture_environment_source(
         )
         raise ValueError(msg)
     placeholder_paths = tuple(sorted(set(inputs.placeholders) - entries.keys()))
-    normalized_packages = tuple(
-        package.model_copy(update={"readme_placeholder": None})
-        if (virtual_readme := package.virtual_readme_placeholder) is not None
-        and virtual_readme in entries
-        else package
-        for package in packages
-    )
     records, contents = [], []
     for name in sorted(entries):
         entry = entries[name]
@@ -399,7 +398,7 @@ def capture_environment_source(
             selected_manifest_sha256=inputs.selected_manifest_sha256,
             selected_lock_sha256=inputs.selected_lock_sha256,
             files=tuple(records),
-            packages=normalized_packages,
+            packages=tuple(sorted(packages, key=lambda item: item.root)),
             placeholders=placeholder_paths,
         ),
         tuple(contents),
@@ -509,16 +508,21 @@ def _project_manifest_digest(
             for key in _PROJECT_PACKAGING_KEYS
             if key in project_table
         }
-        payload["build_system"] = _table(
-            document.get("build-system", {}), "build-system"
-        )
+        build_system = _table(document.get("build-system", {}), "build-system")
+        payload["build_system"] = build_system
         tool_table = _table(document.get("tool", {}), "tool")
-        hatch_table = _table(tool_table.get("hatch", {}), "hatch")
-        payload["hatch"] = {
-            key: hatch_table[key]
-            for key in ("build", "metadata", "version")
-            if key in hatch_table
+        selected_tools = set(_BUILD_TOOL_TABLES)
+        backend = build_system.get("build-backend")
+        if isinstance(backend, str) and backend:
+            backend_root = backend.split(".", 1)[0].split(":", 1)[0]
+            if backend_root not in {"pixi", "dexterity-artisan"}:
+                selected_tools.add(backend_root)
+                selected_tools.add(backend_root.split("_", 1)[0])
+        build_tools = {
+            key: tool_table[key] for key in sorted(selected_tools) if key in tool_table
         }
+        if build_tools:
+            payload["build_tools"] = build_tools
     return hashlib.sha256(
         b"artisan.manifest-slice\0" + canonical_json_bytes(payload)
     ).hexdigest()
@@ -751,30 +755,6 @@ def _locked_platform_subdirs(value: object) -> dict[str, str]:
     return subdirs
 
 
-def _validate_unselected_metadata(
-    root: Path | Traversable, paths: tuple[str, ...]
-) -> None:
-    """Supply only static metadata needed by Pixi's whole-workspace lock check."""
-    for path in paths:
-        if PurePosixPath(path).name != "pyproject.toml":
-            continue
-        document = tomli.loads(source_entry(root, path).read_bytes().decode("utf-8"))
-        project, build = document.get("project", {}), document.get("build-system", {})
-        hatch = document.get("tool", {}).get("hatch", {})
-        if (
-            project.get("dynamic")
-            or not isinstance(project.get("name"), str)
-            or not isinstance(project.get("version"), str)
-            or build.get("build-backend") != "hatchling.build"
-            or "backend-path" in build
-            or hatch.get("version")
-            or hatch.get("metadata", {}).get("hooks")
-            or hatch.get("build", {}).get("hooks")
-        ):
-            msg = "Unselected local dependencies require static Hatch metadata for canonical lock validation; supply an ordinary wheel"
-            raise ValueError(msg)
-
-
 def _try_parse_version(raw: object) -> Version | None:
     if not isinstance(raw, str) or not raw:
         return None
@@ -857,7 +837,7 @@ def _base_locked_package_versions(
             )
             entry = source_entry(base_root, pyproject_rel)
             if entry.is_file():
-                pkg_doc = tomli.loads(entry.read_bytes().decode("utf-8"))
+                pkg_doc = tomllib.loads(entry.read_bytes().decode("utf-8"))
                 project = pkg_doc.get("project", {})
                 if isinstance(project, dict):
                     versions[pkg.name] = _try_parse_version(project.get("version"))
@@ -900,7 +880,7 @@ def _read_overlay_packages(
         if not pyproject.is_file():
             msg = f"Overlay package requires a pyproject.toml: {overlay_dir}"
             raise ValueError(msg)
-        document = tomli.loads(pyproject.read_bytes().decode("utf-8"))
+        document = tomllib.loads(pyproject.read_bytes().decode("utf-8"))
         project = _table(document.get("project", {}), "overlay project")
         raw_name = project.get("name")
         raw_version = project.get("version")

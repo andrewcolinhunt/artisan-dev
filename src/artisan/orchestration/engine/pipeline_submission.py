@@ -150,6 +150,11 @@ def freeze_submission(
     if not isinstance(cast(object, cache_policy), CachePolicy):
         msg = "cache_policy must be a CachePolicy member or None"
         raise TypeError(msg)
+    if isinstance(failure_policy, str):
+        failure_policy = FailurePolicy(failure_policy)
+    elif not isinstance(cast(object, failure_policy), FailurePolicy):
+        msg = "failure_policy must be a FailurePolicy member or string"
+        raise TypeError(msg)
     instance = instantiate_parameters(definition, params)
     batch_patch = _model_patch(batch_strategy, BatchStrategy)
     tool_patch = (

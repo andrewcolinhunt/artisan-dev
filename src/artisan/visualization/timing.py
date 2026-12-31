@@ -26,8 +26,8 @@ from artisan.errors import StoreIntegrityError
 from artisan.schemas.execution.command_record import CommandRecording
 
 if TYPE_CHECKING:
-    from artisan.inspection.models import ExecutionCommands
     from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
+    from artisan.visualization._models import ExecutionCommands
 
 
 class PipelineTimings:
@@ -435,7 +435,7 @@ _EXECUTION_STATS_SCHEMA = {
 def _validate_execution_commands(
     value: object, execution_run_id: str
 ) -> ExecutionCommands:
-    from artisan.inspection.models import ExecutionCommands
+    from artisan.visualization._models import ExecutionCommands
 
     try:
         commands = ExecutionCommands.model_validate(value)

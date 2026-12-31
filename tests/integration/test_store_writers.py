@@ -10,7 +10,6 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
 
 import polars as pl
 import pytest
@@ -24,10 +23,7 @@ from fixtures.interrupted_pipeline import (
 from fsspec.implementations.local import LocalFileSystem
 
 from artisan import cli
-from artisan.errors import (
-    StoreIntegrityError,
-    StoreInUseError,
-)
+from artisan.errors import StoreInUseError
 from artisan.operations.examples import Wait
 from artisan.orchestration import (
     PipelineManager,
@@ -36,7 +32,6 @@ from artisan.orchestration import (
     replay_execution,
 )
 from artisan.schemas.orchestration.step_lifecycle import CancellationStatus
-from artisan.storage.core.assignment_schema import ASSIGNMENT_DECISIONS_PATH
 from artisan.storage.io.repair import (
     AbandonStepResult,
     RepairReport,
@@ -98,14 +93,15 @@ def _group_step(root: Path) -> str:
 
 
 def _winners(root: Path, step_run_id: str) -> int:
-    decisions = pl.read_delta(f"{root}/delta/{ASSIGNMENT_DECISIONS_PATH}")
-    return decisions.filter(
-        (pl.col("action") == "claim") & (pl.col("step_run_id") == step_run_id)
+    units = pl.read_delta(f"{root}/delta/orchestration/units")
+    return units.filter(
+        pl.col("status").is_in(["completed", "reused"])
+        & (pl.col("step_run_id") == step_run_id)
     ).height
 
 
 def test_repair_is_refused_while_another_run_writes(tmp_path: Path) -> None:
-    interrupt_pipeline(tmp_path, "generate", None, "planned")
+    interrupt_pipeline(tmp_path, "generate", None, "before_accept")
     with competing_writer(tmp_path, "commit") as (process, _):
         with pytest.raises(StoreInUseError):
             _repair(tmp_path)
@@ -224,9 +220,6 @@ def test_resume_accepts_every_unit_of_a_killed_group_commit(tmp_path: Path) -> N
     with _resume(tmp_path, held["run_id"]) as resumed:
         assert resumed[-1].step_run_id == step_run_id
         assert resumed[-1].status is StepStatus.SUCCEEDED
-    assert pl.read_delta(f"{tmp_path}/delta/orchestration/logical_commits")[
-        "state"
-    ].unique().to_list() == ["complete"]
     assert _winners(tmp_path, step_run_id) == 2
     assert not _repair(tmp_path).blocking
 
@@ -239,8 +232,8 @@ def test_pipeline_cancel_during_a_group_commit_keeps_its_units(
         source = submit_source(pipeline, "generate", tmp_path)
         assert source.result().status is StepStatus.SUCCEEDED
 
-        def checkpoint(reached: str, _receipt: Any, _table_path: str | None) -> None:
-            if reached == "planned" and not committing.is_set():
+        def checkpoint(stage: str, _table_path: str | None) -> None:
+            if stage == "phase3_provenance" and not committing.is_set():
                 committing.set()
                 assert release.wait(30)
 
@@ -259,20 +252,16 @@ def test_pipeline_cancel_during_a_group_commit_keeps_its_units(
     assert not _repair(tmp_path).blocking
 
 
-def test_take_over_during_a_commit_asks_to_stop_the_controller_and_repair(
-    tmp_path: Path,
-) -> None:
+def test_repair_recovers_a_controller_killed_during_a_commit(tmp_path: Path) -> None:
     with competing_writer(tmp_path, "commit") as (process, _held):
         step_run_id = _only_step(tmp_path)
-        with pytest.raises(
-            StoreIntegrityError,
-            match=r"controller has stopped, then run `artisan store repair --apply`",
-        ):
-            _abandon(tmp_path, step_run_id, take_over=True)
+        with pytest.raises(StoreInUseError):
+            _abandon(tmp_path, step_run_id)
         process.kill()
         process.wait()
-        _repair(tmp_path)
-        assert _abandon(tmp_path, step_run_id).preserved_units == 1
+        report = _repair(tmp_path)
+        assert not report.blocking
+        assert _winners(tmp_path, step_run_id) == 1
 
 
 @pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
@@ -318,8 +307,8 @@ def test_managers_in_one_process_commit_equal_content_at_the_same_time(
 ) -> None:
     together = threading.Barrier(2)
 
-    def checkpoint(reached: str, _receipt: Any, _table_path: str | None) -> None:
-        if reached == "planned":
+    def checkpoint(stage: str, _table_path: str | None) -> None:
+        if stage == "phase2_index":
             with suppress(threading.BrokenBarrierError):
                 together.wait(timeout=2)
 

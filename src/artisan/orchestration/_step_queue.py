@@ -83,12 +83,13 @@ class RunSteps:
     @staticmethod
     def _settled(step: UnitStep, result: StepResult) -> None:
         if step.progress:
-            selected, step.results.completed_source = (
-                step.results.completed_source,
-                None,
-            )
             with suppress(Exception):
-                step.progress.settle(result, selected, step.tracker.committer)
+                step.progress.settle(
+                    result,
+                    step.tracker.committer,
+                    infrastructure_error=step._last_infrastructure_error,
+                    failed_deliveries=step._last_failed_deliveries,
+                )
 
     def wait_to_start(self, step: UnitStep, inputs: FrozenPipelineInputs) -> None:
         """Wait for dependencies and refuse to start beside an unresolved worker."""

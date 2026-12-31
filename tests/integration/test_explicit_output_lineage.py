@@ -518,9 +518,7 @@ def test_missing_declaration_never_falls_back_to_names(
     from artisan.orchestration.engine.retained_execution_query import (
         read_retained_execution_membership,
     )
-    from artisan.storage.core.execution_source import (
-        FailedScientificExecutionSource,
-    )
+    from artisan.storage.core.execution_source import UnitExecutionSource
 
     members = [
         item
@@ -531,4 +529,5 @@ def test_missing_declaration_never_falls_back_to_names(
     ]
     assert len(members) == 1
     source = members[0].source
-    assert isinstance(source, FailedScientificExecutionSource) is omit
+    assert isinstance(source, UnitExecutionSource)
+    assert source.is_failed is omit

@@ -67,7 +67,8 @@ class UnitFileSystem:
         """
         if self._is_private(path):
             return self._fs.open(path, mode, **kwargs)
-        read = self._own_carrier(path)
+        with self._noting_failure():
+            read = self._own_carrier(path)
         if read is None or mode not in READ_MODES or set(kwargs) - READ_OPTIONS:
             self._view.note_wider_read()
             return self._fs.open(path, mode, **kwargs)

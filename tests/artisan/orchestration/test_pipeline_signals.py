@@ -498,8 +498,9 @@ def test_collected_failed_pipeline_does_not_keep_an_idle_registration_alive(
 
 _CHILD = r'''
 import json, os, pathlib, signal, sys, threading, time
+from concurrent.futures import CancelledError
 from artisan.orchestration.engine.pipeline_signals import register_pipeline_signals
-from artisan.utils.command_supervisor import CommandSupervisor, ManagedCommand
+from artisan.utils.command_supervisor import CommandScope, ManagedProcess
 root = pathlib.Path(sys.argv[1])
 signal.alarm(25)
 program = """
@@ -516,12 +517,12 @@ while not pathlib.Path(sys.argv[1]).exists(): time.sleep(.01)
 signal.alarm(20)
 time.sleep(30)
 """
-owners = [CommandSupervisor.start(), CommandSupervisor.start()]
+scopes = [CommandScope(), CommandScope()]
 commands = []
 settled = set()
 try:
-    for i, owner in enumerate(owners):
-        commands.append(ManagedCommand(owner.attachment, [sys.executable,'-c',program,str(root/f'{i}.pid')],dict(os.environ),None,merged=False,external=False))
+    for i, scope in enumerate(scopes):
+        commands.append(ManagedProcess([sys.executable,'-c',program,str(root/f'{i}.pid')],dict(os.environ),None,merged=False,external=False,scope=scope))
     deadline = time.monotonic()+5
     while not all((root/f'{i}.pid').exists() for i in range(2)):
         assert time.monotonic()<deadline
@@ -531,7 +532,6 @@ try:
         def cancel(self):
             self.off_main=threading.current_thread() is not threading.main_thread()
             commands[0].interrupt(RuntimeError('owned signal cancellation'))
-            commands[0].communicate()
             settled.add(0)
             self.done.set()
     target=Target()
@@ -539,18 +539,21 @@ try:
     (root/'ready').write_text(str(os.getpid()))
     assert target.done.wait(12)
     token.drain_request()
-    assert owners[0].finish(time.monotonic()+2).state=='closed'
+    assert scopes[0].finish(time.monotonic()+2).state=='closed'
     assert not pathlib.Path('/proc', (root/'0.pid').read_text()).exists()
     assert pathlib.Path('/proc', (root/'1.pid').read_text()).exists()
-    assert commands[1].poll() is None
+    commands[1].wait_for_launch()
+    assert commands[1].state == 'running'
     token.release()
     (root/'result.json').write_text(json.dumps({'off_main':target.off_main,'closed':commands[0].state,'sibling':commands[1].state,'helper_closed':not token._thread.is_alive()}))
 finally:
-    for owner in owners: owner.request_close(time.monotonic()+3)
+    for scope in scopes: scope.request_close(time.monotonic()+3, immediate=True)
     for i, command in enumerate(commands):
-        if i not in settled: command.communicate()
+        if i not in settled:
+            try: command.communicate()
+            except CancelledError: pass
         command.dispose()
-    for owner in owners: assert owner.finish(time.monotonic()+3).state=='closed'
+    for scope in scopes: assert scope.finish(time.monotonic()+3).state=='closed'
 '''
 
 _ESCALATION = r"""

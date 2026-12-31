@@ -91,9 +91,9 @@ def execute_worker_call[ResultT](
     Software identity is selected during admission. Durable replay data never
     enters this live-object transport path without controller admission.
     """
-    from artisan.utils.command_supervisor import validate_worker_attachment
+    from artisan.utils.command_supervisor import check_command_scope
 
-    validate_worker_attachment()
+    check_command_scope()
     if hashlib.sha256(call.payload).hexdigest() != call.header.payload_sha256:
         msg = "Submitted worker payload does not match its transport header"
         raise ValueError(msg)

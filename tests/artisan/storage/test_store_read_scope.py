@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from pathlib import Path
 
 import polars as pl
 import pytest
-from fixtures.candidate_outputs import prepare_scientific
+from fixtures.candidate_outputs import prepare_scientific, publish_prepared_step
+from fixtures.retained_acceptance import commit_receipt
 from fixtures.retained_readers import admit_read_case
 from fixtures.retained_results import (
     RetainedCase,
@@ -29,13 +28,13 @@ from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.metric import MetricArtifact
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.storage_config import StorageConfig
+from artisan.schemas.execution.store_snapshot import StoreSnapshot
 from artisan.schemas.specs.output_spec import OutputSpec
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.fixed_store_view import FixedStoreView, capture_store_snapshot
 from artisan.storage.core.provenance_store import ProvenanceStore
 from artisan.storage.core.store_read_scope import RetainedStoreReadScope
 from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.retained_read import RetainedReadSnapshot
 from artisan.storage.io.retained_store import create_retained_store
 from artisan.utils.path import uri_join
 
@@ -101,7 +100,7 @@ def _measurement(name: str, *, hidden: bool = False) -> RetainedCase:
 
 def _accept(committer: RetainedCommitter, case: RetainedCase, step: str) -> None:
     _, receipt = admit_read_case(committer, case, step_run_id=step * 32)
-    committer.accept(receipt)
+    commit_receipt(committer, receipt)
 
 
 def _artifact_id(artifact: Artifact) -> str:
@@ -155,29 +154,29 @@ def test_nested_queries_share_one_snapshot_and_release_after_failure(
     case = _measurement("score")
     _accept(committer, case, "a")
     primary = next(iter(case.boundary.values())).artifact_id
+    metric_id = next(iter(case.artifacts.values())).artifact_id
     assert primary is not None
+    assert metric_id is not None
     store = _store(committer)
     assert isinstance(store._read_scope, RetainedStoreReadScope)
     reader = store._read_scope.committer
-    original = reader._read_snapshot
+    original = reader.capture_snapshot
     snapshots = 0
 
-    @contextmanager
-    def count() -> Iterator[RetainedReadSnapshot]:
+    def count() -> StoreSnapshot:
         nonlocal snapshots
         snapshots += 1
-        with original() as read:
-            yield read
+        return original()
 
-    monkeypatch.setattr(reader, "_read_snapshot", count)
+    monkeypatch.setattr(reader, "capture_snapshot", count)
     assert store.get_associated({primary}, "metric")[primary]
     assert snapshots == 1
-    with pytest.raises(ArtifactIntegrityError, match="not 'metric'"):
-        store.get_artifact(primary, "metric")
+    with pytest.raises(ArtifactIntegrityError, match="not 'csv'"):
+        store.get_artifact(metric_id, "csv")
     assert snapshots == 2
     assert store._read_scope is not None
     assert store._read_scope.view is None
-    assert store.get_artifact(primary) is not None
+    assert store.get_artifact(metric_id) is not None
     assert snapshots == 3
 
 
@@ -213,8 +212,8 @@ def test_same_store_concurrent_queries_have_distinct_views(
 ) -> None:
     case = _measurement("score")
     _accept(committer, case, "a")
-    primary = next(iter(case.boundary.values())).artifact_id
-    assert primary is not None
+    metric_id = next(iter(case.artifacts.values())).artifact_id
+    assert metric_id is not None
     store = _store(committer)
     entered = threading.Event()
     release = threading.Event()
@@ -235,11 +234,11 @@ def test_same_store_concurrent_queries_have_distinct_views(
     def second_query() -> str | None:
         assert store._view is None
         second_entered.set()
-        return store.get_artifact_type(primary)
+        return store.get_artifact_type(metric_id)
 
     monkeypatch.setattr(store, "_scan", scan)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(store.get_artifact_type, primary)
+        first = pool.submit(store.get_artifact_type, metric_id)
         try:
             assert entered.wait(10)
             second = pool.submit(second_query)
@@ -247,8 +246,8 @@ def test_same_store_concurrent_queries_have_distinct_views(
             assert not second.done()
         finally:
             release.set()
-        assert first.result(timeout=15) == "csv"
-        assert second.result(timeout=15) == "csv"
+        assert first.result(timeout=15) == "metric"
+        assert second.result(timeout=15) == "metric"
     assert len(views) == 2
     assert views[0] is not views[1]
     assert store._view is None
@@ -334,28 +333,21 @@ def test_provenance_reuses_artifact_store_scope_and_checks_its_binding(
         )
 
 
-@pytest.mark.parametrize("changed", ["timestamp", "removed"])
-def test_fresh_provenance_names_require_verified_current_terminal(
-    committer: RetainedCommitter, tmp_path: Path, changed: str
+def test_fresh_provenance_names_reject_corrupt_step_history(
+    committer: RetainedCommitter, tmp_path: Path
 ) -> None:
     results, admitted, receipts = prepare_scientific(
         committer, retained_case(tmp_path, kind="alias")
     )
-    committer.accept(receipts[0])
-    results.publish_step_result(admitted.step_run_id)
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(results, admitted)
     store = _store(committer)
-    assert store.provenance.load_step_name_map()
+    assert store.provenance.load_step_name_map() == {7: "produce"}
     path = uri_join(committer.delta_root, TablePath.STEPS.value)
     rows = pl.read_delta(path)
-    if changed == "removed":
-        rows = rows.filter(pl.col("status") != "succeeded")
-    else:
-        rows = rows.with_columns(
-            pl.when(pl.col("status") == "succeeded")
-            .then(pl.col("timestamp") + pl.duration(days=1))
-            .otherwise(pl.col("timestamp"))
-            .alias("timestamp")
-        )
-    rows.write_delta(path, mode="overwrite")
+    # Duplicate state_sequence corrupts step history.
+    rows.with_columns(pl.lit(0, dtype=pl.Int32).alias("state_sequence")).write_delta(
+        path, mode="overwrite"
+    )
     with pytest.raises(StoreIntegrityError):
         store.provenance.load_step_name_map()

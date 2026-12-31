@@ -23,8 +23,6 @@ dependencies = [
     "deltalake>=1.4.0",
     "fsspec",
     "graphviz",
-    "griffe",
-    "httpx",
     "ipython",
     "ipywidgets",
     "matplotlib",
@@ -35,17 +33,15 @@ dependencies = [
     "python-dotenv",
     "PyYAML>=6,<7",
     "rich",
-    "tomli>=2.4,<3",
+    "uv>=0.5",
     "xxhash",
 ]
 
 [project.optional-dependencies]
-modal = ["modal==1.4.1"]
-mcp = ["fastmcp>=3.4.0", "pydantic-settings", "typer"]
+modal = ["modal>=1.3,<2"]
 
 [project.scripts]
 artisan = "artisan.cli:main"
-artisan-mcp = "artisan_mcp.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/dexterity-systems/artisan"
@@ -59,11 +55,11 @@ requires = ["hatchling>=1.27,<1.32"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/artisan", "src/artisan_mcp"]
+packages = ["src/artisan"]
 exclude = ["/src/artisan/_version.py"]
 
 [tool.hatch.build.targets.wheel.force-include]
-"skills" = "artisan/inspection/_skills"
+"skills" = "artisan/skills/_skills"
 
 [tool.hatch.build.targets.sdist]
 exclude = ["/.agents/skills", "/.claude", "/src/artisan/_version.py"]
@@ -91,22 +87,16 @@ ipykernel = "*"
 graphviz = "*"
 
 # Core scientific packages
-pandas = ">=2.2"
 matplotlib = "*"
-seaborn = "*"
 
 [tool.pixi.pypi-dependencies]
 dexterity-artisan = { path = ".", editable = true }
 
 # Essential packages
-rootutils = ">=1.0"
 rich = "*"
-beartype = "*"
 pydantic = "*"
 fsspec = "*"
-griffe = "*"          # Google-style docstring parsing for agent-facing schemas
-starlette = "*"
-fastapi = "*"
+uv = ">=0.5"
 
 # Lineage tracking dependencies
 xxhash = "*"           # Fast hashing for file tracking
@@ -120,8 +110,7 @@ pyarrow = ">=26.0.0"    # Bounded Parquet row-group reading and writing
 graphviz = "*"          # Python bindings for Graphviz (provenance graph visualization)
 
 # Cloud compute routing
-modal = "*"             # Modal SDK for remote compute routing
-httpx = "*"             # Redaction of URLs in persisted configuration
+modal = ">=1.3,<2"      # Modal SDK for remote compute routing
 python-dotenv = "*"     # Read local environment configuration
 
 # =============================================================================
@@ -138,34 +127,16 @@ jupyterlab = ">=4.5.0,<5"
 pytest = "*"
 pytest-xdist = "*"  # Parallel test execution
 nbval = "*"  # Notebook execution as pytest items (see [tool.pytest.ini_options] markers)
-python-multipart = "*"
 
 # Linting and formatting
 ruff = "==0.13.2"
 pre-commit = "=4.3.0,<5"
 mypy = "==1.18.2"
 
-# Visualization
-bokeh = ">=3.1.0"
-
-# Utilities
-absl-py = ">=2.3.1,<3"
-
 [tool.pixi.feature.dev.pypi-dependencies]
-# Debugging
-icecream = "*"
-
 # Packaging
 build = ">=1.4.0,<2"
 twine = ">=6.2.0,<7"
-
-# =============================================================================
-# MCP FEATURE - Model Context Protocol server (dexterity-artisan[mcp] extra)
-# =============================================================================
-[tool.pixi.feature.mcp.pypi-dependencies]
-fastmcp = ">=3.4.0"
-pydantic-settings = "*"
-typer = "*"
 
 # =============================================================================
 # DOCS FEATURE - Documentation packages (Jupyter Book 2)
@@ -184,7 +155,7 @@ mystmd = ">=1.3.0"
 # =============================================================================
 [tool.pixi.environments]
 default = { solve-group = "default" }
-dev = { features = ["dev", "mcp"], solve-group = "default" }
+dev = { features = ["dev"], solve-group = "default" }
 docs = { features = ["docs"], solve-group = "default" }
 
 # =============================================================================
@@ -247,7 +218,7 @@ markers = [
 # without it and with `files = ["src", "tests"]` mypy sees the same file
 # under both `src.artisan.*` and `artisan.*` and aborts.
 mypy_path = "src"
-files = ["src/artisan", "src/artisan_mcp", "tests"]
+files = ["src/artisan", "tests"]
 exclude = "^_dev/"
 python_version = "3.12"
 warn_return_any = true
@@ -270,8 +241,6 @@ ignore_errors = true
 # Optional libraries may lack stubs or be absent from isolated hook environments.
 [[tool.mypy.overrides]]
 module = [
-    "fastapi",
-    "fastapi.*",
     "fsspec.*",
     "jsonschema",
     "jsonschema.*",
@@ -326,12 +295,6 @@ ignore = [
 ]
 isort.required-imports = ["from __future__ import annotations"]
 
-# Typer/FastAPI declare CLI options and dependencies as call-valued defaults
-# (typer.Option(...), typer.Argument(...)); these are immutable descriptors,
-# not the mutable-default footgun B008 targets.
-[tool.ruff.lint.flake8-bugbear]
-extend-immutable-calls = ["typer.Option", "typer.Argument"]
-
 [tool.ruff.lint.per-file-ignores]
 # Src: ARG001/ARG002 — many methods implement protocol / abstract-base
 # signatures and keep unused args for interface conformance. The caller
@@ -339,7 +302,7 @@ extend-immutable-calls = ["typer.Option", "typer.Argument"]
 # not an option.
 "src/**" = ["ARG001", "ARG002"]
 # Tests: allow unused fixture args (ARG — capsys/monkeypatch declared to
-# activate), late imports (E402 — rootutils setup before project imports),
+# activate), late imports (E402 — fixture/path setup before project imports),
 # prints (T20 — diagnostic output in debugging tests), pytest-style rules
 # that are legitimate in many test patterns (B017 broad-exception raises,
 # PT011/012/017/019, RUF043 ambiguous-regex), and PLW2901 (loop variable

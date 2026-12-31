@@ -11,6 +11,7 @@ from artisan.utils.configuration_secrets import (
     credential_url,
     guessed_credential,
     possible_credential,
+    safe_uri_display,
     sensitive_environment,
     validate_public_env,
 )
@@ -217,3 +218,53 @@ def test_public_environment_is_explicit_and_does_not_discard_secrets():
     assert sensitive_environment(env, ("ROOT",)) == {"MODE": "private-mode"}
     assert not credential_url("/opt/application")
     assert not guessed_credential("ROOT", "/opt/application")
+
+
+@pytest.mark.parametrize(
+    ("uri", "expected"),
+    [
+        (
+            "https://user:secret@Example.COM:443/a/b?sig=1#frag",
+            "https://example.com/a/b",
+        ),
+        ("http://EXAMPLE.COM.:80/path", "http://example.com/path"),
+        ("https://example.com:8443/v1", "https://example.com:8443/v1"),
+        ("https://münchen.de/data?token=secret", "https://xn--mnchen-3ya.de/data"),
+        ("http://127.0.0.1:8080/health?x=1", "http://127.0.0.1:8080/health"),
+        ("http://[2001:0db8::1]:8080/v1?x=1", "http://[2001:db8::1]:8080/v1"),
+    ],
+)
+def test_safe_uri_display_normalizes_valid_uris_and_strips_secrets(
+    uri: str, expected: str
+) -> None:
+    assert safe_uri_display(uri) == expected
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        123,
+        "",
+        "no-scheme/path",
+        "http://[a:b]/path",
+        "http://bad..example.com/path",
+        "http://-leading.example.com/path",
+        "http://trailing-.example.com/path",
+        "http://bad_host.example.com/path",
+        "http://host%20name/path",
+        "http://host\nname/path",
+        "http://./path",
+        "http://example.com../path",
+        "http://" + ("a" * 64) + ".example.com/path",
+    ],
+)
+def test_safe_uri_display_rejects_invalid_hosts_and_uris(uri: object) -> None:
+    assert safe_uri_display(uri) == "<invalid URI>"
+
+
+def test_normalize_host_rejects_colon_and_invalid_idna() -> None:
+    from artisan.utils.configuration_secrets import _normalize_host
+
+    for bad in ("a:b", "example..com", ".", "-bad.com", "bad-.com", "bad_label.com"):
+        with pytest.raises(ValueError, match="URI host"):
+            _normalize_host(bad)

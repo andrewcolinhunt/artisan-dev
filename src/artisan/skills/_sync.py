@@ -65,7 +65,6 @@ def _read_manifest(target_dir: Path) -> SkillSyncManifest | None:
             error_type="config",
             field="target_dir",
             hint="Remove or repair .artisan-skills.json and re-run `artisan skills sync`.",
-            recovery_hint="CHECK_INPUT",
         )
     try:
         return SkillSyncManifest.model_validate_json(path.read_text(encoding="utf-8"))
@@ -76,7 +75,6 @@ def _read_manifest(target_dir: Path) -> SkillSyncManifest | None:
             error_type="config",
             field="target_dir",
             hint="Fix or delete .artisan-skills.json and re-run `artisan skills sync`.",
-            recovery_hint="CHECK_INPUT",
         ) from None
 
 
@@ -269,6 +267,32 @@ def _apply_projection(
     return True
 
 
+def _projections_match(
+    *,
+    target: Path,
+    skill_dir: Path,
+    skill_name: str,
+    expected_digest: str,
+    effective_projections: tuple[ProjectionName, ...],
+    previous_projections: set[ProjectionName],
+    effective_mode: ProjectionMode,
+) -> bool:
+    for projection in effective_projections:
+        if not _projection_matches(
+            canonical_skill_dir=skill_dir,
+            proj_root=_projection_dir(target, projection),
+            skill_name=skill_name,
+            expected_digest=expected_digest,
+            mode=effective_mode,
+        ):
+            return False
+    for disabled in sorted(previous_projections - set(effective_projections)):
+        disabled_entry = _projection_dir(target, disabled) / skill_name
+        if disabled_entry.exists() or disabled_entry.is_symlink():
+            return False
+    return True
+
+
 def sync_skills(
     *,
     target_dir: str | Path = DEFAULT_TARGET_DIR,
@@ -307,36 +331,12 @@ def sync_skills(
         all_agents=all_agents,
         copy=copy,
     )
-
-    if check:
-        return _check_sync_state(
-            target=target,
-            loaded=loaded,
-            existing=existing,
-            effective_projections=effective_projections,
-            effective_mode=effective_mode,
-        )
-
-    return _apply_sync(
-        target=target,
-        loaded=loaded,
-        existing=existing,
-        effective_projections=effective_projections,
-        effective_mode=effective_mode,
-        force=force,
-    )
-
-
-def _check_sync_state(
-    *,
-    target: Path,
-    loaded: dict[str, LoadedSkill],
-    existing: SkillSyncManifest | None,
-    effective_projections: tuple[ProjectionName, ...],
-    effective_mode: ProjectionMode,
-) -> SkillSyncReport:
     existing_skills = existing.skills if existing is not None else {}
-    existing_projections = set(existing.projections) if existing is not None else set()
+    previous_projections = set(existing.projections) if existing is not None else set()
+    config_mismatch = existing is not None and (
+        tuple(sorted(existing.projections)) != effective_projections
+        or existing.projection_mode != effective_mode
+    )
 
     entries: list[SkillSyncEntryResult] = []
     missing: list[str] = []
@@ -344,200 +344,91 @@ def _check_sync_state(
     extra_managed: list[str] = []
     broken_projection: list[str] = []
     local_override: list[str] = []
+    new_managed: dict[str, ManagedSkillEntry] = {}
 
-    config_mismatch = existing is not None and (
-        tuple(sorted(existing.projections)) != effective_projections
-        or existing.projection_mode != effective_mode
-    )
+    if not check:
+        target.mkdir(parents=True, exist_ok=True)
+        for disabled in sorted(previous_projections - set(effective_projections)):
+            proj_root = _projection_dir(target, disabled)
+            for old_name in sorted(existing_skills):
+                _remove_path(proj_root / old_name)
 
     for name, skill in loaded.items():
         skill_dir = target / name
         dir_exists = skill_dir.exists() or skill_dir.is_symlink()
         managed_entry = existing_skills.get(name)
+        was_managed = managed_entry is not None
 
-        if managed_entry is None:
-            if dir_exists:
-                local_override.append(name)
-                entries.append(
-                    SkillSyncEntryResult(
-                        name=name,
-                        distribution=skill.record.distribution,
-                        status="local_override",
-                        detail="Unmanaged local skill preserved",
-                    )
-                )
-            else:
-                missing.append(name)
-                entries.append(
-                    SkillSyncEntryResult(
-                        name=name,
-                        distribution=skill.record.distribution,
-                        status="missing",
-                        detail="Managed copy missing from workspace",
-                    )
-                )
-            continue
-
-        if not dir_exists:
-            missing.append(name)
-            entries.append(
-                SkillSyncEntryResult(
-                    name=name,
-                    distribution=skill.record.distribution,
-                    status="missing",
-                    detail="Managed skill directory missing on disk",
-                )
-            )
-            continue
-
-        if (
-            managed_entry.content_digest != skill.record.content_digest
-            or not _directory_matches_files(skill_dir, skill.record.content_digest)
-        ):
-            outdated.append(name)
-            entries.append(
-                SkillSyncEntryResult(
-                    name=name,
-                    distribution=skill.record.distribution,
-                    status="outdated",
-                    detail="Installed skill content differs from workspace copy",
-                )
-            )
-            continue
-
-        proj_broken = config_mismatch
-        for projection in effective_projections:
-            proj_root = _projection_dir(target, projection)
-            if not _projection_matches(
-                canonical_skill_dir=skill_dir,
-                proj_root=proj_root,
-                skill_name=name,
-                expected_digest=skill.record.content_digest,
-                mode=effective_mode,
-            ):
-                proj_broken = True
-                break
-
-        for disabled in sorted(existing_projections - set(effective_projections)):
-            disabled_entry = _projection_dir(target, disabled) / name
-            if disabled_entry.exists() or disabled_entry.is_symlink():
-                proj_broken = True
-                break
-
-        if proj_broken:
-            broken_projection.append(name)
-            entries.append(
-                SkillSyncEntryResult(
-                    name=name,
-                    distribution=skill.record.distribution,
-                    status="broken_projection",
-                    detail="Projection link or copy is missing, stale, or mismatched",
-                )
-            )
-        else:
-            entries.append(
-                SkillSyncEntryResult(
-                    name=name,
-                    distribution=skill.record.distribution,
-                    status="synced",
-                )
-            )
-
-    for old_name in sorted(existing_skills):
-        if old_name not in loaded:
-            extra_managed.append(old_name)
-            entries.append(
-                SkillSyncEntryResult(
-                    name=old_name,
-                    distribution=existing_skills[old_name].distribution,
-                    status="extra_managed",
-                    detail="Managed skill is no longer provided by installed packages",
-                )
-            )
-
-    in_sync = (
-        not missing
-        and not outdated
-        and not extra_managed
-        and not broken_projection
-        and not config_mismatch
-        and (existing is not None or len(loaded) == len(local_override))
-    )
-
-    return SkillSyncReport(
-        check_only=True,
-        in_sync=in_sync,
-        target_dir=str(target),
-        projections=effective_projections,
-        projection_mode=effective_mode,
-        entries=tuple(entries),
-        missing=tuple(missing),
-        outdated=tuple(outdated),
-        extra_managed=tuple(extra_managed),
-        broken_projection=tuple(broken_projection),
-        local_override=tuple(local_override),
-    )
-
-
-def _apply_sync(
-    *,
-    target: Path,
-    loaded: dict[str, LoadedSkill],
-    existing: SkillSyncManifest | None,
-    effective_projections: tuple[ProjectionName, ...],
-    effective_mode: ProjectionMode,
-    force: bool,
-) -> SkillSyncReport:
-    existing_skills = existing.skills if existing is not None else {}
-    previous_projections = set(existing.projections) if existing is not None else set()
-
-    target.mkdir(parents=True, exist_ok=True)
-    new_managed: dict[str, ManagedSkillEntry] = {}
-    entries: list[SkillSyncEntryResult] = []
-    local_override: list[str] = []
-    broken_projection: list[str] = []
-
-    # Remove projections that were explicitly disabled (only for previously managed skills).
-    for disabled in sorted(previous_projections - set(effective_projections)):
-        proj_root = _projection_dir(target, disabled)
-        for old_name in sorted(existing_skills):
-            entry_path = proj_root / old_name
-            if entry_path.exists() or entry_path.is_symlink():
-                _remove_path(entry_path)
-
-    # Prune managed skills removed from installed packages.
-    for old_name in sorted(existing_skills):
-        if old_name in loaded:
-            continue
-        _remove_path(target / old_name)
-        for projection in sorted(previous_projections | set(effective_projections)):
-            proj_entry = _projection_dir(target, projection) / old_name
-            if proj_entry.exists() or proj_entry.is_symlink():
-                _remove_path(proj_entry)
-        entries.append(
-            SkillSyncEntryResult(
-                name=old_name,
-                distribution=existing_skills[old_name].distribution,
-                status="removed",
-            )
-        )
-
-    # Sync each discovered skill.
-    for name, skill in loaded.items():
-        skill_dir = target / name
-        dir_exists = skill_dir.exists() or skill_dir.is_symlink()
-        was_managed = name in existing_skills
-
-        if not was_managed and dir_exists and not force:
+        if not was_managed and dir_exists and (check or not force):
             local_override.append(name)
             entries.append(
                 SkillSyncEntryResult(
                     name=name,
                     distribution=skill.record.distribution,
                     status="local_override",
-                    detail="Unmanaged local skill preserved; pass --force to adopt",
+                    detail=(
+                        "Unmanaged local skill preserved"
+                        if check
+                        else "Unmanaged local skill preserved; pass --force to adopt"
+                    ),
                 )
             )
+            continue
+
+        if check:
+            if managed_entry is None or not dir_exists:
+                missing.append(name)
+                entries.append(
+                    SkillSyncEntryResult(
+                        name=name,
+                        distribution=skill.record.distribution,
+                        status="missing",
+                        detail=(
+                            "Managed copy missing from workspace"
+                            if managed_entry is None
+                            else "Managed skill directory missing on disk"
+                        ),
+                    )
+                )
+            elif (
+                managed_entry.content_digest != skill.record.content_digest
+                or not _directory_matches_files(skill_dir, skill.record.content_digest)
+            ):
+                outdated.append(name)
+                entries.append(
+                    SkillSyncEntryResult(
+                        name=name,
+                        distribution=skill.record.distribution,
+                        status="outdated",
+                        detail="Installed skill content differs from workspace copy",
+                    )
+                )
+            elif config_mismatch or not _projections_match(
+                target=target,
+                skill_dir=skill_dir,
+                skill_name=name,
+                expected_digest=skill.record.content_digest,
+                effective_projections=effective_projections,
+                previous_projections=previous_projections,
+                effective_mode=effective_mode,
+            ):
+                broken_projection.append(name)
+                entries.append(
+                    SkillSyncEntryResult(
+                        name=name,
+                        distribution=skill.record.distribution,
+                        status="broken_projection",
+                        detail="Projection link or copy is missing, stale, or mismatched",
+                    )
+                )
+            else:
+                entries.append(
+                    SkillSyncEntryResult(
+                        name=name,
+                        distribution=skill.record.distribution,
+                        status="synced",
+                    )
+                )
             continue
 
         needs_write = not was_managed or not _directory_matches_files(
@@ -548,17 +439,15 @@ def _apply_sync(
 
         proj_conflict = False
         for projection in effective_projections:
-            proj_root = _projection_dir(target, projection)
-            was_managed_proj = was_managed and projection in previous_projections
-            applied = _apply_projection(
+            if not _apply_projection(
                 canonical_skill_dir=skill_dir,
-                proj_root=proj_root,
+                proj_root=_projection_dir(target, projection),
                 skill=skill,
                 mode=effective_mode,
-                was_managed_projection=was_managed_proj,
+                was_managed_projection=was_managed
+                and projection in previous_projections,
                 force=force,
-            )
-            if not applied:
+            ):
                 proj_conflict = True
 
         new_managed[name] = ManagedSkillEntry(
@@ -568,7 +457,6 @@ def _apply_sync(
             content_digest=skill.record.content_digest,
             files=skill.record.files,
         )
-
         if proj_conflict:
             broken_projection.append(name)
             entries.append(
@@ -579,46 +467,77 @@ def _apply_sync(
                     detail="Unmanaged local path in projection directory preserved; pass --force to replace",
                 )
             )
-        elif not was_managed:
-            entries.append(
-                SkillSyncEntryResult(
-                    name=name,
-                    distribution=skill.record.distribution,
-                    status="created",
-                )
-            )
-        elif needs_write:
-            entries.append(
-                SkillSyncEntryResult(
-                    name=name,
-                    distribution=skill.record.distribution,
-                    status="updated",
-                )
-            )
         else:
             entries.append(
                 SkillSyncEntryResult(
                     name=name,
                     distribution=skill.record.distribution,
-                    status="synced",
+                    status=(
+                        "created"
+                        if not was_managed
+                        else "updated"
+                        if needs_write
+                        else "synced"
+                    ),
                 )
             )
 
-    manifest = SkillSyncManifest(
-        format_version=1,
-        projections=effective_projections,
-        projection_mode=effective_mode,
-        skills=new_managed,
-    )
-    _write_manifest(target, manifest)
+    for old_name in sorted(existing_skills):
+        if old_name in loaded:
+            continue
+        if check:
+            extra_managed.append(old_name)
+            entries.append(
+                SkillSyncEntryResult(
+                    name=old_name,
+                    distribution=existing_skills[old_name].distribution,
+                    status="extra_managed",
+                    detail="Managed skill is no longer provided by installed packages",
+                )
+            )
+        else:
+            _remove_path(target / old_name)
+            for projection in sorted(previous_projections | set(effective_projections)):
+                _remove_path(_projection_dir(target, projection) / old_name)
+            entries.append(
+                SkillSyncEntryResult(
+                    name=old_name,
+                    distribution=existing_skills[old_name].distribution,
+                    status="removed",
+                )
+            )
 
+    if not check:
+        _write_manifest(
+            target,
+            SkillSyncManifest(
+                format_version=1,
+                projections=effective_projections,
+                projection_mode=effective_mode,
+                skills=new_managed,
+            ),
+        )
+
+    in_sync = (
+        not missing
+        and not outdated
+        and not extra_managed
+        and not broken_projection
+        and not config_mismatch
+        and (existing is not None or len(loaded) == len(local_override))
+        if check
+        else not broken_projection
+    )
     return SkillSyncReport(
-        check_only=False,
-        in_sync=len(broken_projection) == 0,
+        check_only=check,
+        in_sync=in_sync,
         target_dir=str(target),
         projections=effective_projections,
         projection_mode=effective_mode,
         entries=tuple(entries),
+        missing=tuple(missing),
+        outdated=tuple(outdated),
+        extra_managed=tuple(extra_managed),
         broken_projection=tuple(broken_projection),
         local_override=tuple(local_override),
     )

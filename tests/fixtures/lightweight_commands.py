@@ -12,7 +12,6 @@ from typing import Any, ClassVar, Literal
 from pydantic import BaseModel
 
 from artisan.execution import run_operation
-from artisan.execution.environments.command_witness import BUILD_MANIFEST, COMPILER
 from artisan.execution.local_software import local_software
 from artisan.operations.base import OperationDefinition
 from artisan.schemas import ArtifactResult, Environment, OutputSpec
@@ -59,27 +58,32 @@ class CommandProbe(OperationDefinition):
         )
 
 
-class PreparedCommandProbe(CommandProbe):
-    name = "lightweight_prepared_command_probe"
-    tool: ToolSpec = ToolSpec(executable=COMPILER)
-    environment: Environment = Environment.from_pixi(BUILD_MANIFEST)
+def make_prepared_command_probe(manifest: Path) -> type[CommandProbe]:
+    """Create a prepared command probe bound to an explicit Pixi manifest."""
 
-    def execute_command(self, inputs: dict[str, Any]) -> list[str]:
-        return [COMPILER, "-dM", "-E", "-x", "c", "/dev/null", "-o", "macros.txt"]
+    class PreparedCommandProbe(CommandProbe):
+        name = "lightweight_prepared_command_probe"
+        tool: ToolSpec = ToolSpec(executable="probe-tool")
+        environment: Environment = Environment.from_pixi(manifest)
 
-    def postprocess(self, inputs: PostprocessInput) -> ArtifactResult:
-        path = next(Path(p) for p in inputs.file_outputs if p.endswith("macros.txt"))
-        macros = path.read_text()
-        return ArtifactResult(
-            artifacts={
-                "metrics": [
-                    MetricArtifact.draft(
-                        {"compiler_ran": "#define __GNUC__ " in macros}, "compiler.json"
-                    )
-                ]
-            },
-            lineage={"metrics": []},
-        )
+        def execute_command(self, inputs: dict[str, Any]) -> list[str]:
+            return ["probe-tool", "probe.txt"]
+
+        def postprocess(self, inputs: PostprocessInput) -> ArtifactResult:
+            path = next(Path(p) for p in inputs.file_outputs if p.endswith("probe.txt"))
+            return ArtifactResult(
+                artifacts={
+                    "metrics": [
+                        MetricArtifact.draft(
+                            {"probe_ran": path.read_text().strip() == "ok"},
+                            "probe.json",
+                        )
+                    ]
+                },
+                lineage={"metrics": []},
+            )
+
+    return PreparedCommandProbe
 
 
 class NativeParent(OperationDefinition):
@@ -128,7 +132,11 @@ class NativeParent(OperationDefinition):
 
 
 def main() -> None:
-    definition = PreparedCommandProbe if sys.argv[1] == "prepared" else CommandProbe
+    definition = (
+        make_prepared_command_probe(Path(sys.argv[3]))
+        if sys.argv[1] == "prepared"
+        else CommandProbe
+    )
     result = run_operation(definition, work_dir=Path(sys.argv[2]))
     software = local_software()
     print(

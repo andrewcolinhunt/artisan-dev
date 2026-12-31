@@ -5,14 +5,9 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-import stat
 import subprocess
 import tempfile
-import threading
-import time
-from collections import OrderedDict
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal
@@ -26,8 +21,6 @@ from artisan.execution.environments.native_target import (
 from artisan.execution.environments.pixi import pixi_executable
 from artisan.execution.local_software import LOCAL_SOFTWARE_ENV
 from artisan.schemas.execution.prepared_environment import PreparedDependencies
-from artisan.utils._command_supervisor import FRAME_LIMIT
-from artisan.utils.configuration_secrets import COMMAND_ATTACHMENT_ENV
 from artisan.utils.hashing import canonical_json_bytes
 
 GPU_PASSTHROUGH_ENVIRONMENT: tuple[str, ...] = (
@@ -46,27 +39,11 @@ _STRIPPED_PROBE_KEYS = frozenset(
         "SHLVL",
         "_",
         "INIT_CWD",
-        *COMMAND_ATTACHMENT_ENV,
         LOCAL_SOFTWARE_ENV,
     }
 )
 _GPU_ENV_KEYS = frozenset(GPU_PASSTHROUGH_ENVIRONMENT)
-_MAX_STATIC_ENV_BYTES = FRAME_LIMIT // 2
-_MAX_ACTIVATION_FILE_BYTES = FRAME_LIMIT
-_RACY_WINDOW_NS = 50_000_000
-_MAX_ACTIVATION_CACHE = 256
-
-_StatStamp = tuple[int, int, int, int, int, int]
-
-
-@dataclass(frozen=True)
-class _CachedActivation:
-    stamp: _StatStamp
-    env: Mapping[str, str] | None
-
-
-_ACTIVATION_CACHE_LOCK = threading.RLock()
-_ACTIVATION_CACHE: OrderedDict[tuple[str, str, str], _CachedActivation] = OrderedDict()
+_MAX_STATIC_ENV_BYTES = 32768
 
 
 class NativeActivation(BaseModel):
@@ -79,7 +56,7 @@ class NativeActivation(BaseModel):
     env_sha256: str = Field(pattern=r"^[0-9a-f]{64}$", strict=True)
     workspace: Path
     prefix: Path
-    pixi_version: Literal["0.83.0"]
+    pixi_version: str = Field(min_length=1, strict=True)
 
     @model_validator(mode="after")
     def _validate_record(self) -> NativeActivation:
@@ -130,17 +107,6 @@ def _validate_static_env(env: Mapping[str, str], *, prefix: Path) -> None:
         raise ValueError(msg)
 
 
-def _stat_stamp(info: os.stat_result) -> _StatStamp:
-    return (
-        info.st_dev,
-        info.st_ino,
-        info.st_mtime_ns,
-        info.st_ctime_ns,
-        info.st_size,
-        info.st_mode,
-    )
-
-
 def _resolve_launcher(path: Path | None, *, default: Path) -> Path:
     resolved = default if path is None else path
     if (
@@ -179,7 +145,7 @@ def _parse_probe_output(raw: bytes) -> dict[str, str]:
         if key in _GPU_ENV_KEYS:
             msg = f"Native activation cannot inject GPU visibility key {key!r}"
             raise ValueError(msg)
-        # Pixi 0.83.0 serializes PIXI_ENVIRONMENT_PLATFORMS from an unordered HashSet.
+        # Pixi serializes PIXI_ENVIRONMENT_PLATFORMS from an unordered HashSet.
         if key == "PIXI_ENVIRONMENT_PLATFORMS" and value:
             value = ",".join(sorted(value.split(",")))
         parsed[key] = value
@@ -234,13 +200,8 @@ def _run_activation_probe(
     return _parse_probe_output(out_file.read_bytes())
 
 
-def _contains_probe_path(env: Mapping[str, str], needles: tuple[str, ...]) -> bool:
-    return any(
-        needle in text
-        for key, value in env.items()
-        for text in (key, value)
-        for needle in needles
-    )
+def _contains_probe_path(env: Mapping[str, str], needle: str) -> bool:
+    return any(needle in text for key, value in env.items() for text in (key, value))
 
 
 def _record_payload(
@@ -265,7 +226,7 @@ def capture_native_activation(
     pixi: Path | None = None,
     system_env: Path | None = None,
 ) -> NativeActivation:
-    """Capture activation twice under isolated probe dirs to verify determinism."""
+    """Capture the Pixi activation environment under an isolated probe directory."""
     verify_dependencies(dependencies)
     pixi_path = _resolve_launcher(
         pixi if pixi is not None else Path(pixi_executable()),
@@ -273,30 +234,21 @@ def capture_native_activation(
     )
     env_path = _resolve_launcher(system_env, default=Path("/usr/bin/env"))
     with tempfile.TemporaryDirectory(prefix="artisan-activation-") as temp_dir:
-        probe_root = Path(temp_dir).resolve()
-        probe_a = probe_root / "probe_a"
-        probe_b = probe_root / "probe_b"
-        env_a = _run_activation_probe(
-            dependencies, pixi=pixi_path, system_env=env_path, probe_dir=probe_a
+        probe_dir = Path(temp_dir).resolve()
+        captured = _run_activation_probe(
+            dependencies, pixi=pixi_path, system_env=env_path, probe_dir=probe_dir
         )
-        env_b = _run_activation_probe(
-            dependencies, pixi=pixi_path, system_env=env_path, probe_dir=probe_b
-        )
-    needles = (str(probe_a), str(probe_b))
-    for captured in (env_a, env_b):
-        if captured.get("CONDA_PREFIX") != str(dependencies.prefix) or str(
-            dependencies.prefix / "bin"
-        ) not in captured.get("PATH", "").split(os.pathsep):
-            msg = "Native activation probe did not activate the prepared prefix"
-            raise ValueError(msg)
+    if captured.get("CONDA_PREFIX") != str(dependencies.prefix) or str(
+        dependencies.prefix / "bin"
+    ) not in captured.get("PATH", "").split(os.pathsep):
+        msg = "Native activation probe did not activate the prepared prefix"
+        raise ValueError(msg)
     if (
-        env_a != env_b
-        or _contains_probe_path(env_a, needles)
-        or _contains_probe_path(env_b, needles)
-        or len(canonical_json_bytes(env_a)) > _MAX_STATIC_ENV_BYTES
+        _contains_probe_path(captured, str(probe_dir))
+        or len(canonical_json_bytes(captured)) > _MAX_STATIC_ENV_BYTES
     ):
         return _record_payload(dependencies, mode="dynamic_pixi_run", env={})
-    return _record_payload(dependencies, mode="static", env=env_a)
+    return _record_payload(dependencies, mode="static", env=captured)
 
 
 def reject_activation_of_omitted_files(
@@ -325,16 +277,8 @@ def reject_activation_of_omitted_files(
 def write_native_activation(
     dependencies: PreparedDependencies, activation: NativeActivation
 ) -> None:
-    """Atomically write the verified activation sidecar without following symlinks."""
+    """Atomically write the verified activation sidecar."""
     path = dependencies.workspace / NATIVE_ACTIVATION_FILENAME
-    try:
-        info = os.lstat(path)
-    except FileNotFoundError:
-        pass
-    else:
-        if stat.S_ISLNK(info.st_mode):
-            msg = "Prepared native activation record cannot be a symbolic link"
-            raise ValueError(msg)
     encoded = activation.model_dump_json(indent=2)
     temporary = (
         dependencies.workspace / f"{NATIVE_ACTIVATION_FILENAME}.tmp.{os.getpid()}"
@@ -346,36 +290,13 @@ def write_native_activation(
         temporary.unlink(missing_ok=True)
 
 
-def _read_regular_no_follow(path: Path) -> tuple[bytes, _StatStamp]:
-    info = os.lstat(path)
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        msg = "Prepared native activation record must be a regular non-symlink file"
-        raise ValueError(msg)
-    if info.st_size > _MAX_ACTIVATION_FILE_BYTES:
-        msg = "Prepared native activation record exceeds bounded frame size"
-        raise ValueError(msg)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags)
-    try:
-        opened_info = os.fstat(fd)
-        if _stat_stamp(opened_info) != _stat_stamp(info):
-            msg = "Prepared native activation record changed during load"
-            raise ValueError(msg)
-        with os.fdopen(fd, "rb") as stream:
-            fd = -1
-            return stream.read(), _stat_stamp(info)
-    finally:
-        if fd >= 0:
-            os.close(fd)
-
-
 def load_native_activation(
     dependencies: PreparedDependencies,
 ) -> NativeActivation | None:
     """Load and validate an existing activation sidecar, returning None if absent."""
     path = dependencies.workspace / NATIVE_ACTIVATION_FILENAME
     try:
-        raw, _ = _read_regular_no_follow(path)
+        raw = path.read_bytes()
     except FileNotFoundError:
         return None
     record = NativeActivation.model_validate_json(raw)
@@ -395,37 +316,7 @@ def load_static_activation_env(
     dependencies: PreparedDependencies,
 ) -> Mapping[str, str] | None:
     """Return frozen static activation env if valid, None when absent or dynamic."""
-    path = dependencies.workspace / NATIVE_ACTIVATION_FILENAME
-    try:
-        info = os.lstat(path)
-    except FileNotFoundError:
-        return None
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        msg = "Prepared native activation record must be a regular non-symlink file"
-        raise ValueError(msg)
-    stamp = _stat_stamp(info)
-    cache_key = (
-        str(dependencies.workspace),
-        str(dependencies.prefix),
-        dependencies.pixi_version,
-    )
-    now_ns = time.time_ns()
-    with _ACTIVATION_CACHE_LOCK:
-        cached = _ACTIVATION_CACHE.get(cache_key)
-        if cached is not None and cached.stamp == stamp:
-            _ACTIVATION_CACHE.move_to_end(cache_key)
-            return cached.env
     record = load_native_activation(dependencies)
-    if record is None:
+    if record is None or record.activation_mode != "static":
         return None
-    env: Mapping[str, str] | None = (
-        MappingProxyType(dict(record.env))
-        if record.activation_mode == "static"
-        else None
-    )
-    if max(info.st_mtime_ns, info.st_ctime_ns) < now_ns - _RACY_WINDOW_NS:
-        with _ACTIVATION_CACHE_LOCK:
-            if len(_ACTIVATION_CACHE) >= _MAX_ACTIVATION_CACHE:
-                _ACTIVATION_CACHE.popitem(last=False)
-            _ACTIVATION_CACHE[cache_key] = _CachedActivation(stamp=stamp, env=env)
-    return env
+    return MappingProxyType(dict(record.env))

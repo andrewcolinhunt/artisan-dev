@@ -11,7 +11,7 @@ records when the complete result is safe to read.
 Every Artisan store contains `_artisan/store.json` with the exact manifest:
 
 ```json
-{"format":"artisan.store","version":4}
+{"format":"artisan.store","version":7}
 ```
 
 The Artisan store records output occurrences, their lineage and associations,
@@ -49,8 +49,11 @@ unreadable, so Artisan creates every table with the property
 any later date without maintenance. Tables without this property are rejected.
 
 Each table write is atomic. A pipeline result spans several tables, so Artisan
-adds a logical commit and completion checks to coordinate their visibility.
-Delta Lake's per-table transactions alone do not make the whole step atomic.
+commits bottom-up — writing payload files, content and index rows, and
+provenance rows before appending the unit's settled row to
+`orchestration/units` — and reads top-down from `orchestration/steps` and
+`orchestration/units`. Partial writes left by a crash never appear in settled
+units or in Artisan's readers.
 
 Artifact origin is recorded independently of current-run membership. A read may
 need content produced by several earlier steps, including accepted cache
@@ -70,7 +73,6 @@ delta_root/
 │   ├── ownership-resolutions/  Immutable operator confirmations for unknown cancellation states
 │   ├── step-errors/            Immutable step-level infrastructure failures
 │   ├── diagnostics/            Non-authoritative delivery, progress, dispatch, and abandonment diagnostics
-│   ├── ...                     Immutable admissions, seals, and commit plans
 │   └── worker_logs/            Provider logs keyed by execution run ID
 ├── artifacts/              Content and metadata for every artifact
 │   ├── index/              Type and origin lookup (artifact_id → type)
@@ -83,11 +85,12 @@ delta_root/
 │   ├── arrays/             Typed n-body array payloads and axis metadata (built-in)
 │   └── [custom_type]/      Domain types registered at runtime
 ├── provenance/             Derivation and execution relationships
-│   ├── assignment_decisions/ Admission, winner, cancellation, and reuse decisions
-│   └── retained_*/         Ordered occurrences, roles, relations, and frozen context
+│   ├── edges/              Parent, association, and reference edges per unit
+│   ├── occurrences/        Ordered input, output, support, and boundary occurrences per unit
+│   └── context/            Frozen association, reference, and constant context per unit
 └── orchestration/          Execution history and step state
-    ├── steps/              Step-level state transitions
-    └── logical_commits/    Exact plans and verified completion
+    ├── units/              Settled unit outcomes, cache match keys, and reuse links
+    └── steps/              Step-level state transitions, recipes, and terminal counts
 ```
 
 ### Why three groups
@@ -96,16 +99,17 @@ delta_root/
 `origin_step_number` records its original owner, not every later use.
 
 **Provenance tables** store ordered occurrences, exact producer attribution,
-direct relations, collapsed ancestry, and frozen dependency context. Content
-deduplication does not collapse these occurrences.
+direct relations, collapsed ancestry, and frozen dependency context in three
+flat tables (`edges`, `occurrences`, `context`). Content deduplication does not
+collapse these occurrences.
 
-**Orchestration tables** record run membership, step state, and logical commit
-completion. Shared content and result membership have
-different keys because the same bytes can appear in several accepted results.
+**Orchestration tables** record unit settlement (`orchestration/units`) and
+step-level lifecycle transitions (`orchestration/steps`). Shared content and
+result membership have different keys because the same bytes can appear in
+several accepted results.
 
-The orchestrator writes pending and running step snapshots directly. A terminal
-snapshot that accepts persisted results is staged with those results and becomes
-visible through their logical commit.
+The orchestrator writes pending, running, and terminal step snapshots to
+`orchestration/steps` after settling the step's units in `orchestration/units`.
 
 ### What persists to the store
 
@@ -123,9 +127,10 @@ Every submitted step divides its data into three buckets:
    `tool_output`, GPU/resource observations, failure logs, and replay snapshots
    live under `_artisan/diagnostics/` and are excluded from `PublicationExport`.
 
-To verify which outputs persist or stay ephemeral before executing a step, run
-`artisan op describe <name> --retention [--params JSON]` or call
-`artisan.registry.describe_retention()` in Python.
+To inspect which outer outputs are declared — and, for composites, which child
+outputs are exported vs. ephemeral (`composition.exports` and
+`composition.ephemeral_outputs`) — run `artisan op describe <name> [--params JSON]`
+or call `artisan.registry.describe()` in Python.
 
 ### The artifact index
 
@@ -179,26 +184,27 @@ Staging separates concurrent worker output from shared table writes.
 
 (shared-state-is-never-mutated-concurrently)=
 Workers never write to shared Delta tables. Each stages a complete result in its
-own delivery directory. The controller verifies the selected delivery against
-its admission and records a winner before publishing its table effects. A
-terminal step plan selects accepted unit results; this is separate from worker
-packing and from each unit's completion.
+own unit staging directory (`staging_root/<pipeline_run_id>/<step_run_id>/unit_<idx>/`)
+and atomically writes `done.json` last. The controller validates each staged unit,
+commits batches bottom-up into the shared Delta tables, cleans up staging, and
+publishes the terminal step row once all units settle.
 
 ```
-Creator worker
-    └─ delivery directory
-        ├─ retained content and occurrence tables
-        ├─ required external files
-        └─ retained-result.json (published last)
+Worker unit
+    └─ staging_root/<run>/<step>/unit_<idx>/
+        ├─ artifact and flat provenance Parquet files
+        ├─ required external carrier files
+        └─ done.json (published last via atomic rename)
                      │
-Controller: verify admission and seal → claim winner → apply exact plan
+Controller: validate staged inventory → Phase 1 files_root → Phase 2 artifacts
                      │
-              verify effects → complete → select in step result
+            Phase 3 provenance → Phase 4 orchestration/units → Phase 5 cleanup
+                     │
+            Phase 6 terminal row in orchestration/steps
 ```
 
-Distinct deliveries have distinct identities and directories. A retry cannot
-overwrite an earlier delivery, and a complete directory cannot grant itself
-permission to become a pipeline result.
+Each unit writes to its own directory, and a directory without `done.json` is
+ignored until the marker appears.
 
 ### Why staging directories are sharded
 
@@ -210,15 +216,16 @@ both local and networked filesystems.
 
 ### The sentinel file
 
-A unit's `retained-result.json` seal binds its delivery identity, output
-projection, Parquet inventories, and external file digests. Creators and curators use
-the same seal. The controller checks the complete inventory; it never treats a missing
-output file as a successful execution with no outputs.
+A unit's `done.json` marker binds its delivery identity, cache match key,
+Parquet table inventories, and external carrier sizes. Creators and curators
+use the same marker. The controller checks the complete inventory; it never
+treats a missing output file as a successful execution with no outputs.
 
-Once sealed, the shard is immutable. Provider logs that arrive later are stored
-separately under `_artisan/worker_logs/` in the Delta root; use
+Once `done.json` is written, the staged directory is immutable. Provider logs
+that arrive later are stored separately under `_artisan/worker_logs/` in the
+Delta root; use
 [`inspect_worker_log()`](../how-to-guides/debugging-executions.md#inspect-provider-logs)
-to read them. An unsealed shard remains incomplete evidence.
+to read them. A unit staging directory without `done.json` remains incomplete.
 
 ### Why not write directly to Delta Lake?
 
@@ -292,51 +299,42 @@ for the execution and failure behavior.
 
 ## Commit ordering
 
-A commit plan records the exact staged files and expected rows for a write
-spanning several Delta tables. After a crash, it identifies completed and
-remaining writes. Artisan creates the plan automatically.
-
-A plan alone does not grant acceptance or prove that data was committed. The
-creator result path follows this sequence:
+Every unit batch commits bottom-up across five phases, followed by step
+completion:
 
 ```text
-Validate exact admission, output contract, seal, and files
+Phase 1: Publish external carrier files into files_root (atomic link/rename)
         ↓
-Record winning delivery (before any recovery can accept it)
+Phase 2: Stream-deduplicate and append artifacts/<type>, artifacts/locations, artifacts/index
         ↓
-Seal exact effects; publish verified artifact content and external files
+Phase 3: Append flat provenance/edges, provenance/occurrences, provenance/context
         ↓
-Write occurrence membership, relations, and dependency context
+Phase 4: Append settled rows to orchestration/units (unit becomes visible)
         ↓
-Verify effects and mark this result complete
+Phase 5: Remove staged unit files (unless preserve_staging=True)
         ↓
-Publish terminal step selection, including any accepted cache sources
+Phase 6: Append terminal step row to orchestration/steps once all units settle
 ```
 
-The writer verifies the planned effects before recording completion. That
-completion is part of the visibility proof: supported readers also require the
-selected admission, owner, and result membership to agree. A crash can leave
-physical table writes behind without making them accepted pipeline results.
+Readers capture a consistent `FixedStoreView` by pinning Delta table versions
+top-down (`orchestration/steps` → `orchestration/units` → `provenance/*` →
+`artifacts/*`). Because writers append bottom-up and readers pin top-down, a
+settled row in `orchestration/units` always finds all of its provenance and
+artifact rows already present, while rows written before a Phase 4 crash remain
+invisible to all Artisan readers (unscoped readers filter `artifacts/index`
+against settled units).
 
-Completion also gives the commit the next number in one sequence for the whole store.
-A row in `steps` that no commit owns, such as "running", gets a number from the same
-sequence. So one number describes everything that the store showed at some moment:
-what completes later always has a higher number, even if its rows were written before.
-
-Units of a step that finish at about the same time go through this sequence
-together, so a step with many small units writes far fewer Delta versions and
-files. A group holds at most 16 units and 16 MiB of staged files and admitted input
-tables; a larger unit commits alone. A unit that finishes alone commits at once. Each
-unit still has its own checks, winning delivery, plan, and completion record. A unit
-that fails its checks is left out, and the others commit. Progress shows a unit as
-accepted when its group is complete. After a crash, recovery finishes each selected
-unit separately.
+Completed units finishing around the same time batch adaptively up to 64 units,
+64 MiB of staged data, or 2.0 seconds of batch age, reducing Delta log churn on
+steps with many small units while streaming large payloads without buffering
+full tables in memory.
 
 Write order does not replace a multi-table transaction. Each Delta write is
-atomic independently; Artisan's completion checks coordinate visibility across
-them. Raw Delta readers bypass those checks and may expose unfinished effects.
-Pending and running step snapshots remain observable while work is in progress.
-See [Crash recovery](storage-and-delta-lake.md#storage-crash-recovery) for handling incomplete plans.
+atomic independently; bottom-up commit order combined with top-down version
+pinning and settled-unit filtering coordinates visibility across them. Raw Delta
+readers bypass that filter and may see uncommitted rows left by an interrupted
+write. See [Crash recovery](storage-and-delta-lake.md#storage-crash-recovery)
+and [Compaction and maintenance](#compaction-and-maintenance) for cleanup.
 
 ---
 
@@ -386,121 +384,64 @@ may remain.
 (storage-crash-recovery)=
 ## Crash recovery
 
-A worker seal proves that a staged result is complete; it does not authorize
-acceptance on its own. Normally the controller records the winning delivery for
-an exact execution unit, then publishes its table effects and completion record.
-If the controller stops after recording that claim, resume or offline repair can
-finish the same result. A second delivery cannot replace it or supply different
-table rows. Repeated recovery converges on the same accepted membership. If
-cancellation wins before a claim, a later worker result remains unaccepted, even
-if sealed.
+Because commits run bottom-up and `done.json` stays in place until Phase 5,
+recovery is straightforward and idempotent:
 
-If the controller crashes after workers finish sealing results in `staging_root`
-and before those results are claimed, `PipelineManager.resume()` (with the
-default `recover_staging=True`) and `artisan store abandon-step` can verify and
-adopt valid seals for a non-cancelled interrupted step when this process holds
-the OS writer lock on `_artisan/writer.lock`. Adoption verifies each seal's
-exact delivery location, content digests, referenced stored inputs, and
-uniqueness (two seals naming one attempt are both rejected) before committing
-valid seals in groups.
-
-When every unit of that interrupted `running` step settles during `resume()`,
-Artisan publishes the step with its recorded `failure_policy`, pre-crash unit
-failures, and any step-level infrastructure error, and closes strictly queued
-downstream `pending` steps as `skipped` (`skip_reason="controller_interrupted"`).
-If any unit still lacks a seal, already-adopted units remain committed and
-`resume()` raises `PersistenceIntegrityError` naming the step, unsettled units,
-and `artisan store abandon-step --confirm-terminated`. Damaged seals, damaged
-referenced inputs, or duplicate seals raise `StoreIntegrityError` on `resume()`.
-On filesystems that reject `flock`, or when `abandon-step --take-over` bypasses
-the lock, seal adoption and `pending` auto-close are skipped.
-
-Another run can produce the same artifacts before the interrupted commit is
-recovered. Its later steps read the completed rows and ignore the unfinished ones.
-Recovery then deletes the interrupted commit's own rows for artifacts that a
-completed commit already supplies, after checking that their content is the same.
-
-`PipelineManager.resume()` restores the selected run's accepted state after
-finishing claimed commits and adopting eligible seals. Creating a new pipeline
-never scans orphan staging or claims prior output. Already accepted results may
-still be reused under ordinary cache rules. Recovery does not restart scientific
-computation, reconnect to a scheduler job, or infer that a recorded running
-worker has stopped.
-
-Unclaimed, incomplete, or uncertain evidence remains available for diagnosis.
-When inspecting a recovered run, use the
-[selected step attempt](../how-to-guides/inspecting-provenance.md#select-the-run-you-want-to-inspect).
-Recovering files from an earlier success does not replace a later failed or
-unfinished attempt.
-`preserve_staging=True` keeps staged files after successful publication; it does
-not make them acceptance authority. Diagnostic replay attempts cannot become
-ordinary cache entries or supply ordinary recovery results.
+- **Crash before Phase 4:** `orchestration/units` does not yet contain the unit,
+  so any Phase 1–3 rows written before the crash are invisible to Artisan
+  readers. The unit's `done.json` is still on disk.
+- **Same-pipeline adoption on `resume()`:** When `PipelineManager.resume()` opens
+  a run with an interrupted non-cancelled `running` step (with default
+  `recover_staging=True` and the OS writer lock held), it scans
+  `staging_root/<pipeline_run_id>/<step_run_id>/unit_*/done.json`, validates
+  each staged inventory, and commits every complete unit idempotently
+  (deduplicating any Phase 1–3 rows already written). Unrelated pipelines sharing
+  `staging_root` never adopt another pipeline's staged directories, folders
+  without `done.json` are ignored, and cancelled steps skip adoption.
+- **Step completion or fail-closed block:** If every unit of the interrupted step
+  settles during `resume()`, Artisan publishes the terminal step row and closes
+  strictly queued downstream `pending` steps as `skipped`
+  (`skip_reason="controller_interrupted"`). If any unit still lacks a `done.json`,
+  adopted units remain committed and `resume()` raises
+  `PersistenceIntegrityError` directing you to confirm worker termination and run
+  `artisan store abandon-step --confirm-terminated`. A damaged or truncated
+  `done.json` or staged Parquet file raises `StoreIntegrityError`.
+- **Operator abandonment:** `artisan store abandon-step` checks remote Modal
+  status when dispatch receipts exist, adopts any remaining valid `done.json`
+  files (unless `--take-over` bypasses the writer lock), records remaining
+  unsettled units as cancelled, and marks the step terminal so already-committed
+  units are reused from cache on retry. When `cancellation_status` is `unknown`,
+  abandonment writes an immutable `OwnershipResolution` record under
+  `_artisan/ownership-resolutions/<step_run_id>.json`.
 
 Only one process writes to a store at a time. Creating or resuming a pipeline,
-replaying an execution, `artisan store repair --apply`, and `artisan store
-abandon-step` take a lock on `_artisan/writer.lock`. A second process is refused
-with `StoreInUseError`, which names the run, process, host, and start time of the
-first. Pipelines in one process share the lock and can run at the same time.
-Readers never take it. The operating system releases the lock when the process
-ends, however it ends, so the file never needs to be removed. On shared
-filesystems where `flock` is only enforced within one host, confirm that any
-controller on another host has stopped before resuming. See
-[a store that another process is writing](../how-to-guides/configuring-execution.md#a-store-that-another-process-is-writing).
+replaying an execution, `artisan store repair --apply`, `artisan store gc`, and
+`artisan store abandon-step` take a lock on `_artisan/writer.lock`. A second
+process is refused with `StoreInUseError`, which names the run, process, host,
+and start time of the first. Pipelines in one process share the lock. Readers
+never take it.
 
-Use
-[explicit store repair](../how-to-guides/configuring-execution.md#recovering-from-crashes)
-to inspect evidence read-only, then apply eligible recovery deliberately.
-`artisan store repair` only finishes already-selected publications; it never
-chooses a new winner, modifies incompatible store manifests, or fabricates
-missing decisions.
-
-When a driver crash leaves a step `pending` or `running` with no frozen terminal
-plan, or when mid-flight cancellation times out into `failed` with
-`cancellation_status=unknown`, `PipelineManager.resume()` blocks new
-submissions until the operator confirms worker termination and runs
-`artisan store abandon-step --confirm-terminated --reason ...` (or
-`abandon_unfinished_step()`). For a non-cancelled `running` step when the OS
-writer lock is held (without `--take-over`), abandonment adopts valid staged
-seals first, reports any damaged or duplicate seals in `refused_seals`, and
-fences only the remaining unsettled units so late worker seals remain ineligible.
-Pre-crash unit failure reasons and already-accepted winning units are preserved
-for cache reuse. If every unit settles cleanly without abandonment fences (and
-not under whole-step reuse or cancellation), the step publishes under its
-recorded failure policy without setting `abandoned_by_operator` in
-`StepResult.metadata`, while still recording the audit under
-`_artisan/diagnostics/abandonment/`. When `cancellation_status` is `unknown`,
-abandonment writes an immutable `OwnershipResolution` record under
-`_artisan/ownership-resolutions/<step_run_id>.json` without mutating historical
-`steps` rows or fabricating `confirmed` cancellation proof.
-`export_publication()` accepts validated ownership-resolution records, exporting
-a sanitized resolution summary while preserving historical
-`cancellation_status="unknown"` and omitting `_artisan/diagnostics/` (including
-any cloud handle IDs).
+Use `artisan store repair` to inspect store consistency and clean up stray
+staging or temporary files, and `artisan store gc` (optionally with `--vacuum`)
+to sweep orphaned rows and unreferenced carrier files left behind by interrupted
+commits while preserving all committed, failed, and replayable inputs.
 
 ---
 
 ## Compaction and maintenance
 
-Repeated appends create small Parquet files. Queries slow down as they need to
-open more files.
+Repeated appends create small Parquet files. Artisan automatically writes Delta
+checkpoints every 50 commits and runs non-destructive compaction on high-churn
+framework tables when active file counts exceed 100, preserving historical Delta
+versions for active snapshots.
 
-**Compaction** merges small files into larger ones. It can optionally apply
-Z-ORDER clustering, which co-locates rows with similar values in key columns
-(e.g., `artifact_id` for content tables, `step_run_id` for the
-steps table). Z-ORDER improves predicate pushdown performance for queries
-that filter on those columns.
+Use `artisan store gc` to delete orphaned rows (rows whose owning unit never
+reached `orchestration/units`) and unreferenced managed carrier files. Pass
+`--vacuum` to also remove expired physical Parquet files no longer referenced by
+active table versions after confirming no older pinned snapshots are in use.
 
-**Vacuum** removes stale data files that are no longer referenced by the Delta
-transaction log. The default retention period is 7 days. Choose retention long enough for your
-readers and recovery needs; older table versions can lose their data files after
-vacuum.
-
-Do not run Delta Lake's log cleanup (`DeltaTable.cleanup_metadata()`) on a store:
-it deletes the log entries that recorded results need.
-
-Maintenance must preserve the evidence and physical schemas used by accepted
-results and recovery. Stop writers and retain the versions needed by active
-readers before performing Delta-level maintenance.
+Do not run Delta Lake's log cleanup (`DeltaTable.cleanup_metadata()`) on a store
+while historical pinned snapshots are still needed.
 
 ---
 

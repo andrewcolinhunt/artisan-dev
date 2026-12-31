@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import signal
@@ -37,18 +36,13 @@ from artisan.schemas.execution.assignment import (
     AssignmentAttempt,
     AssignmentIdentity,
     DeliveryIdentity,
-    SealedDelivery,
+    StagedDelivery,
 )
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.execution.worker_transport import TRANSPORT_PACKAGES
 from artisan.schemas.orchestration.step_lifecycle import CancellationStatus
-from artisan.utils.command_supervisor import (
-    CommandOwnershipError,
-    CommandSupervisor,
-    strip_internal_attachment,
-)
-from artisan.utils.configuration_secrets import COMMAND_ATTACHMENT_ENV
+from artisan.utils.command_supervisor import CommandOwnershipError
 
 type ProbeMode = Literal["success", "science", "native", "command", "public"]
 
@@ -57,15 +51,12 @@ type ProbeMode = Literal["success", "science", "native", "command", "public"]
 def worker() -> LocalWorkerProfile:
     compatibility = capture_runtime_compatibility(TRANSPORT_PACKAGES)
     executable = Path(sys.executable).absolute()
-    with executable.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
     observed = ObservedWorker(
         executable,
         Path(sys.prefix),
         Path(sys.base_prefix),
-        digest,
         compatibility,
-        strip_internal_attachment(os.environ),
+        dict(os.environ),
     )
     return LocalWorkerProfile(
         observed, Path("/unused/pixi"), Path("/usr/bin/env"), None
@@ -76,7 +67,6 @@ def _science_diagnostics(delivery: DeliveryIdentity) -> DeliveryDiagnostics:
     return DeliveryDiagnostics(
         delivery=delivery,
         timestamp_start=datetime.now(UTC),
-        seal_digest=None,
         outcome="science",
         cleanup="closed",
         duration_seconds=0.0,
@@ -107,7 +97,7 @@ def _call(
 
     failure = _science_diagnostics(DeliveryIdentity.new(attempt))
 
-    def run() -> SealedDelivery:
+    def run() -> StagedDelivery:
         from artisan.utils.command_supervisor import managed_invocation
         from artisan.utils.external_tools import run_command
 
@@ -164,7 +154,7 @@ def _call(
                     ],
                 )
         if mode == "public":
-            msg = f"{MESSAGE} and {os.environ[COMMAND_ATTACHMENT_ENV[1]]}"
+            msg = MESSAGE
             raise AssignmentExecutionError(
                 msg, phase="execute", delivery=failure.delivery
             )
@@ -174,10 +164,9 @@ def _call(
             raise AssignmentExecutionError(
                 msg, phase="execute", delivery=failure.delivery
             )
-        return SealedDelivery(
+        return StagedDelivery(
             delivery=DeliveryIdentity.new(attempt),
-            seal_uri=f"memory://transport-probe/{index}",
-            seal_digest="e" * 32,
+            done_uri=f"/staging/run/step/unit_{index}/done.json",
         )
 
     assert profile.worker.compatibility is not None
@@ -212,18 +201,9 @@ def _close(handles: tuple[InertLocalCallHandle, ...], evidence: Path) -> None:
             handle.result(timeout=5)
 
 
-def test_packed_native_calls_start_only_the_transport_supervisor(
-    worker: LocalWorkerProfile, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_packed_native_calls_reuse_one_worker_process(
+    worker: LocalWorkerProfile, tmp_path: Path
 ) -> None:
-    owners: list[CommandSupervisor] = []
-    start = CommandSupervisor.start
-
-    def counted(*, secret: str | None = None) -> CommandSupervisor:
-        owner = start(secret=secret)
-        owners.append(owner)
-        return owner
-
-    monkeypatch.setattr(CommandSupervisor, "start", counted)
     evidence = tmp_path / "evidence"
     calls = tuple(_call(worker, evidence, index) for index in range(10))
     handles = launch_inert_calls(calls, worker, working_root=tmp_path / "workers")
@@ -232,7 +212,6 @@ def test_packed_native_calls_start_only_the_transport_supervisor(
             assert AssignmentReply.model_validate_json(
                 handle.result(timeout=20)
             ).receipt
-        assert len(owners) == 1
         assert (
             len(
                 {
@@ -320,7 +299,7 @@ def test_public_variables_stay_readable_in_worker_errors(
         for handle in handles:
             with pytest.raises(AssignmentExecutionError) as error:
                 handle.result(timeout=15)
-            assert str(error.value) == f"{REDACTED_MESSAGE} and <redacted>"
+            assert str(error.value) == REDACTED_MESSAGE
     finally:
         _close(handles, tmp_path / "evidence")
 
@@ -330,7 +309,8 @@ def test_credential_and_unknown_names_cannot_be_public(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, names: tuple[str, ...]
 ) -> None:
     monkeypatch.setattr(
-        CommandSupervisor, "start", lambda: pytest.fail("Created owner")
+        "artisan.execution.local_packing.CommandScope",
+        lambda: pytest.fail("Created owner"),
     )
     with pytest.raises(ValueError, match="public_env") as error:
         launch_inert_calls(
@@ -463,7 +443,8 @@ def test_inert_pack_rejects_mismatched_header_before_allocating_owners(
         call.reply_context,
     )
     monkeypatch.setattr(
-        CommandSupervisor, "start", lambda: pytest.fail("Created owner")
+        "artisan.execution.local_packing.CommandScope",
+        lambda: pytest.fail("Created owner"),
     )
     with pytest.raises(ValueError, match="exact qualified worker"):
         launch_inert_calls((call,), worker, working_root=tmp_path)
@@ -496,7 +477,6 @@ def test_inert_pack_retains_zero_handle_transport_owner_on_startup_failure(
         {"PATH": "/unqualified"},
         {"PYTHONPATH": "/unqualified"},
         {"LD_PRELOAD": "/unqualified.so"},
-        {COMMAND_ATTACHMENT_ENV[0]: "foreign-owner"},
         {"SLURM_JOB_ID": "invalid\0value"},
     ],
 )
@@ -504,7 +484,8 @@ def test_inert_allocation_injections_reject_controls_before_starting_owners(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, injections: dict[str, str]
 ) -> None:
     monkeypatch.setattr(
-        CommandSupervisor, "start", lambda: pytest.fail("Created owner")
+        "artisan.execution.local_packing.CommandScope",
+        lambda: pytest.fail("Created owner"),
     )
     with pytest.raises(ValueError, match="Runtime injections"):
         launch_inert_calls(

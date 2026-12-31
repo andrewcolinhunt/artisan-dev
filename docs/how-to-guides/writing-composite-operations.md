@@ -149,28 +149,28 @@ merely because they contributed to that metric's values.
 order. Repeating a reference preserves repeated occurrences. Every declared
 output role must be bound once. An optional output can be explicitly empty.
 
-### Inspect composite wiring and retention before running
+### Inspect composite wiring before running
 
-Composites register alongside operations in `artisan.registry`, `artisan op`,
-and `artisan-mcp` with `kind="composite"`. Document every `Params` field using
+Composites register alongside operations in `artisan.registry` and `artisan op`
+with `kind="composite"`. Document `Params` fields using
 `Field(description=...)` or a Google-style `Attributes:` docstring section (just
 like `OperationDefinition`), and set `internal = True` on private helper
-operations so catalog listings remain deterministic.
+operations so catalog listings remain focused.
 
-Preview persisted outputs, support-reference policies, and ephemeral child
-outputs statically (without workers or a store) before submitting a step:
+Inspect declared outer outputs and compiled child wiring (`composition.exports`
+and `composition.ephemeral_outputs`) statically (without workers or a store)
+before submitting a step:
 
 ```bash
 artisan op list --kind composite --load-module artisan.composites.examples
-artisan op describe generate_and_score --retention --load-module artisan.composites.examples
-artisan op describe generate_and_score --retention --params '{"count": 3}' --json --load-module artisan.composites.examples
+artisan op describe generate_and_score --load-module artisan.composites.examples
+artisan op describe generate_and_score --params '{"count": 3}' --json --load-module artisan.composites.examples
 ```
 
-From Python, call `artisan.registry.describe_retention(Definition, params=...)`
-for the typed `RetentionSummary` (and `.format_text()` for terminal output).
-When a composite has required `Params` without defaults, `artisan op describe`
-reports `composition.status == "requires_params"` with `required_params`; pass
-`--params JSON` (or `params=...` to `describe_retention` / `describe`) to
+From Python, call `artisan.registry.describe(Definition, params=...)` to inspect
+`OperationMetadata.composition`. When a composite has required `Params` without
+defaults, `artisan op describe` reports `composition.status == "requires_params"`
+with `required_params`; pass `--params JSON` (or `params=...` to `describe`) to
 compile its exact parameter-dependent call graph.
 
 ## Add parameters

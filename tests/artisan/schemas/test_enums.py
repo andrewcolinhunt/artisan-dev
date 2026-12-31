@@ -31,12 +31,15 @@ class TestTablePath:
         """Verify all framework Delta Lake table paths."""
         assert TablePath.ARTIFACT_INDEX == "artifacts/index"
         assert TablePath.ARTIFACT_LOCATIONS == "artifacts/locations"
-        assert TablePath.LOGICAL_COMMITS == "orchestration/logical_commits"
+        assert TablePath.PROVENANCE_EDGES == "provenance/edges"
+        assert TablePath.PROVENANCE_OCCURRENCES == "provenance/occurrences"
+        assert TablePath.PROVENANCE_CONTEXT == "provenance/context"
+        assert TablePath.UNITS == "orchestration/units"
         assert TablePath.STEPS == "orchestration/steps"
 
     def test_enum_count(self):
-        """Ensure exactly 4 framework tables."""
-        assert len(TablePath) == 4
+        """Ensure exactly 7 framework tables."""
+        assert len(TablePath) == 7
 
     def test_steps_value(self):
         """Test STEPS enum value."""

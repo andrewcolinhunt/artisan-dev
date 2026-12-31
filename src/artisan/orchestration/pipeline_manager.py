@@ -51,10 +51,7 @@ from artisan.orchestration.engine.pipeline_submission import (
     freeze_submission,
 )
 from artisan.orchestration.engine.retained_run_status import list_retained_runs
-from artisan.orchestration.engine.retained_step_tracker import (
-    RetainedStepTracker,
-    read_step_admission_for,
-)
+from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.orchestration.engine.stored_settings import (
     parameter_settings,
     refuse_credentials,
@@ -65,11 +62,11 @@ from artisan.orchestration.runners.local import LocalRunner
 from artisan.orchestration.step_future import StepFuture
 from artisan.registry import bootstrap_applications
 from artisan.schemas.artifact.external import validate_persistable_uri
+from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.artifact.types import ArtifactTypes
-from artisan.schemas.enums import CachePolicy, FailurePolicy, GroupByStrategy
+from artisan.schemas.enums import CachePolicy, FailurePolicy, GroupByStrategy, TablePath
 from artisan.schemas.execution.assignment import AssignmentAttempt
 from artisan.schemas.execution.batch_strategy import BatchStrategy
-from artisan.schemas.execution.step_admission import ADMISSION_DIGEST
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.operation_config.runner_resources import RunnerResources
@@ -93,6 +90,7 @@ from artisan.storage.core.step_history import (
     select_current_steps,
     select_named_step,
 )
+from artisan.storage.core.table_schemas import require_registered_tables
 from artisan.storage.io.ownership_resolution import (
     is_valid_ownership_resolution,
     read_all_ownership_resolutions,
@@ -368,7 +366,6 @@ class PipelineManager:
             execution.progress = StepProgress(
                 record, self._output, self.config.pipeline_run_id
             )
-            execution.results.capture_selection = self._output is not None
             future = self._steps.submit(execution, self._pool)
             self._step_run_ids[record.step_number] = record.step_run_id
             self._next_step = max(self._next_step, record.step_number + 1)
@@ -381,8 +378,7 @@ class PipelineManager:
         foreign = set(inputs.dependency_step_run_ids) - self._steps.futures.keys()
         if not foreign:
             return
-        with self._committer._read_snapshot() as read:
-            _, attempts = read_step_history(read)
+        _, attempts = read_step_history(self._committer)
         selected = {
             state.step_run_id: state
             for state in attempts
@@ -452,8 +448,7 @@ class PipelineManager:
         self._committer = committer
         self._dispatch = dispatch
         self._tracker = RetainedStepTracker(committer, pipeline_run_id)
-        with committer._read_snapshot() as read:
-            _, all_attempts = read_step_history(read)
+        _, all_attempts = read_step_history(committer)
         attempts = [
             state for state in all_attempts if state.pipeline_run_id == pipeline_run_id
         ]
@@ -685,14 +680,14 @@ class PipelineManager:
             else "a run that is being resumed",
         )
         with committer.close_on_failure():
-            committer.create_type_tables()
-            with committer._read_snapshot() as read:
-                _, attempts = read_step_history(read)
+            _, attempts = read_step_history(committer)
             current = select_current_steps(attempts, pipeline_run_id)
             if not current:
                 msg = "No step attempts found for the selected pipeline run"
                 raise ValueError(msg)
             run_id = current[0].pipeline_run_id
+            _require_run_artifact_types_registered(committer, run_id, current)
+            committer.create_type_tables()
             defaults = _recorded_defaults(
                 [state for state in attempts if state.pipeline_run_id == run_id],
                 config.application_modules,
@@ -741,10 +736,9 @@ class PipelineManager:
         return list_retained_runs(self._committer)
 
     def _snapshot(self) -> tuple[pl.DataFrame, list[StepState]]:
-        with self._committer._read_snapshot() as read:
-            rows, attempts = read_step_history(read)
-            states = select_current_steps(attempts, self._config.pipeline_run_id)
-            return rows, states
+        rows, attempts = read_step_history(self._committer)
+        states = select_current_steps(attempts, self._config.pipeline_run_id)
+        return rows, states
 
     def _results(self) -> list[StepResult]:
         rows, states = self._snapshot()
@@ -793,9 +787,8 @@ class PipelineManager:
         if not run_id.strip():
             msg = "pipeline_run_id must be a nonempty string"
             raise ValueError(msg)
-        with self._committer._read_snapshot() as read:
-            rows, attempts = read_step_history(read)
-            states = select_current_steps(attempts, run_id)
+        rows, attempts = read_step_history(self._committer)
+        states = select_current_steps(attempts, run_id)
         selected = next(
             (state for state in states if state.step_number == step_number), None
         )
@@ -1106,18 +1099,15 @@ def _unfinished_ownership_message(
     commands: list[str] = []
     for state in unresolved:
         detail = f"step {state.step_number} '{state.step_name}' ({state.step_run_id}, status={state.status.value})"
-        if state.status == StepStatus.RUNNING and ADMISSION_DIGEST in state.metadata:
-            admission = read_step_admission_for(committer, state)
-            summary = summarize_step_units(committer, admission)
-            if summary.is_whole_step_reuse:
-                detail += " interrupted during whole-step reuse"
-            elif state.cancellation_status is not None or summary.has_step_cancel:
+        if state.status == StepStatus.RUNNING and state.total_units is not None:
+            summary = summarize_step_units(committer, state)
+            if state.cancellation_status is not None:
                 detail += " with unresolved cancellation"
-            elif summary.unsettled_units:
-                units = ", ".join(str(idx) for idx in summary.unsettled_units)
+            elif summary.unsettled_indices:
+                units = ", ".join(str(idx) for idx in summary.unsettled_indices)
                 detail += f" with unsettled units [{units}]"
         elif state.status == StepStatus.RUNNING:
-            detail += " without step admission"
+            detail += " without recorded units"
         elif state.cancellation_status == CancellationStatus.UNKNOWN:
             detail += " with cancellation_status=unknown"
         parts.append(detail)
@@ -1252,6 +1242,62 @@ def _restore_runner(
     return runner
 
 
+def _require_run_artifact_types_registered(
+    committer: RetainedCommitter,
+    pipeline_run_id: str,
+    states: Sequence[StepState],
+) -> None:
+    """Fail before mutating the store if ``pipeline_run_id`` used an unregistered type."""
+    registered = set(ArtifactTypeDef.get_all())
+    unregistered_ids: set[str] = set()
+    unregistered_types: set[str] = set()
+    for state in states:
+        for atype in state.output_types.values():
+            if atype and atype != ArtifactTypes.ANY and atype not in registered:
+                unregistered_types.add(atype)
+    unit_ids = (
+        committer.scan_table(TablePath.UNITS)
+        .filter(pl.col("pipeline_run_id") == pipeline_run_id)
+        .select("unit_id")
+    )
+    occ = (
+        committer.scan_table(TablePath.PROVENANCE_OCCURRENCES)
+        .join(unit_ids, on="unit_id", how="semi")
+        .select("artifact_id", "artifact_type")
+        .unique()
+        .collect()
+    )
+    for aid, atype in occ.iter_rows():
+        if atype not in registered:
+            unregistered_types.add(atype)
+            unregistered_ids.add(aid)
+    if not unregistered_types:
+        return
+    registered_tables = {defn.table_path for defn in ArtifactTypeDef.get_all().values()}
+    unregistered_tables = [
+        t for t in committer._discover_content_tables() if t not in registered_tables
+    ]
+    matched: list[str] = []
+    if unregistered_ids:
+        for table_path in unregistered_tables:
+            dt = committer.open_table(table_path)
+            if dt is None or not dt.file_uris():
+                continue
+            found = (
+                pl.scan_delta(dt)
+                .filter(pl.col("artifact_id").is_in(sorted(unregistered_ids)))
+                .select("artifact_id")
+                .limit(1)
+                .collect()
+            )
+            if not found.is_empty():
+                matched.append(table_path)
+    if matched:
+        require_registered_tables(matched)
+    for atype in sorted(unregistered_types):
+        ArtifactTypeDef.get(atype)
+
+
 def _start_record(
     request: CapturedStepRequest,
     step_number: int,
@@ -1282,7 +1328,8 @@ def _start_record(
                 **defaults.options(),
                 "application_modules": application_modules,
                 "dynamic_output_roles": runtime_defined_outputs(definition),
-                "cache_policy": request.cache_policy.value,
+                "cache_policy": CachePolicy(request.cache_policy).value,
+                "failure_policy": FailurePolicy(request.failure_policy).value,
                 "resources": recorder.sanitize_json(request.resources),
                 "execution": recorder.sanitize_json(request.batch_strategy),
             }

@@ -94,3 +94,114 @@ class TestPipelineConfigPublic:
 
         assert "PipelineConfig" in orch.__all__
         assert "list_runs" in orch.__all__
+
+
+class TestListRunsPublicationAndSort:
+    """PublicationExport delegation and deterministic sort tie-breaking."""
+
+    def test_list_runs_supports_publication_export_and_path(
+        self, tmp_path: Path
+    ) -> None:
+        from fixtures.retained_inspection import commit_inspection_attempt
+
+        from artisan.schemas import CSVArtifact
+        from artisan.storage import ArtifactStore, export_publication
+
+        delta = tmp_path / "delta"
+        artifact = CSVArtifact.draft(b"value\n1\n", "data.csv", 0).finalize()
+        commit_inspection_attempt(delta, run_id="run-1", outputs={"data": [artifact]})
+        commit_inspection_attempt(delta, run_id="run-2", outputs={"data": [artifact]})
+
+        expected = list_runs(str(delta))
+        publication = export_publication(
+            ArtifactStore(str(delta)), tmp_path / "bundle", redact=()
+        )
+
+        assert list_runs(publication).equals(expected)
+        assert list_runs(publication.directory).equals(expected)
+        assert list_runs(str(publication.directory)).equals(expected)
+        assert list_runs(f"file://{publication.directory}").equals(expected)
+
+    def test_summarize_runs_deterministic_sort_ties_and_nulls_last(self) -> None:
+        from datetime import UTC, datetime
+
+        from artisan.orchestration.engine.retained_run_status import _summarize_runs
+        from artisan.schemas.orchestration.step_lifecycle import StepStatus
+        from artisan.schemas.orchestration.step_state import StepState
+
+        t1 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+        t2 = datetime(2026, 1, 2, 12, 0, 0, tzinfo=UTC)
+
+        def _state(run_id: str, step_run_id: str, ts: datetime) -> StepState:
+            return StepState(
+                step_run_id=step_run_id,
+                step_spec_id="spec",
+                pipeline_run_id=run_id,
+                step_number=0,
+                step_name="step0",
+                status=StepStatus.SUCCEEDED,
+                state_sequence=2,
+                operation_class="synthetic.Op",
+                params_json="{}",
+                input_refs_json="{}",
+                compute_backend="local",
+                compute_options_json="{}",
+                total_count=1,
+                succeeded_count=1,
+                failed_count=0,
+                timestamp=ts,
+                duration_seconds=1.0,
+                output_roles=frozenset(),
+                output_types={},
+            )
+
+        states = [
+            _state("run-null-b", "1" * 32, t2),
+            _state("run-tie-b", "2" * 32, t1),
+            _state("run-tie-a", "3" * 32, t1),
+            _state("run-newest", "4" * 32, t2),
+            _state("run-null-a", "5" * 32, t2),
+        ]
+        # Only non-null runs have a PENDING row so started_at is null for run-null-*
+        rows = pl.DataFrame(
+            [
+                {
+                    "pipeline_run_id": "run-tie-b",
+                    "status": StepStatus.PENDING.value,
+                    "timestamp": t1,
+                },
+                {
+                    "pipeline_run_id": "run-tie-a",
+                    "status": StepStatus.PENDING.value,
+                    "timestamp": t1,
+                },
+                {
+                    "pipeline_run_id": "run-newest",
+                    "status": StepStatus.PENDING.value,
+                    "timestamp": t2,
+                },
+                {
+                    "pipeline_run_id": "run-null-b",
+                    "status": StepStatus.SUCCEEDED.value,
+                    "timestamp": t2,
+                },
+                {
+                    "pipeline_run_id": "run-null-a",
+                    "status": StepStatus.SUCCEEDED.value,
+                    "timestamp": t2,
+                },
+            ]
+        )
+
+        summarized = _summarize_runs(rows, states)
+        assert summarized["pipeline_run_id"].to_list() == [
+            "run-newest",
+            "run-tie-a",
+            "run-tie-b",
+            "run-null-a",
+            "run-null-b",
+        ]
+
+    def test_list_runs_rejects_remote_root(self) -> None:
+        with pytest.raises(ValueError, match="Remote pipeline store"):
+            list_runs("s3://bucket/delta")

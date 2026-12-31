@@ -17,7 +17,7 @@ from artisan.modal.bindings import (
 )
 from artisan.modal.callbacks import RemoteModalCallbackDispatcher
 from artisan.modal.gpu import capture_worker_gpu
-from artisan.modal.runtime import verify_modal_function, verify_modal_runtime
+from artisan.modal.runtime import verify_modal_image_id, verify_modal_runtime
 from artisan.modal.volumes import validate_external_roots
 from artisan.orchestration.runner_api import (
     Assignment,
@@ -30,7 +30,6 @@ from artisan.orchestration.runner_api import (
     PreparedLocalBindings,
     PreparedNativeEnvironment,
     RuntimeCompatibility,
-    contract_has_commands,
     select_runtime_compatibility,
 )
 from artisan.schemas.execution.delivery_diagnostics import ExecutionResourcesObservation
@@ -89,18 +88,6 @@ class ModalSoftware:
             for tool in self.local.tools
         ):
             message = "Modal tool selection is outside the prepared image"
-            raise ValueError(message)
-        has_commands = bool(self.local.tools) or any(
-            contract_has_commands(item.contract)
-            for item in self.local.called_operations
-            if isinstance(item, InProcessCalledOperation)
-        )
-        witness = self.image.startup.layout.witness if has_commands else None
-        if has_commands and witness is None:
-            message = "Modal commands require a measured command witness in the image"
-            raise ValueError(message)
-        if self.local.command_witness != witness:
-            message = "Modal command witness differs from its measured image input"
             raise ValueError(message)
         self._validate_called_operations()
 
@@ -174,7 +161,6 @@ class ModalSoftware:
         """Bind scientific software and GPU class without operational placement knobs."""
         descriptor: dict[str, object] = {
             "base_image": self.image.base_image,
-            "builder_version": self.image.builder_version,
             "runtime": self.image.startup.runtime.model_dump(mode="json"),
             "selection": self.local.scientific_software_digest(),
         }
@@ -188,7 +174,6 @@ class ModalSoftware:
                 {
                     "key": item.contract.key,
                     "base_image": item.base_image,
-                    "builder_version": item.builder_version,
                     "runtime": item.runtime.model_dump(mode="json"),
                     "callee_software_digest": item.callee_software_digest,
                     **(
@@ -209,7 +194,7 @@ class ModalSoftware:
 
     def _verify_provider(self) -> None:
         verify_modal_runtime(self.image.startup.runtime)
-        verify_modal_function(self.function)
+        verify_modal_image_id(self.function.image_id)
         capture_worker_gpu(
             self.function.gpu_count,
             expected_gpu_type=self.function.gpu_type,

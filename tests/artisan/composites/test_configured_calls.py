@@ -189,43 +189,42 @@ def test_submission_detaches_selection_before_scheduling() -> None:
     )
 
 
-def test_replay_restores_registered_creator_and_composite_callbacks() -> None:
+def test_replay_restores_registered_creator_and_composite_callbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from artisan.registry import resolve
+
     plan = compile_definition(
         DataGenerator,
         called_operations={"metric": CalledOperation(RequiredMetric, {"scale": 3})},
     )
-    registered: dict[tuple[str, str], type] = {
-        (DataGenerator.__module__, DataGenerator.__qualname__): DataGenerator
-    }
-    with pytest.raises(ArtisanError, match="configured definition is not registered"):
-        _registered_plan(plan.recipe, registered)
-    registered[(RequiredMetric.__module__, RequiredMetric.__qualname__)] = (
-        RequiredMetric
-    )
-    restored = _registered_plan(plan.recipe, registered)
+    # Resolves both root and configured callback from active registries automatically.
+    restored = _registered_plan(plan.recipe, {})
     assert restored.recipe == plan.recipe
     assert restored.called_operations[0].definition is RequiredMetric
 
-    # Composite callback replay requires both composite and all nested child definitions.
+    # Composite callback replay resolves composite and all nested child definitions.
     comp_plan = compile_definition(
         DataGenerator,
         called_operations={
             "score": CalledOperation(StaticScoreComposite, {"count": 1})
         },
     )
-    comp_registered: dict[tuple[str, str], type] = {
-        (DataGenerator.__module__, DataGenerator.__qualname__): DataGenerator,
-        (
-            StaticScoreComposite.__module__,
-            StaticScoreComposite.__qualname__,
-        ): StaticScoreComposite,
-    }
-    with pytest.raises(ArtisanError, match="nested definition is not registered"):
-        _registered_plan(comp_plan.recipe, comp_registered)
-    comp_registered[(DataTransformer.__module__, DataTransformer.__qualname__)] = (
-        DataTransformer
-    )
-    restored_comp = _registered_plan(comp_plan.recipe, comp_registered)
+    restored_comp = _registered_plan(comp_plan.recipe, {})
     assert restored_comp.recipe == comp_plan.recipe
     assert restored_comp.called_operations[0].definition is StaticScoreComposite
     assert restored_comp.called_operations[0].compiled_plan is not None
+
+    # Fails fast when a callback or nested child is neither overridden, registered, nor importable.
+    monkeypatch.delitem(OperationDefinition._registry, RequiredMetric.name)
+    monkeypatch.setattr(
+        resolve,
+        "resolve_definition",
+        lambda target: (_ for _ in ()).throw(ModuleNotFoundError(target)),
+    )
+    with pytest.raises(ArtisanError, match="could not be resolved"):
+        _registered_plan(plan.recipe, {})
+
+    monkeypatch.delitem(OperationDefinition._registry, DataTransformer.name)
+    with pytest.raises(ArtisanError, match="could not be resolved"):
+        _registered_plan(comp_plan.recipe, {})

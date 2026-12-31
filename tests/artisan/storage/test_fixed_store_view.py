@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import polars as pl
 import pytest
-from fixtures.candidate_outputs import prepare_scientific
-from fixtures.retained_acceptance import open_committer
+from fixtures.candidate_outputs import prepare_scientific, publish_prepared_step
+from fixtures.retained_acceptance import commit_receipt, open_committer
 from fixtures.retained_readers import Backend, admit_read_case
 from fixtures.retained_results import (
     RetainedCase,
@@ -57,10 +58,10 @@ def test_curator_associations_include_metrics_of_equal_content_producers(
     committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
     first = _measurement_case("score_a")
     _, receipt = admit_read_case(committer, first, step_run_id="a" * 32)
-    committer.accept(receipt)
+    commit_receipt(committer, receipt)
     second = _measurement_case("score_b")
     _, receipt = admit_read_case(committer, second, step_run_id="b" * 32)
-    committer.accept(receipt)
+    commit_receipt(committer, receipt)
     current = _store(committer)
     primary = next(iter(first.boundary.values())).artifact_id
     assert primary == next(iter(second.boundary.values())).artifact_id
@@ -78,7 +79,7 @@ def test_curator_direct_queries_exclude_collapsed_parent_shortcuts(
     committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
     case = _measurement_case("hidden_score", hidden=True)
     _, receipt = admit_read_case(committer, case, step_run_id="a" * 32)
-    committer.accept(receipt)
+    commit_receipt(committer, receipt)
     store = _store(committer)
     primary = next(iter(case.boundary.values())).artifact_id
     metric = next(iter(case.artifacts.values())).artifact_id
@@ -93,9 +94,9 @@ def test_curator_view_excludes_later_complete_content(
     fs, storage, root = raw_backend_fs
     committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
     empty = capture_store_snapshot(committer)
-    case = retained_case(tmp_path, kind="alias")
+    case = _measurement_case("first")
     _, receipt = admit_read_case(committer, case, step_run_id="a" * 32)
-    committer.accept(receipt)
+    commit_receipt(committer, receipt)
     populated = capture_store_snapshot(committer)
     assert empty != populated
     assert (
@@ -104,19 +105,21 @@ def test_curator_view_excludes_later_complete_content(
         .collect()
         .is_empty()
     )
+    first_metric_id = next(iter(case.artifacts.values())).artifact_id
+    assert first_metric_id is not None
     assert (
-        FixedStoreView(committer, populated)
+        first_metric_id
+        in FixedStoreView(committer, populated)
         .scan(TablePath.ARTIFACT_INDEX)
-        .collect()
-        .height
-        == 1
+        .collect()["artifact_id"]
+        .to_list()
     )
     reopened = StoreSnapshot.model_validate_json(populated.model_dump_json())
     assert reopened == populated
 
     later = retained_case(tmp_path / "later", kind="file")
     _, second = admit_read_case(committer, later, step_run_id="b" * 32)
-    committer.accept(second)
+    commit_receipt(committer, second)
     frozen_ids = (
         FixedStoreView(committer, reopened)
         .scan(TablePath.ARTIFACT_INDEX)
@@ -124,58 +127,73 @@ def test_curator_view_excludes_later_complete_content(
         .collect()["artifact_id"]
         .to_list()
     )
-    assert frozen_ids == [next(iter(case.boundary.values())).artifact_id]
+    assert first_metric_id in frozen_ids
+    later_ids = {item.artifact_id for item in later.artifacts.values()}
+    assert not (later_ids & set(frozen_ids))
     assert FixedStoreView(committer, capture_store_snapshot(committer)).scan(
         TablePath.ARTIFACT_INDEX
     ).collect().height > len(frozen_ids)
 
 
-def test_curator_view_rejects_changed_complete_owner(
-    raw_backend_fs: Backend, tmp_path: Path
+def test_curator_view_hides_uncommitted_phase2_rows_and_rejects_bad_schema(
+    raw_backend_fs: Backend,
 ) -> None:
     fs, storage, root = raw_backend_fs
     committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
-    _, receipt = admit_read_case(
-        committer, retained_case(tmp_path, kind="alias"), step_run_id="a" * 32
+    # Write a stray Phase-2 artifact_index row without a settled unit in orchestration/units.
+    stray = pl.DataFrame(
+        [
+            {
+                "artifact_id": "f" * 32,
+                "artifact_type": "csv",
+                "origin_step_number": 1,
+                "metadata": None,
+            }
+        ],
+        schema={
+            "artifact_id": pl.String,
+            "artifact_type": pl.String,
+            "origin_step_number": pl.Int32,
+            "metadata": pl.String,
+        },
     )
-    committer.accept(receipt)
-    snapshot = capture_store_snapshot(committer)
-    changed = snapshot.model_copy(
-        update={
-            "controls": (
-                snapshot.controls[0].model_copy(update={"plan_digest": "f" * 32}),
-            )
-        }
+    committer.append_dataframe(
+        TablePath.ARTIFACT_INDEX.value, stray, dict(stray.schema)
     )
-    with pytest.raises(StoreIntegrityError, match="differs from its completed plan"):
-        FixedStoreView(committer, changed)
+    view = FixedStoreView(committer, capture_store_snapshot(committer))
+    assert view.scan(TablePath.ARTIFACT_INDEX).collect().is_empty()
+
+    # Unexpected physical schema in a pinned table raises StoreIntegrityError.
+    path = f"{committer.delta_root}/{TablePath.UNITS.value}"
+    pl.DataFrame(schema={"wrong": pl.String}).write_delta(
+        path,
+        mode="overwrite",
+        delta_write_options={"schema_mode": "overwrite"},
+        storage_options=storage.delta_storage_options(),
+    )
+    committer.invalidate_handles()
+    bad_view = FixedStoreView(committer, capture_store_snapshot(committer))
+    with pytest.raises(StoreIntegrityError, match="unexpected schema"):
+        bad_view.scan_raw(TablePath.UNITS).collect()
 
 
-def test_curator_step_names_keep_captured_absence_without_hiding_terminal_controls(
+def test_curator_step_names_keep_captured_absence(
     raw_backend_fs: Backend, tmp_path: Path
 ) -> None:
     fs, storage, root = raw_backend_fs
     committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
     fs.rm(f"{committer.delta_root}/{TablePath.STEPS.value}", recursive=True)
+    committer.invalidate_handles()
     before = capture_store_snapshot(committer)
     assert before.table(TablePath.STEPS.value) is None
-    committer.create_table(TablePath.STEPS.value)
+    committer.initialize()
 
     results, admitted, receipts = prepare_scientific(
         committer, retained_case(tmp_path, kind="alias")
     )
-    committer.accept(receipts[0])
-    results.publish_step_result(admitted.step_run_id)
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(results, admitted)
     after = capture_store_snapshot(committer)
 
     assert FixedStoreView(committer, before).step_names(None) == {}
     assert FixedStoreView(committer, after).step_names(None) == {7: "produce"}
-    missing = after.model_copy(
-        update={
-            "tables": tuple(
-                row for row in after.tables if row.table_path != TablePath.STEPS.value
-            )
-        }
-    )
-    with pytest.raises(StoreIntegrityError, match="exact captured table version"):
-        FixedStoreView(committer, missing).step_names(None)

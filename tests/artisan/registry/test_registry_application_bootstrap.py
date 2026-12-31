@@ -121,7 +121,6 @@ def test_missing_package_is_a_configuration_error() -> None:
     with pytest.raises(ApplicationRegistrationError) as caught:
         bootstrap_applications(("missing_application_for_bootstrap",))
     assert caught.value.error_type == "config"
-    assert caught.value.envelope.recovery_hint == "CHECK_INPUT"
 
 
 @pytest.mark.parametrize(
@@ -276,7 +275,7 @@ def test_bootstrap_rejects_dependency_with_pending_registrations_on_other_thread
                 try:
                     bootstrap_applications(("pending_dependency",))
                 except ApplicationRegistrationError as exc:
-                    assert exc.envelope.recovery_hint == "RETRY_LATER"
+                    assert "pending registrations" in str(exc)
                     assert exc.__cause__ is None
                 else:
                     raise AssertionError("Startup accepted a dependency's pending registrations")

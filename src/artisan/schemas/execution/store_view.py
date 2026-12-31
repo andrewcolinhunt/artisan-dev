@@ -1,21 +1,15 @@
-"""What a store showed at one moment, named by one number."""
+"""Fixed top-down store snapshot passed to a curator unit."""
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 
-from artisan.schemas.execution.assignment import ContentDigest
+from artisan.schemas.execution.store_snapshot import StoreSnapshot
 
 
 class StoreView(BaseModel):
-    """Every commit and step row up to one number in the store's sequence.
-
-    What completes after a view was taken gets a higher number, so the view never
-    grows. The digest makes a commit or step row that is missing, changed or added
-    later an error.
-    """
+    """Pinned top-down Delta versions showing the store as admitted to a curator."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    sequence: int = Field(ge=0, strict=True)
-    digest: ContentDigest
+    snapshot: StoreSnapshot

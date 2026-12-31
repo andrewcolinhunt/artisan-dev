@@ -85,8 +85,8 @@ pixi run --locked -e dev python tests/qualification/providers/run_modal.py \
   dist/dexterity_artisan-0.2.0.dev0-py3-none-any.whl /tmp/modal-provider-results
 ```
 
-This uses the current configured Modal account with SDK 1.4.1 and explicit image
-builder 2025.06. It creates an ephemeral app and Volume, never deploys an app,
+This uses the current configured Modal account with Modal SDK (`>=1.3,<2`). It
+creates an ephemeral app and Volume, never deploys an app,
 and authors at most eight CPU inputs: one container, one CPU, 512 MiB and a
 60-second input timeout, with retries zero. Actual cancellation caused provider
 redelivery even with retries zero; every entry therefore gets a new delivery UUID.

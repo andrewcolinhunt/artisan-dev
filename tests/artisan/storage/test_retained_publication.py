@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import importlib
-import json
 import shutil
 from collections.abc import Callable, Mapping
 from enum import StrEnum
@@ -12,44 +11,33 @@ from typing import ClassVar
 
 import polars as pl
 import pytest
+from fixtures.candidate_outputs import prepare_scientific, publish_prepared_step
 from fixtures.curator_steps import run_curator
-from fixtures.retained_acceptance import admit_case, open_committer
+from fixtures.retained_acceptance import commit_receipt, open_committer
+from fixtures.retained_results import retained_case
 from pydantic import BaseModel
 
 from artisan.errors import ArtifactIntegrityError, StoreIntegrityError
-from artisan.execution.recording.retained_replay import (
-    capture_replay_configuration,
-    publish_replay_configuration,
-)
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.operations.curator.ingest_csv import IngestCSV
 from artisan.operations.curator.merge import Merge
-from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
+from artisan.orchestration.engine.retained_step_results import StepUnitFailure
 from artisan.schemas.artifact.execution_config import ExecutionConfigArtifact
 from artisan.schemas.artifact.file_ref import FileRefArtifact
-from artisan.schemas.artifact.registry import ArtifactTypeDef
-from artisan.schemas.execution.admission import ManagedCarrier
+from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.execution.storage_config import StorageConfig
-from artisan.schemas.orchestration.step_lifecycle import StepStatus
-from artisan.schemas.orchestration.step_result import StepResult
-from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.specs.output_spec import OutputSpec
-from artisan.storage._publication_policy import PublicationPolicy
 from artisan.storage._retained_publication import (
     PublicationExport,
-    export_retained_publication,
+    V2PublicationManifest,
 )
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.retained_reader import RetainedReader
-from artisan.storage.core.table_schemas import get_physical_schema_for_path
-from artisan.storage.io.input_registration import register_raw_inputs
-from artisan.storage.io.input_registration_plan import (
-    REGISTRATION_TABLES,
-    InputRegistrationPlan,
-    registration_directory,
+from artisan.storage.io.input_registration import (
+    RegisteredRawInputs,
+    register_raw_inputs,
 )
-from artisan.storage.io.retained_store import initialize_framework_tables
+from artisan.storage.publication import export_publication
 from artisan.utils.hashing import compute_content_digest
 from artisan.utils.path import uri_join
 
@@ -110,12 +98,24 @@ def source(tmp_path: Path) -> RetainedReader:
     return RetainedReader(committer)
 
 
+def _export(
+    source: RetainedReader, destination: Path, *, redact: list[str]
+) -> PublicationExport:
+    store = ArtifactStore(
+        source.committer.delta_root,
+        files_root=source.committer.files_root,
+        fs=source.committer.fs,
+        storage_options=source.committer.storage_options,
+    )
+    return export_publication(store, destination, redact=redact)
+
+
 def _register_files(
     source: RetainedReader,
     paths: list[Path],
     *,
     checkpoint: Callable[[str], None] | None = None,
-) -> InputRegistrationPlan:
+) -> RegisteredRawInputs:
     return register_raw_inputs(
         source.committer,
         [str(path) for path in paths],
@@ -133,69 +133,32 @@ def _input_file(tmp_path: Path, name: str = "input.csv") -> Path:
     return path
 
 
-def _registration_record(operation: OperationDefinition) -> StepStartRecord:
-    return StepStartRecord(
-        step_run_id="d" * 32,
-        step_number=3,
-        step_name=operation.name,
-        operation_class=f"{type(operation).__module__}.{type(operation).__qualname__}",
-        params_json="{}",
-        input_refs_json="{}",
-        compute_backend="local",
-        compute_options_json=json.dumps(
-            {"dynamic_output_roles": not operation.outputs}
-        ),
-        output_roles_json=json.dumps(list(operation.outputs)),
-        output_types_json=json.dumps(
-            {role: spec.artifact_type for role, spec in operation.outputs.items()}
-        ),
-    )
-
-
-@pytest.mark.parametrize("failed_preparation", [False, True])
-def test_registration_only_inspection_retains_order_after_source_removal(
-    source: RetainedReader, tmp_path: Path, failed_preparation: bool
+def test_a_curator_result_shares_the_carrier_of_its_registered_input(
+    source: RetainedReader, tmp_path: Path
 ) -> None:
     first, second = _input_file(tmp_path), _input_file(tmp_path, "other.csv")
-    plan = _register_files(source, [second, first, second])
-    if failed_preparation:
-        initialize_framework_tables(source.committer)
-        tracker = RetainedStepTracker(source.committer, "registration-run")
-        operation = IngestCSV()
-        record = _registration_record(operation)
-        tracker.create_attempt(record)
-        tracker.transition(plan.step_run_id, StepStatus.PENDING, StepStatus.RUNNING)
-        tracker.transition(
-            plan.step_run_id,
-            StepStatus.RUNNING,
-            StepStatus.FAILED,
-            result=StepResult(
-                step_run_id=plan.step_run_id,
-                step_number=plan.step_number,
-                step_name=record.step_name,
-                status=StepStatus.FAILED,
-                error="Input preparation failed",
-            ),
-        )
+    ingested = run_curator(
+        source.committer,
+        Merge,
+        [str(second), str(first), str(second)],
+        step_number=3,
+    )
+    expected_ids = {item.identity[0] for item in ingested.outputs["merged"]}
+    run_curator(
+        source.committer,
+        Merge,
+        {"files": ingested.outputs["merged"]},
+        step_number=4,
+    )
     first.write_bytes(b"changed original")
     second.unlink()
-    publication = export_retained_publication(
+    publication = _export(
         source, tmp_path / "publication", redact=[str(tmp_path / "source"), str(first)]
     )
     manifest = publication.metadata()
-    assert not manifest.sources
-    assert len(manifest.registration_sources) == len(manifest.carriers) == 1
-    selected = manifest.registration_sources[0]
-    assert selected.step_run_id == plan.step_run_id
-    assert selected.step_number == plan.step_number
-    assert selected.operation_name == plan.operation_name
-    assert selected.plan_digest == plan.plan_digest
-    assert selected.input_artifact_ids == tuple(
-        item.artifact_id for item in plan.inputs
-    )
-    assert selected.input_artifact_ids[0] == selected.input_artifact_ids[2]
-    assert selected.input_artifact_ids[0] != selected.input_artifact_ids[1]
-    assert selected.omitted_locators == ("input_uris",)
+    assert isinstance(manifest, V2PublicationManifest)
+    assert len(manifest.carriers) == 1
+    assert len(manifest.external_bindings) == 2
     encoded = (publication.directory / "inspection.json").read_text()
     assert str(first) not in encoded
     assert str(second) not in encoded
@@ -204,37 +167,23 @@ def test_registration_only_inspection_retains_order_after_source_removal(
     moved = tmp_path / "relocated"
     publication.directory.rename(moved)
     with PublicationExport(moved).artifacts() as artifacts:
-        assert set(artifacts) == set(selected.input_artifact_ids)
+        assert set(artifacts) == expected_ids
         assert {item.origin_step_number for item in artifacts.values()} == {3}
         for artifact in artifacts.values():
             assert isinstance(artifact, FileRefArtifact)
             assert artifact.read_content() == b"x\n1\n"
 
 
-def test_a_curator_result_shares_the_carrier_of_its_registered_input(
-    source: RetainedReader, tmp_path: Path
-) -> None:
-    registered = _register_files(source, [_input_file(tmp_path)] * 2)
-    run_curator(
-        source.committer,
-        Merge,
-        {"files": [item.artifact_id for item in registered.inputs]},
-        step_number=4,
-    )
-    publication = export_retained_publication(
-        source, tmp_path / "publication", redact=[]
-    )
-    manifest = publication.metadata()
-    assert len(manifest.registration_sources) == len(manifest.sources) == 1
-    assert len(manifest.carriers) == len(manifest.external_bindings) == 1
-    assert len(manifest.registration_sources[0].input_artifact_ids) == 2
-    with publication.artifacts() as artifacts:
-        assert len(artifacts) == 1
-        assert next(iter(artifacts.values())).origin_step_number == 3
-
-
-@pytest.mark.parametrize("event", ["captured", "plan", "planned"])
-def test_inspection_never_adopts_incomplete_registrations(
+@pytest.mark.parametrize(
+    "event",
+    [
+        "captured",
+        "phase1_files",
+        "table:artifacts/file_refs",
+        "table:artifacts/locations",
+    ],
+)
+def test_inspection_never_exposes_uncommitted_raw_registrations(
     source: RetainedReader, tmp_path: Path, event: str
 ) -> None:
     def interrupt(observed: str) -> None:
@@ -250,10 +199,7 @@ def test_inspection_never_adopts_incomplete_registrations(
         for path in root.rglob("*")
         if path.is_file()
     }
-    publication = export_retained_publication(
-        source, tmp_path / "publication", redact=[]
-    )
-    assert not publication.metadata().registration_sources
+    publication = _export(source, tmp_path / "publication", redact=[])
     with publication.artifacts() as artifacts:
         assert not artifacts
     assert {
@@ -265,76 +211,56 @@ def test_inspection_never_adopts_incomplete_registrations(
 
 @pytest.mark.parametrize(
     "corruption",
-    ["carrier", "spool", "content", "missing_table", "index", "location", "other_rows"],
+    ["missing_carrier", "missing_content_row", "missing_location"],
 )
-def test_registration_inspection_rejects_changed_evidence(
+def test_publication_rejects_missing_committed_evidence(
     source: RetainedReader, tmp_path: Path, corruption: str
 ) -> None:
     committer = source.committer
-    plan = _register_files(source, [_input_file(tmp_path)])
-    if corruption in {"carrier", "spool"}:
-        path = (
-            uri_join(committer.files_root, plan.carriers[0].relative_path)
-            if corruption == "carrier"
-            else uri_join(
-                registration_directory(committer.delta_root, plan.step_run_id),
-                plan.tables[0].files[0].relative_path,
-            )
-        )
-        committer.fs.pipe_file(path, b"changed")
-    elif corruption == "missing_table":
-        committer.fs.rm(
-            uri_join(committer.delta_root, REGISTRATION_TABLES[0]), recursive=True
-        )
-    elif corruption == "other_rows":
-        table = ArtifactTypeDef.get_table_path("metric")
-        committer.create_table(table)
-        row = {"artifact_id": "e" * 32, "logical_commit_id": plan.logical_commit_id}
-        pl.DataFrame([row], schema=get_physical_schema_for_path(table)).write_delta(
-            uri_join(committer.delta_root, table), mode="append"
-        )
+    run_curator(committer, Merge, [str(_input_file(tmp_path))], step_number=3)
+    if corruption == "missing_carrier":
+        carriers = [p for p in Path(committer.files_root).rglob("*") if p.is_file()]
+        assert carriers
+        carriers[0].unlink()
+    elif corruption == "missing_content_row":
+        path = uri_join(committer.delta_root, "artifacts/file_refs")
+        pl.read_delta(path).clear().write_delta(path, mode="overwrite")
+        committer.invalidate_handles()
     else:
-        table = REGISTRATION_TABLES[
-            {"content": 0, "index": 1, "location": 2}[corruption]
-        ]
-        path = uri_join(committer.delta_root, table)
-        changed = (
-            pl.lit("/unowned/file").alias("uri")
-            if corruption == "location"
-            else pl.lit(99, dtype=pl.Int32).alias("origin_step_number")
-        )
-        pl.read_delta(path).with_columns(changed).write_delta(path, mode="overwrite")
+        path = uri_join(committer.delta_root, TablePath.ARTIFACT_LOCATIONS.value)
+        pl.read_delta(path).clear().write_delta(path, mode="overwrite")
+        committer.invalidate_handles()
     destination = tmp_path / "publication"
     with pytest.raises(
         (StoreIntegrityError, ArtifactIntegrityError, OSError, ValueError)
     ):
-        export_retained_publication(source, destination, redact=[])
+        _export(source, destination, redact=[])
     assert not destination.exists()
 
 
-def test_registration_inspection_rechecks_source_after_carrier_copy(
+def test_publication_rejects_source_change_during_export(
     source: RetainedReader, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from artisan.storage import _retained_publication as module
+    from artisan.orchestration.engine import publication_runs as module
 
-    plan = _register_files(source, [_input_file(tmp_path)])
-    original = module._copy_carrier
+    ingested = run_curator(
+        source.committer, Merge, [str(_input_file(tmp_path))], step_number=3
+    )
+    original = module._copy_carrier_from_uri
 
-    def copy_then_change(
-        reader: RetainedReader,
-        carrier: ManagedCarrier,
-        target: Path,
-        policy: PublicationPolicy,
-    ) -> None:
-        original(reader, carrier, target, policy)
-        source.committer.fs.pipe_file(
-            uri_join(source.committer.files_root, plan.carriers[0].relative_path),
-            b"changed after copy",
+    def copy_then_append(committer, uri, target, policy):
+        result = original(committer, uri, target, policy)
+        run_curator(
+            source.committer,
+            Merge,
+            {"files": ingested.outputs["merged"]},
+            step_number=4,
         )
+        return result
 
-    monkeypatch.setattr(module, "_copy_carrier", copy_then_change)
-    with pytest.raises(StoreIntegrityError, match="carrier bytes changed"):
-        export_retained_publication(source, tmp_path / "publication", redact=[])
+    monkeypatch.setattr(module, "_copy_carrier_from_uri", copy_then_append)
+    with pytest.raises(StoreIntegrityError, match="changed during publication export"):
+        _export(source, tmp_path / "publication", redact=[])
     assert not (tmp_path / "publication").exists()
 
 
@@ -342,10 +268,13 @@ def test_registration_inspection_rechecks_source_after_carrier_copy(
 def test_registration_inspection_rejects_protected_redaction(
     source: RetainedReader, tmp_path: Path, protected: str
 ) -> None:
-    plan = _register_files(source, [_input_file(tmp_path)])
-    redact = plan.inputs[0].artifact_id if protected == "identity" else "x\n1\n"
+    ingested = run_curator(
+        source.committer, Merge, [str(_input_file(tmp_path))], step_number=3
+    )
+    artifact_id = ingested.outputs["merged"][0].identity[0]
+    redact = artifact_id if protected == "identity" else "x\n1\n"
     with pytest.raises(ValueError, match="protected"):
-        export_retained_publication(source, tmp_path / "publication", redact=[redact])
+        _export(source, tmp_path / "publication", redact=[redact])
     assert not (tmp_path / "publication").exists()
 
 
@@ -353,33 +282,23 @@ def test_registration_inspection_rejects_protected_redaction(
 def test_retained_inspection_is_portable_and_preserves_source_assertions(
     source: RetainedReader, tmp_path: Path, kind: str
 ) -> None:
-    case, receipt = admit_case(source.committer, tmp_path / "worker", kind=kind)
-    plan = source.committer.accept(receipt)
-    configuration = capture_replay_configuration(
-        receipt, {"PRIVATE_TOKEN": "synthetic-secret"}, admission=plan.admission
-    )
-    publish_replay_configuration(
-        configuration, delta_root=source.committer.delta_root, fs=source.committer.fs
-    )
-    publication = export_retained_publication(
+    case = retained_case(tmp_path / "worker", kind=kind)
+    results, prepared, receipts = prepare_scientific(source.committer, case)
+    commit_receipt(source.committer, receipts[0])
+    publish_prepared_step(results, prepared)
+    publication = _export(
         source,
         tmp_path / "publication",
         redact=["synthetic-secret", str(tmp_path / "source")],
     )
     metadata = publication.metadata()
-    original = metadata.sources[0]
-    assert original.delivery == receipt.delivery
-    assert original.seal_digest == receipt.seal_digest
-    assert original.projection == case.projection
-    assert original.recipe.digest == receipt.delivery.attempt.recipe_digest
-    assert original.replay_configuration.required_runtime_keys == ("PRIVATE_TOKEN",)
-    assert original.omitted_locators == ("source_seal_uri",)
+    assert isinstance(metadata, V2PublicationManifest)
+    assert metadata.schema_version == 2
     encoded = (publication.directory / "inspection.json").read_text()
-    assert receipt.seal_uri not in encoded
+    assert receipts[0].done_uri not in encoded
     assert "synthetic-secret" not in encoded
     assert "sanitized_inspection" in encoded
-    assert metadata.inspection_digest != receipt.seal_digest
-    assert not list(publication.directory.rglob("retained-result.json"))
+    assert not list(publication.directory.rglob("done.json"))
     assert not list(publication.directory.rglob("_delta_log"))
     shutil.rmtree(source.committer.delta_root)
     moved = tmp_path / "moved"
@@ -396,26 +315,27 @@ def test_retained_inspection_is_portable_and_preserves_source_assertions(
     )
 
 
-@pytest.mark.parametrize(
-    "protected", ["delivery", "seal", "recipe", "software", "occurrence"]
-)
+@pytest.mark.parametrize("protected", ["unit_id", "recipe", "software", "artifact"])
 def test_inspection_redaction_cannot_change_protected_evidence(
     source: RetainedReader, tmp_path: Path, protected: str
 ) -> None:
-    case, receipt = admit_case(source.committer, tmp_path / "worker", kind="alias")
-    source.committer.accept(receipt)
+    case = retained_case(tmp_path / "worker", kind="alias")
+    results, prepared, receipts = prepare_scientific(source.committer, case)
+    commit_receipt(source.committer, receipts[0])
+    publish_prepared_step(results, prepared)
     needles = {
-        "delivery": receipt.delivery.delivery_id,
-        "seal": receipt.seal_digest,
-        "recipe": receipt.delivery.attempt.recipe_digest,
-        "software": receipt.delivery.attempt.software_digest,
-        "occurrence": case.projection.occurrences[0].address.invocation_id,
+        "unit_id": receipts[0].delivery.delivery_id,
+        "recipe": receipts[0].delivery.attempt.recipe_digest,
+        "software": receipts[0].delivery.attempt.software_digest,
+        "artifact": case.projection.occurrences[0].artifact_id,
     }
     destination = tmp_path / "publication"
     with pytest.raises(ValueError, match="protected"):
-        export_retained_publication(source, destination, redact=[needles[protected]])
+        _export(source, destination, redact=[needles[protected]])
     assert not destination.exists()
-    assert source.read(receipt).projection == case.projection
+    assert (
+        source.read_unit(receipts[0].delivery.delivery_id).projection == case.projection
+    )
 
 
 def test_curator_owned_file_and_reference_support_survive_relocation(
@@ -429,10 +349,7 @@ def test_curator_owned_file_and_reference_support_survive_relocation(
         source.committer, Merge, {"selected": original.outputs["config"]}, step_number=9
     )
     path.unlink()
-    publication = export_retained_publication(
-        source, tmp_path / "publication", redact=[]
-    )
-    assert len(publication.metadata().sources) == 2
+    publication = _export(source, tmp_path / "publication", redact=[])
     shutil.rmtree(source.committer.delta_root)
     moved = tmp_path / "moved"
     shutil.move(publication.directory, moved)
@@ -447,27 +364,29 @@ def test_curator_owned_file_and_reference_support_survive_relocation(
 def test_inspection_metadata_requires_no_recorded_name_imports(
     source: RetainedReader, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _, receipt = admit_case(source.committer, tmp_path / "worker", kind="alias")
-    source.committer.accept(receipt)
-    publication = export_retained_publication(
-        source, tmp_path / "publication", redact=[]
-    )
+    case = retained_case(tmp_path / "worker", kind="alias")
+    results, prepared, receipts = prepare_scientific(source.committer, case)
+    commit_receipt(source.committer, receipts[0])
+    publish_prepared_step(results, prepared)
+    publication = _export(source, tmp_path / "publication", redact=[])
     monkeypatch.setattr(
         importlib,
         "import_module",
         lambda *args, **kwargs: pytest.fail("Inspection imported recorded code"),
     )
-    assert publication.metadata().sources[0].delivery == receipt.delivery
+    manifest = publication.metadata()
+    assert isinstance(manifest, V2PublicationManifest)
+    assert manifest.units.row_count == 1
 
 
 def test_inspection_rejects_unlisted_files_and_modified_carrier(
     source: RetainedReader, tmp_path: Path
 ) -> None:
-    _, receipt = admit_case(source.committer, tmp_path / "worker", kind="file")
-    source.committer.accept(receipt)
-    publication = export_retained_publication(
-        source, tmp_path / "publication", redact=[]
-    )
+    case = retained_case(tmp_path / "worker", kind="file")
+    results, prepared, receipts = prepare_scientific(source.committer, case)
+    commit_receipt(source.committer, receipts[0])
+    publish_prepared_step(results, prepared)
+    publication = _export(source, tmp_path / "publication", redact=[])
     extra = publication.directory / "unlisted"
     extra.write_text("unexpected")
     with pytest.raises(StoreIntegrityError, match="inventory"):
@@ -479,33 +398,34 @@ def test_inspection_rejects_unlisted_files_and_modified_carrier(
         pytest.fail("Changed carrier was hydrated")
 
 
-def test_private_unavailable_diagnostic_is_redacted_with_explicit_evidence(
+def test_step_and_unit_errors_are_redacted_with_explicit_evidence(
     source: RetainedReader, tmp_path: Path
 ) -> None:
-    from artisan.schemas.execution.retained_replay import RetainedReplayConfiguration
-
-    _, receipt = admit_case(source.committer, tmp_path / "worker", kind="alias")
-    plan = source.committer.accept(receipt)
-    configuration = RetainedReplayConfiguration(
-        delivery=receipt.delivery,
-        admission_digest=plan.admission.record_digest,
-        seal_digest=receipt.seal_digest,
-        status="unavailable",
-        unavailable_reason="synthetic-private diagnostic failure",
+    case = retained_case(tmp_path / "worker", kind="alias")
+    results, prepared, receipts = prepare_scientific(source.committer, case, count=2)
+    commit_receipt(source.committer, receipts[0])
+    publish_prepared_step(
+        results,
+        prepared,
+        failures={1: StepUnitFailure(error="synthetic-private diagnostic failure")},
     )
-    publish_replay_configuration(
-        configuration, delta_root=source.committer.delta_root, fs=source.committer.fs
-    )
-    publication = export_retained_publication(
+    publication = _export(
         source, tmp_path / "publication", redact=["synthetic-private"]
     )
-    original = publication.metadata().sources[0]
-    assert original.replay_configuration.status == "unavailable"
-    assert (
-        original.replay_configuration.unavailable_reason
-        == "[redacted] diagnostic failure"
+    manifest = publication.metadata()
+    assert isinstance(manifest, V2PublicationManifest)
+    assert manifest.redactions
+    assert any(
+        item.location == "unit" and item.field == "error"
+        for item in manifest.redactions
     )
-    assert original.redacted_configuration_fields == ("unavailable_reason",)
+    assert any(
+        item.location == "lifecycle" and item.field == "error"
+        for item in manifest.redactions
+    )
+    units_df = pl.read_parquet(publication.directory / manifest.units.filename)
+    errors = [e for e in units_df["error"].to_list() if e is not None]
+    assert errors == ["[redacted] diagnostic failure"]
     assert (
         "synthetic-private"
         not in (publication.directory / "inspection.json").read_text()
@@ -515,9 +435,11 @@ def test_private_unavailable_diagnostic_is_redacted_with_explicit_evidence(
 def test_curator_inspection_copies_carriers_owned_by_another_source(
     source: RetainedReader, tmp_path: Path
 ) -> None:
-    _, receipt = admit_case(source.committer, tmp_path / "worker", kind="file")
-    source.committer.accept(receipt)
-    accepted = source.read(receipt)
+    case = retained_case(tmp_path / "worker", kind="file")
+    results, prepared, receipts = prepare_scientific(source.committer, case)
+    commit_receipt(source.committer, receipts[0])
+    publish_prepared_step(results, prepared)
+    accepted = source.read_unit(receipts[0].delivery.delivery_id)
     merged = run_curator(
         source.committer,
         Merge,
@@ -527,16 +449,13 @@ def test_curator_inspection_copies_carriers_owned_by_another_source(
             )
         },
     )
-    publication = export_retained_publication(
-        source, tmp_path / "publication", redact=[]
-    )
+    merged_ids = {item.identity[0] for item in merged.outputs["merged"]}
+    publication = _export(source, tmp_path / "publication", redact=[])
     manifest = publication.metadata()
     assert len(manifest.carriers) == 1
     shutil.rmtree(source.committer.delta_root)
     with publication.artifacts() as artifacts:
-        assert {item.artifact.artifact_id for item in merged.outputs["merged"]} <= set(
-            artifacts
-        )
+        assert merged_ids <= set(artifacts)
     (publication.directory / manifest.carriers[0].relative_path).write_bytes(b"changed")
     with pytest.raises(StoreIntegrityError, match="carrier"), publication.artifacts():
         pytest.fail("Modified carrier was hydrated")

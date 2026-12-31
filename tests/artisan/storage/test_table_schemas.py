@@ -100,7 +100,10 @@ class TestFrameworkSchemaDefinitions:
         """Require metadata for framework tables that store extensible records."""
         tables_without_metadata = {
             TablePath.ARTIFACT_LOCATIONS,
-            TablePath.LOGICAL_COMMITS,
+            TablePath.PROVENANCE_EDGES,
+            TablePath.PROVENANCE_OCCURRENCES,
+            TablePath.PROVENANCE_CONTEXT,
+            TablePath.UNITS,
         }
         for table_name, schema in FRAMEWORK_SCHEMAS.items():
             if table_name in tables_without_metadata:
@@ -158,7 +161,10 @@ class TestSchemaRegistry:
         """get_schema works for all framework TablePath values."""
         tables_without_metadata = {
             TablePath.ARTIFACT_LOCATIONS,
-            TablePath.LOGICAL_COMMITS,
+            TablePath.PROVENANCE_EDGES,
+            TablePath.PROVENANCE_OCCURRENCES,
+            TablePath.PROVENANCE_CONTEXT,
+            TablePath.UNITS,
         }
         for table_path in TablePath:
             schema = get_schema(table_path)
@@ -190,20 +196,16 @@ class TestCreateEmptyDataframe:
             assert len(df.columns) > 0
 
 
-def test_physical_ownership_is_central_and_domain_schemas_remain_ownerless():
-    """Keep logical-commit ownership at the physical persistence boundary."""
-    for table in (
-        TablePath.ARTIFACT_INDEX,
-        TablePath.ARTIFACT_LOCATIONS,
-        TablePath.STEPS,
-    ):
+def test_physical_schemas_match_domain_schemas_without_commit_ownership_columns():
+    """Framework and artifact tables stay flat without logical_commit_id columns."""
+    for table in TablePath:
         assert "logical_commit_id" not in get_schema(table)
-        assert get_physical_schema(table)["logical_commit_id"] == pl.String
+        assert get_physical_schema(table) == get_schema(table)
     for type_def in ArtifactTypeDef.get_all().values():
         assert "logical_commit_id" not in type_def.polars_schema()
         assert (
-            get_physical_schema_for_path(type_def.table_path)["logical_commit_id"]
-            == pl.String
+            get_physical_schema_for_path(type_def.table_path)
+            == type_def.polars_schema()
         )
 
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import time
 import uuid
 from pathlib import Path
@@ -30,7 +29,6 @@ PACKAGES = [
 
 def qualify(wheel: Path, output: Path) -> dict[str, object]:
     """Run at most eight CPU inputs against a uniquely owned temporary app."""
-    os.environ["MODAL_IMAGE_BUILDER_VERSION"] = "2025.06"
     output.mkdir(parents=True, exist_ok=False)
     cloudpickle.register_pickle_by_value(sequence)
     image = (
@@ -56,7 +54,6 @@ def qualify(wheel: Path, output: Path) -> dict[str, object]:
     )
     report: dict[str, object] = {
         "sdk": modal.__version__,
-        "builder": "2025.06",
         "resources": {
             "cpu": 1,
             "memory_mib": 512,
@@ -109,7 +106,6 @@ def qualify(wheel: Path, output: Path) -> dict[str, object]:
                         "modal",
                         "pending-image-id",
                         sdk=__import__("modal").__version__,
-                        builder="2025.06",
                     ),
                 }
             delivery = str(header["delivery_id"]) + "-" + uuid.uuid4().hex

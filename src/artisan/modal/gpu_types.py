@@ -6,8 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final
 
-# Qualified against live Modal server canonicalization under pinned modal==1.4.1.
-# Re-verify against Modal when upgrading the pinned SDK version.
+# Canonical Modal GPU types verified against Modal server canonicalization.
 CANONICAL_MODAL_GPU_TYPES: Final[frozenset[str]] = frozenset(
     {
         "T4",
@@ -26,8 +25,8 @@ CANONICAL_MODAL_GPU_TYPES: Final[frozenset[str]] = frozenset(
 )
 
 # Normalized nvidia-smi classes empirically verified per canonical Modal SKU.
-# SKUs omitted here (RTX-PRO-6000, B200, B300) are still verified via Modal's
-# function_def.resources.gpu_config, visible device count, and CUDA loader checks.
+# SKUs omitted here (RTX-PRO-6000, B200, B300) are still verified via visible
+# device count and CUDA loader checks.
 MODAL_GPU_ALLOWED_CLASSES: Final[Mapping[str, frozenset[str]]] = {
     "T4": frozenset({"NVIDIA T4"}),
     "L4": frozenset({"NVIDIA L4"}),

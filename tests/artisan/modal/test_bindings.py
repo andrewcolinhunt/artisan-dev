@@ -47,7 +47,6 @@ def _startup() -> ImageStartup:
             item.source.digest for item in environments if item.source.name == "worker"
         ),
         environments=environments,
-        pixi_sha256="a" * 64,
         worker_entrypoint_sha256="f" * 64,
     )
     targets = tuple(
@@ -65,14 +64,12 @@ def _startup() -> ImageStartup:
         layout=layout,
         activation_sha256=hashlib.sha256(layout.activation_config()).hexdigest(),
         targets=targets,
-        launcher=LocalLauncherIdentity(
-            "pixi 0.83.0", "a" * 64, "c" * 64, ("glibc", "2.36")
-        ),
+        launcher=LocalLauncherIdentity("pixi 0.83.0", ("glibc", "2.36")),
         runtime=ModalRuntimePayload(sdk_version="1.4.1"),
     )
 
 
-def test_startup_binds_exact_worker_tool_layout_and_rejects_source_or_launcher_substitution() -> (
+def test_startup_binds_exact_worker_tool_layout_and_rejects_source_substitution() -> (
     None
 ):
     startup = _startup()
@@ -83,8 +80,8 @@ def test_startup_binds_exact_worker_tool_layout_and_rejects_source_or_launcher_s
     with pytest.raises(ValidationError, match="exact image layout"):
         ImageStartup.model_validate(payload)
     payload = startup.model_dump(mode="json")
-    payload["launcher"]["pixi_sha256"] = "f" * 64
-    with pytest.raises(ValidationError, match="captured build input"):
+    payload["activation_sha256"] = "0" * 64
+    with pytest.raises(ValidationError, match="canonical layout"):
         ImageStartup.model_validate(payload)
 
 
@@ -98,7 +95,6 @@ def test_image_layout_rejects_duplicate_or_missing_worker_and_unknown_fields() -
             ImageLayout(
                 worker_source=worker,
                 environments=environments,
-                pixi_sha256="a" * 64,
                 worker_entrypoint_sha256="f" * 64,
             )
     with pytest.raises(ValidationError, match="Extra inputs"):

@@ -11,7 +11,7 @@ import argparse
 import json
 from pathlib import Path
 
-from artisan.execution.recording.delivery_diagnostics import read_delivery_diagnostics
+from artisan.execution.recording.delivery_diagnostics import read_unit_diagnostics
 from artisan.operations.curator import IngestCSV
 from artisan.operations.examples import (
     DataGenerator,
@@ -24,28 +24,34 @@ from artisan.orchestration.engine.retained_execution_query import (
     read_retained_execution_membership,
 )
 from artisan.orchestration.runners import LocalRunner
-from artisan.schemas.execution.admission import AdmissionRecord
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.operation_config.environment import Environment
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.provenance.projection import BoundaryProjection
 from artisan.storage.core.execution_source import (
-    FailedScientificExecutionSource,
-    ScientificExecutionSource,
+    UnitExecutionSource,
     read_execution_source,
+    reconstruct_unit_input_boundary,
 )
 from artisan.storage.core.retained_reader import RetainedReader
+from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import open_configured_store
 from artisan.visualization.inspect import inspect_failures
 
 
-def _assert_replay_inputs(source: AdmissionRecord, replayed: AdmissionRecord) -> None:
+def _assert_replay_inputs(
+    store: RetainedCommitter,
+    source: UnitExecutionSource,
+    replayed: UnitExecutionSource,
+) -> None:
     """Require the full frozen input proof with only fresh consuming addresses."""
     assert replayed.recipe == source.recipe
-    original_id = source.attempt.assignment.assignment_id
-    replay_id = replayed.attempt.assignment.assignment_id
+    original_id = source.assignment.assignment_id
+    replay_id = replayed.assignment.assignment_id
     assert original_id != replay_id
-    expected = source.boundary.model_dump(mode="json")
+    source_boundary = reconstruct_unit_input_boundary(store, source)
+    replayed_boundary = reconstruct_unit_input_boundary(store, replayed)
+    expected = source_boundary.model_dump(mode="json")
     addresses = [
         address
         for group in expected["boundary_inputs"]
@@ -65,7 +71,7 @@ def _assert_replay_inputs(source: AdmissionRecord, replayed: AdmissionRecord) ->
     }
     for address in addresses:
         address["invocation_id"] = replacements[address["invocation_id"]]
-    assert replayed.boundary == BoundaryProjection.model_validate(expected)
+    assert replayed_boundary == BoundaryProjection.model_validate(expected)
 
 
 def qualify(root: Path, runner: LocalRunner) -> dict[str, object]:
@@ -108,16 +114,17 @@ def qualify(root: Path, runner: LocalRunner) -> dict[str, object]:
         ]
         assert len(selected) == 1
         source = selected[0]
-        assert isinstance(source, ScientificExecutionSource)
+        assert isinstance(source, UnitExecutionSource)
+        assert not source.is_failed
         source_outputs = read_current_step_outputs(store, transformed.step_run_id)
         original_state = pipeline.get_step(transformed.step_number)
-        assert source.admission.attempt.software_cacheable
+        assert source.software_cacheable
     assert pipeline.ownership_state() == OwnershipState.CLOSED
-    original = read_delivery_diagnostics(
-        source.plan.receipt.delivery,
+    original = read_unit_diagnostics(
+        source.unit_id,
+        source.assignment.assignment_id,
         delta_root=store.delta_root,
         fs=store.fs,
-        expected_seal_digest=source.plan.receipt.seal_digest,
     )
     assert original is not None
     assert original.cleanup == "closed"
@@ -129,7 +136,7 @@ def qualify(root: Path, runner: LocalRunner) -> dict[str, object]:
     assert len(commands) == 1
     assert commands[0].outcome == "succeeded"
     replay = replay_execution(
-        source.plan.receipt.delivery.delivery_id,
+        source.unit_id,
         operation=DataTransformerScript,
         delta_root=store.delta_root,
         files_root=store.files_root,
@@ -140,25 +147,26 @@ def qualify(root: Path, runner: LocalRunner) -> dict[str, object]:
     assert replay.step_result.status == StepStatus.SUCCEEDED, replay.step_result.error
     assert replay.diagnostic_status == "complete", replay.diagnostic_errors
     assert replay.execution_run_id
-    assert replay.execution_run_id != source.plan.receipt.delivery.delivery_id
+    assert replay.execution_run_id != source.unit_id
     replayed = read_execution_source(store, replay.execution_run_id)
-    assert isinstance(replayed, ScientificExecutionSource)
-    _assert_replay_inputs(source.admission, replayed.admission)
+    assert isinstance(replayed, UnitExecutionSource)
+    assert not replayed.is_failed
+    _assert_replay_inputs(store, source, replayed)
     reader = RetainedReader(store)
     assert [
         item.artifact.artifact_id
-        for item in reader.read(replayed.plan.receipt).output("dataset")
+        for item in reader.read_unit(replayed.unit_id).output("dataset")
     ] == [
         item.artifact.artifact_id
-        for item in reader.read(source.plan.receipt).output("dataset")
+        for item in reader.read_unit(source.unit_id).output("dataset")
     ]
     assert pipeline.get_step(transformed.step_number) == original_state
     assert read_current_step_outputs(store, transformed.step_run_id) == source_outputs
-    observed = read_delivery_diagnostics(
-        replayed.plan.receipt.delivery,
+    observed = read_unit_diagnostics(
+        replayed.unit_id,
+        replayed.assignment.assignment_id,
         delta_root=store.delta_root,
         fs=store.fs,
-        expected_seal_digest=replayed.plan.receipt.seal_digest,
     )
     assert observed is not None
     assert observed.cleanup == "closed"
@@ -171,7 +179,7 @@ def qualify(root: Path, runner: LocalRunner) -> dict[str, object]:
     assert replay_commands[0].outcome == "succeeded"
     assert replay_commands[0].cwd != commands[0].cwd
     return {
-        "source": source.plan.receipt.model_dump(mode="json"),
+        "source_unit_id": source.unit_id,
         "replay": replay.model_dump(mode="json"),
         "source_diagnostics": original.model_dump(mode="json"),
         "replay_diagnostics": observed.model_dump(mode="json"),
@@ -180,7 +188,7 @@ def qualify(root: Path, runner: LocalRunner) -> dict[str, object]:
 
 
 def qualify_failed_command(root: Path, runner: LocalRunner) -> dict[str, object]:
-    """Require a witnessed nonzero exit, typed failure, owned log and fresh replay."""
+    """Require a classified nonzero exit, typed failure, owned log and fresh replay."""
     root.mkdir()
     source_file = root / "invalid-number.csv"
     source_file.write_text("id,x,y,z,score\n0,not-numeric,1,2,3\n")
@@ -221,18 +229,19 @@ def qualify_failed_command(root: Path, runner: LocalRunner) -> dict[str, object]
         ]
         assert len(selected) == 1
         source = selected[0]
-        assert isinstance(source, FailedScientificExecutionSource)
-        delivery = source.unit.failed_delivery
-        assert delivery is not None
+        assert isinstance(source, UnitExecutionSource)
+        assert source.is_failed
         original_state = pipeline.get_step(failed.step_number)
     assert pipeline.ownership_state() == OwnershipState.CLOSED
-    diagnostic = read_delivery_diagnostics(
-        delivery, delta_root=store.delta_root, fs=store.fs
+    diagnostic = read_unit_diagnostics(
+        source.unit_id,
+        source.assignment.assignment_id,
+        delta_root=store.delta_root,
+        fs=store.fs,
     )
     assert diagnostic is not None
     assert diagnostic.cleanup == "closed"
     assert diagnostic.outcome == "science"
-    assert diagnostic.seal_digest is None
     commands = [
         command
         for invocation in diagnostic.invocations
@@ -248,15 +257,14 @@ def qualify_failed_command(root: Path, runner: LocalRunner) -> dict[str, object]
     ).to_dicts()
     assert len(failures) == 1
     row = failures[0]
-    assert row["execution_run_id"] == delivery.delivery_id
+    assert row["execution_run_id"] == source.unit_id
     assert row["code"] == "op_execute_failed"
-    assert row["recovery_hint"] == "REPORT_TO_USER"
     assert row["log"]
     log = root / "logs" / "failures" / row["log"]
     assert log.is_file()
     assert "not-numeric" in log.read_text()
     replay = replay_execution(
-        delivery.delivery_id,
+        source.unit_id,
         operation=DataTransformerScript,
         delta_root=store.delta_root,
         files_root=store.files_root,
@@ -267,14 +275,15 @@ def qualify_failed_command(root: Path, runner: LocalRunner) -> dict[str, object]
     assert replay.step_result.status == StepStatus.FAILED, replay.step_result.error
     assert replay.diagnostic_status == "complete", replay.diagnostic_errors
     assert replay.execution_run_id
-    assert replay.execution_run_id != delivery.delivery_id
+    assert replay.execution_run_id != source.unit_id
     replayed = read_execution_source(store, replay.execution_run_id)
-    assert isinstance(replayed, FailedScientificExecutionSource)
-    _assert_replay_inputs(source.admission, replayed.admission)
+    assert isinstance(replayed, UnitExecutionSource)
+    assert replayed.is_failed
+    _assert_replay_inputs(store, source, replayed)
     assert pipeline.get_step(failed.step_number) == original_state
     assert read_current_step_outputs(store, failed.step_run_id) == ()
     return {
-        "source_delivery": delivery.model_dump(mode="json"),
+        "source_unit_id": source.unit_id,
         "source_diagnostics": diagnostic.model_dump(mode="json"),
         "source_failure": {key: str(value) for key, value in row.items()},
         "failure_log_bytes": log.stat().st_size,

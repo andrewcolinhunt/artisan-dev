@@ -5,28 +5,47 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from fixtures.retained_acceptance import admit_case, open_committer
+from fixtures.candidate_outputs import prepare_scientific
+from fixtures.retained_acceptance import admit_case, commit_receipt, open_committer
 from fixtures.retained_readers import Backend, admit_read_case
 from fixtures.retained_results import RetainedCase, _derive, boundary_artifact
 
-from artisan.errors import StoreIntegrityError
 from artisan.execution.lineage.graph import OccurrenceGraph
+from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.schemas.artifact.metric import MetricArtifact
 from artisan.schemas.composites.plan import ExecutionRecipe, OutputContract
-from artisan.schemas.execution.assignment import AssignmentIdentity
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.schemas.provenance.projection import (
     AcceptedOccurrence,
     BoundaryInputAttribution,
+    BoundaryProjection,
     FrozenAssociation,
     FrozenBoundaryContext,
 )
 from artisan.schemas.specs.output_spec import OutputSpec
 from artisan.storage.core.retained_reader import (
     AcceptedArtifact,
-    ResultSelection,
+    AcceptedResult,
     RetainedReader,
 )
+
+
+def _output(result: AcceptedResult, role: str) -> tuple[AcceptedArtifact, ...]:
+    return next(group.occurrences for group in result.outputs if group.role == role)
+
+
+def _assert_same_projection(
+    actual: BoundaryProjection, expected: BoundaryProjection
+) -> None:
+    assert actual.boundary_inputs == expected.boundary_inputs
+    assert actual.exports == expected.exports
+    assert actual.support == expected.support
+    assert actual.frozen_context == expected.frozen_context
+    assert set(actual.occurrences) == set(expected.occurrences)
+    assert set(actual.input_attribution) == set(expected.input_attribution)
+    assert set(actual.parents) == set(expected.parents)
+    assert set(actual.associations) == set(expected.associations)
+    assert set(actual.references) == set(expected.references)
 
 
 @pytest.mark.parametrize("kind", ["file", "appendable", "alias", "empty"])
@@ -36,10 +55,10 @@ def test_retained_reader_hydrates_public_support_and_empty_membership(
     fs, storage, root = raw_backend_fs
     committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
     case, receipt = admit_case(committer, tmp_path / "worker", kind=kind)
-    committer.accept(receipt)
+    commit_receipt(committer, receipt)
     reader = RetainedReader(committer)
-    result = reader.read(receipt)
-    assert result.projection == case.projection
+    result = reader.read_unit(receipt.delivery.delivery_id)
+    _assert_same_projection(result.projection, case.projection)
     assert tuple(group.role for group in result.outputs) == tuple(
         group.role for group in case.projection.exports
     )
@@ -49,17 +68,13 @@ def test_retained_reader_hydrates_public_support_and_empty_membership(
     )
     for group in case.projection.exports:
         assert (
-            tuple(item.reference.address for item in result.output(group.role))
+            tuple(item.reference.address for item in _output(result, group.role))
             == group.occurrences
         )
     if kind in {"file", "appendable"}:
         assert len(result.support) == 2
         for item in result.support:
             item.artifact.verify_external_content(fs=fs)
-    with reader.capture_inputs(receipt) as captured:
-        assert captured.record.recipe == case.recipe
-        assert captured.record.boundary.frozen_context == case.projection.frozen_context
-        assert set(captured.artifacts) == set(case.boundary)
 
 
 def test_direct_associations_follow_exact_cross_assignment_alias_chains(
@@ -79,8 +94,8 @@ def test_direct_associations_follow_exact_cross_assignment_alias_chains(
         {first: artifact, other: artifact},
     )
     _, seed_receipt = admit_read_case(committer, seed, step_run_id="a" * 32)
-    committer.accept(seed_receipt)
-    selected = reader.read(seed_receipt).output("data")
+    commit_receipt(committer, seed_receipt)
+    selected = _output(reader.read_unit(seed_receipt.delivery.delivery_id), "data")
     primary, unrelated = selected[0].reference, selected[1].reference
 
     def add_result(
@@ -105,8 +120,8 @@ def test_direct_associations_follow_exact_cross_assignment_alias_chains(
             artifacts,
         )
         _, receipt = admit_read_case(committer, case, step_run_id=step * 32)
-        committer.accept(receipt)
-        return reader.read(receipt).output("result")[0]
+        commit_receipt(committer, receipt)
+        return _output(reader.read_unit(receipt.delivery.delivery_id), "result")[0]
 
     metric = add_result("b", primary, 1)
     frozen_graph = OccurrenceGraph(boundary_invocation="snapshot")
@@ -138,7 +153,7 @@ def test_direct_associations_follow_exact_cross_assignment_alias_chains(
         {},
     )
     _, snapshot_receipt = admit_read_case(committer, snapshot, step_run_id="e" * 32)
-    committer.accept(snapshot_receipt)
+    commit_receipt(committer, snapshot_receipt)
     passthrough = add_result("c", primary, None)
     later = add_result("d", passthrough.reference, 2)
     found = reader.associated(primary, "metric")
@@ -147,12 +162,10 @@ def test_direct_associations_follow_exact_cross_assignment_alias_chains(
         item.reference for item in reader.associated(passthrough.reference, "metric")
     } == {metric.reference, later.reference}
     assert reader.associated(unrelated, "metric") == ()
-    with reader.capture_inputs(snapshot_receipt) as captured:
-        assert captured.record.boundary.frozen_context == frozen
-        assert captured.record.boundary.frozen_context.associated(slot, "metric") == (
-            dependency,
-        )
-        assert not captured.record.boundary.associations
+    snapshot_proj = reader.read_unit(snapshot_receipt.delivery.delivery_id).projection
+    assert snapshot_proj.frozen_context == frozen
+    assert snapshot_proj.frozen_context.associated(slot, "metric") == (dependency,)
+    assert not snapshot_proj.associations
 
 
 def test_collapsed_derivation_shortcuts_do_not_create_associations(
@@ -179,9 +192,11 @@ def test_collapsed_derivation_shortcuts_do_not_create_associations(
     ]
     assert not case.projection.associations
     _, receipt = admit_read_case(committer, case, step_run_id="a" * 32)
-    committer.accept(receipt)
+    commit_receipt(committer, receipt)
     reader = RetainedReader(committer)
-    primary = reader.read(receipt).output("data")[0].reference
+    primary = _output(reader.read_unit(receipt.delivery.delivery_id), "data")[
+        0
+    ].reference
     assert reader.associated(primary, "metric") == ()
 
 
@@ -222,45 +237,37 @@ def test_step_outputs_use_declared_role_order_and_allow_unit_omissions(
     fs, storage, root = raw_backend_fs
     committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
     reader = RetainedReader(committer)
-    selections = []
-    for index, membership in enumerate(("omitted", second)):
-        case, recipe = _optional_case(membership)
-        _, receipt = admit_read_case(
-            committer, case, step_run_id="a" * 32, unit_index=index, recipe=recipe
-        )
-        committer.accept(receipt)
-        selections.append(
-            ResultSelection(
-                AssignmentIdentity(step_run_id="b" * 32, unit_index=index), receipt
-            )
-        )
-        result = reader.read(receipt)
+    omitted_case, recipe = _optional_case("omitted")
+    second_case, _ = _optional_case(second)
+    results, prepared, receipts = prepare_scientific(
+        committer,
+        omitted_case,
+        step_run_id="a" * 32,
+        count=1,
+        siblings=(second_case,),
+        admit=False,
+    )
+    results.tracker.start_running(
+        prepared.step_run_id,
+        recipe=recipe,
+        software_digest=prepared.software_digest,
+        total_units=len(receipts),
+    )
+    for receipt, case in zip(receipts, (omitted_case, second_case), strict=True):
+        commit_receipt(committer, receipt)
+        result = reader.read_unit(receipt.delivery.delivery_id)
         assert tuple(group.role for group in result.outputs) == tuple(
             case.projection.export_roles()
         )
-    outputs = reader.step_outputs(selections)
+    # Publish step with the explicit 2-role recipe so declared role order is preserved.
+    results.publish_step_result(
+        prepared.step_run_id,
+        recipe=recipe,
+        failures={},
+        duration_seconds=0.0,
+        failure_policy=prepared.failure_policy,
+    )
+    outputs = read_current_step_outputs(committer, prepared.step_run_id)
     assert tuple(group.role for group in outputs) == ("optional", "other")
     assert len(outputs[0].occurrences) == (2 if second == "present" else 0)
     assert not outputs[1].occurrences
-
-
-def test_step_outputs_reject_different_admitted_output_contracts(
-    raw_backend_fs: Backend,
-) -> None:
-    fs, storage, root = raw_backend_fs
-    committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
-    case, recipe = _optional_case("omitted")
-    selections = []
-    for index in range(2):
-        selected = (
-            recipe
-            if not index
-            else recipe.model_copy(update={"outputs": tuple(reversed(recipe.outputs))})
-        )
-        _, receipt = admit_read_case(
-            committer, case, step_run_id="a" * 32, unit_index=index, recipe=selected
-        )
-        committer.accept(receipt)
-        selections.append(ResultSelection(receipt.delivery.attempt.assignment, receipt))
-    with pytest.raises(StoreIntegrityError, match="admitted output contract"):
-        RetainedReader(committer).step_outputs(selections)

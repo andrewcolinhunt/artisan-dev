@@ -288,12 +288,12 @@ metrics. See
 At the end of a run, one line says how many steps cannot be reused later because
 their runner does not record its software.
 
-For `no_match` units, `explain_reuse` compares the step with the most recent
-earlier attempt of the same operation, preferring one with the same step name:
+For `no_match` units, `artisan reuse` (or `artisan.visualization.explain_reuse`
+in Python) compares the step with the most recent earlier attempt of the same
+operation, preferring one with the same step name:
 
 ```bash
-echo '{"pipeline_run_id": "RUN_ID", "step_name": "STEP_NAME"}' |
-  artisan inspect run explain_reuse --delta-root runs/delta --request -
+artisan reuse RUN_ID --delta-root runs/delta --step STEP_NAME --json
 ```
 
 It names the settings and input roles that differ, without their values. For
@@ -314,35 +314,32 @@ settings preserve evidence; they do not keep processes running after closure.
 
 ### Recovering from crashes
 
-Resume the selected run to recover previously claimed results and, when this
-process holds the OS writer lock and the interrupted step was not cancelled,
-verify and adopt valid sealed worker results from `staging_root`. If every unit
-settles, `resume()` publishes the step with its recorded failure policy and
-closes strictly queued downstream `pending` steps as `skipped`
-(`skip_reason="controller_interrupted"`). Creating a new run never scans orphan
-staging or claims old output, and a cancelled step or unit never adopts an
-unclaimed late seal.
+Resume the selected run to validate and adopt completed `done.json` results for
+the same pipeline's interrupted non-cancelled step (when this process holds the
+OS writer lock). If every unit settles, `resume()` publishes the step with its
+recorded failure policy and closes strictly queued downstream `pending` steps as
+`skipped` (`skip_reason="controller_interrupted"`). Creating a new run never
+adopts orphan staging, and a cancelled step never adopts late staged outputs.
 
-Inspect the store before applying repair:
+Inspect the store or sweep orphaned rows from interrupted commits:
 
 ```bash
 artisan store repair --delta-root runs/delta --staging-root runs/staging
 artisan store repair --delta-root runs/delta --staging-root runs/staging --apply
+artisan store gc --delta-root runs/delta
+artisan store gc --delta-root runs/delta --vacuum
 ```
 
 Supply `--files-root` for separately configured local external-file storage and
 `--storage-config` for an explicit local `StorageConfig` JSON file
-(`protocol="file"`; non-local protocols and store URIs are rejected). Report
-mode is read-only. Apply mode finishes eligible claimed publications and reports
-unresolved evidence; it never chooses a new winner or invents missing claims. On
-an incompatible manifest, `artisan store repair` leaves files unchanged and
-exits with status 1 (writing an error message to stderr, or an Artisan JSON
-error envelope to stdout with `--json`); in Python, `repair_store()` raises
-`IncompatibleStoreError`.
-
-Apply repair before ingesting a raw file again if the previous run stopped while
-registering it. Until then the new run reports `Raw input overlaps an incomplete
-or unknown owner`.
+(`protocol="file"`; non-local protocols and store URIs are rejected).
+`artisan store repair` inspects the store read-only by default and cleans stray
+temporary/staging state with `--apply`. `artisan store gc` deletes orphaned
+provenance/artifact rows (whose unit never reached `orchestration/units`) and
+unreferenced carrier files while keeping all committed, failed, and replayable
+inputs; pass `--vacuum` to also remove expired physical Parquet files. On an
+incompatible manifest, both commands leave files unchanged and exit with status
+1; in Python, `repair_store()` raises `IncompatibleStoreError`.
 
 If a run still contains an unfinished `pending`/`running` step whose units did
 not all seal, a `running` step without admission, or a terminal step with

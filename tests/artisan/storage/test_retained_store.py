@@ -8,7 +8,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 from fixtures.curator_steps import run_curator
-from fixtures.retained_acceptance import admit_case
+from fixtures.retained_acceptance import admit_case, commit_receipt
 from fixtures.retained_readers import Backend
 from fsspec import AbstractFileSystem
 
@@ -20,16 +20,14 @@ from artisan.schemas.artifact.csv import CSVArtifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.artifact.types import ArtifactTypes
 from artisan.schemas.enums import TablePath
-from artisan.schemas.execution.assignment import SealedDelivery
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
-from artisan.storage.core.assignment_schema import ASSIGNMENT_DECISIONS_PATH
-from artisan.storage.core.fixed_store_view import capture_store_snapshot
-from artisan.storage.core.projection_schemas import PROJECTION_TABLES
+from artisan.schemas.provenance.projection import BoundaryProjection
+from artisan.storage.core.fixed_store_view import FixedStoreView, capture_store_snapshot
 from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.core.store_format import initialize_retained_store
 from artisan.storage.core.table_schemas import FRAMEWORK_SCHEMAS, get_physical_schema
-from artisan.storage.io.assignment_journal import AssignmentJournal
+from artisan.storage.io.delta_files import create_delta_table
 from artisan.storage.io.retained_store import (
     create_retained_store,
     open_configured_store,
@@ -46,6 +44,20 @@ def _objects(fs: AbstractFileSystem, root: str) -> dict[str, str]:
         with fs.open(path, "rb", cache_type="none") as stream:
             found[path] = hashlib.file_digest(stream, "sha256").hexdigest()
     return found
+
+
+def _assert_projections_match(
+    actual: BoundaryProjection, expected: BoundaryProjection
+) -> None:
+    assert actual.boundary_inputs == expected.boundary_inputs
+    assert actual.exports == expected.exports
+    assert actual.support == expected.support
+    assert actual.frozen_context == expected.frozen_context
+    assert set(actual.occurrences) == set(expected.occurrences)
+    assert set(actual.input_attribution) == set(expected.input_attribution)
+    assert set(actual.parents) == set(expected.parents)
+    assert set(actual.associations) == set(expected.associations)
+    assert set(actual.references) == set(expected.references)
 
 
 @pytest.mark.parametrize("custom_files", [False, True])
@@ -165,7 +177,6 @@ def _index_artifact(root: str, storage: StorageConfig, artifact_type: str) -> No
                 "artifact_type": artifact_type,
                 "origin_step_number": 0,
                 "metadata": None,
-                "logical_commit_id": "retained_result:synthetic",
             }
         ],
         schema=get_physical_schema(TablePath.ARTIFACT_INDEX),
@@ -189,7 +200,7 @@ def test_new_type_reads_as_empty_until_the_next_writer_creates_its_table(
     before = _objects(fs, root)
 
     opened = open_retained_store(root, files, fs=fs, storage_options=options)
-    assert not list(opened._snapshot(application_type.table_path).iter_frames())
+    assert opened.scan_table(application_type.table_path).collect().is_empty()
     assert _objects(fs, root) == before
 
     create_retained_store(root, files, fs=fs, storage_options=options)
@@ -214,29 +225,6 @@ def test_step_admission_creates_the_table_of_a_type_registered_after_opening(
     assert table.exists()
 
 
-@pytest.mark.parametrize("action", ["open", "create", "admit"])
-def test_missing_type_table_with_indexed_artifacts_is_damage(
-    raw_backend_fs: Backend, application_type: type[ArtifactTypeDef], action: str
-) -> None:
-    fs, storage, base = raw_backend_fs
-    root, files = f"{base}/candidate", f"{base}/managed"
-    options = storage.delta_storage_options()
-    committer = create_retained_store(root, files, fs=fs, storage_options=options)
-    _index_artifact(root, storage, application_type.key)
-    fs.rm(uri_join(root, application_type.table_path), recursive=True)
-    before = _objects(fs, root)
-    with pytest.raises(
-        StoreIntegrityError,
-        match="missing required table 'artifacts/open_store_csv'.*'open_store_csv'",
-    ):
-        if action == "admit":
-            RetainedStepTracker(committer, "store-test").create_attempt(_pending_step())
-        else:
-            method = open_retained_store if action == "open" else create_retained_store
-            method(root, files, fs=fs, storage_options=options)
-    assert _objects(fs, root) == before
-
-
 def test_create_and_open_validate_all_registered_tables_without_writes(
     raw_backend_fs: Backend, application_type: type[ArtifactTypeDef]
 ) -> None:
@@ -248,9 +236,7 @@ def test_create_and_open_validate_all_registered_tables_without_writes(
     assert "unused_caller_mutation" not in created.storage_options
     paths = {
         *(item.table_path for item in ArtifactTypeDef.get_all().values()),
-        *(item.table_path for item in PROJECTION_TABLES),
         *(table.value for table in FRAMEWORK_SCHEMAS),
-        ASSIGNMENT_DECISIONS_PATH,
     }
     assert application_type.table_path in paths
     assert all(fs.exists(uri_join(root, path, "_delta_log")) for path in paths)
@@ -269,57 +255,22 @@ def test_explicit_create_finishes_same_domain_interrupted_initialization(
 ) -> None:
     fs, storage, base = raw_backend_fs
     root, files = f"{base}/candidate", f"{base}/managed"
+    options = storage.delta_storage_options()
     initialize_retained_store(root, fs)
-    AssignmentJournal(
-        root, fs=fs, storage_options=storage.delta_storage_options()
-    ).initialize()
+    create_delta_table(
+        uri_join(root, TablePath.STEPS.value),
+        FRAMEWORK_SCHEMAS[TablePath.STEPS],
+        storage_options=options,
+    )
     before = _objects(fs, root)
     with pytest.raises(StoreIntegrityError, match="missing required table"):
-        open_retained_store(
-            root, files, fs=fs, storage_options=storage.delta_storage_options()
-        )
+        open_retained_store(root, files, fs=fs, storage_options=options)
     assert _objects(fs, root) == before
-    create_retained_store(
-        root, files, fs=fs, storage_options=storage.delta_storage_options()
-    )
+    create_retained_store(root, files, fs=fs, storage_options=options)
     completed = _objects(fs, root)
     assert before.items() <= completed.items()
-    create_retained_store(
-        root, files, fs=fs, storage_options=storage.delta_storage_options()
-    )
+    create_retained_store(root, files, fs=fs, storage_options=options)
     assert _objects(fs, root) == completed
-
-
-@pytest.mark.parametrize(
-    "table",
-    [
-        ArtifactTypeDef.get("csv").table_path,
-        TablePath.STEPS.value,
-        ASSIGNMENT_DECISIONS_PATH,
-    ],
-)
-def test_log_folder_without_a_commit_counts_as_a_missing_table(
-    raw_backend_fs: Backend, table: str
-) -> None:
-    """A process killed while it creates a table leaves only the folder."""
-    fs, _, base = raw_backend_fs
-    root, files = f"{base}/candidate", f"{base}/managed"
-    create_retained_store(root, files, fs=fs)
-    fs.rm(uri_join(root, table), recursive=True)
-    fs.makedirs(uri_join(root, table, "_delta_log"))
-
-    if table == ArtifactTypeDef.get("csv").table_path:
-        committer = open_retained_store(root, files, fs=fs)
-        assert table not in {
-            item.table_path for item in capture_store_snapshot(committer).tables
-        }
-    else:
-        with pytest.raises(StoreIntegrityError, match="missing required table"):
-            open_retained_store(root, files, fs=fs)
-
-    create_retained_store(root, files, fs=fs)
-    committer = open_retained_store(root, files, fs=fs)
-    RetainedStepTracker(committer, "store-test").create_attempt(_pending_step())
 
 
 def test_create_does_not_repair_a_missing_table_after_lifecycle_data(
@@ -331,9 +282,9 @@ def test_create_does_not_repair_a_missing_table_after_lifecycle_data(
         root, files, fs=fs, storage_options=storage.delta_storage_options()
     )
     RetainedStepTracker(committer, "store-test").create_attempt(_pending_step())
-    fs.rm(uri_join(root, PROJECTION_TABLES[0].table_path), recursive=True)
+    fs.rm(uri_join(root, TablePath.PROVENANCE_OCCURRENCES.value), recursive=True)
     before = _objects(fs, root)
-    with pytest.raises(StoreIntegrityError, match="after retained store data"):
+    with pytest.raises(StoreIntegrityError, match="after store data"):
         create_retained_store(
             root, files, fs=fs, storage_options=storage.delta_storage_options()
         )
@@ -341,15 +292,19 @@ def test_create_does_not_repair_a_missing_table_after_lifecycle_data(
 
 
 @pytest.mark.parametrize(
-    "table",
+    ("table", "changed"),
     [
-        ArtifactTypeDef.get("csv").table_path,
-        TablePath.STEPS.value,
-        PROJECTION_TABLES[0].table_path,
-        ASSIGNMENT_DECISIONS_PATH,
+        (TablePath.STEPS.value, "missing"),
+        (TablePath.STEPS.value, "schema"),
+        (TablePath.UNITS.value, "missing"),
+        (TablePath.UNITS.value, "schema"),
+        (TablePath.PROVENANCE_OCCURRENCES.value, "missing"),
+        (TablePath.PROVENANCE_OCCURRENCES.value, "schema"),
+        (TablePath.ARTIFACT_INDEX.value, "missing"),
+        (TablePath.ARTIFACT_INDEX.value, "schema"),
+        (ArtifactTypeDef.get("csv").table_path, "schema"),
     ],
 )
-@pytest.mark.parametrize("changed", ["missing", "schema"])
 def test_open_rejects_missing_or_changed_required_table_without_repair(
     raw_backend_fs: Backend, table: str, changed: str
 ) -> None:
@@ -366,7 +321,9 @@ def test_open_rejects_missing_or_changed_required_table_without_repair(
             path, storage_options=storage.delta_storage_options()
         )
     before = _objects(fs, root)
-    with pytest.raises(StoreIntegrityError, match="required table|unexpected schema"):
+    with pytest.raises(
+        StoreIntegrityError, match="missing required table|schema does not match"
+    ):
         open_retained_store(
             root, files, fs=fs, storage_options=storage.delta_storage_options()
         )
@@ -374,7 +331,7 @@ def test_open_rejects_missing_or_changed_required_table_without_repair(
     if changed == "schema":
         fs.rm(uri_join(root, TablePath.ARTIFACT_LOCATIONS), recursive=True)
         before = _objects(fs, root)
-        with pytest.raises(StoreIntegrityError, match="unexpected schema"):
+        with pytest.raises(StoreIntegrityError, match="schema does not match"):
             create_retained_store(
                 root, files, fs=fs, storage_options=storage.delta_storage_options()
             )
@@ -428,25 +385,25 @@ def test_reopened_custom_files_root_preserves_scientific_and_curator_outputs(
         root, files, fs=fs, storage_options=storage.delta_storage_options()
     )
     _, external = admit_case(committer, tmp_path / "file", kind="file")
-    committer.accept(external)
-    _, receipt = admit_case(committer, tmp_path / "alias", kind="alias", unit_index=1)
-    committer.accept(receipt)
-    original = RetainedReader(committer).read(receipt).output("data")[0]
+    commit_receipt(committer, external)
+    unit_id = external.delivery.delivery_id
+    original = RetainedReader(committer).read_unit(unit_id).outputs[0].occurrences[0]
     step = run_curator(committer, Merge, {"first": (original,), "second": (original,)})
     before = _objects(fs, root), _objects(fs, files)
     reopened = open_retained_store(
         root, files, fs=fs, storage_options=storage.delta_storage_options()
     )
     assert (_objects(fs, root), _objects(fs, files)) == before
-    assert RetainedReader(reopened).read(external).support
-    assert RetainedReader(reopened).read(receipt).output("data")[0] == original
+    reopened_result = RetainedReader(reopened).read_unit(unit_id)
+    assert reopened_result.support
+    assert reopened_result.outputs[0].occurrences[0] == original
     (outputs,) = read_current_step_outputs(reopened, step.step_run_id)
     assert outputs.occurrences == step.outputs["merged"]
     assert fs.exists(files)
     assert not fs.exists(f"{root}/files")
 
 
-def test_open_leaves_selected_incomplete_and_orphan_evidence_unchanged(
+def test_open_leaves_incomplete_and_orphan_staged_evidence_unchanged(
     raw_backend_fs: Backend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fs, storage, base = raw_backend_fs
@@ -454,31 +411,34 @@ def test_open_leaves_selected_incomplete_and_orphan_evidence_unchanged(
     committer = create_retained_store(
         root, files, fs=fs, storage_options=storage.delta_storage_options()
     )
-    case, selected = admit_case(committer, tmp_path / "selected", kind="alias")
-    _, orphan = admit_case(committer, tmp_path / "orphan", kind="alias", unit_index=1)
+    case, selected = admit_case(committer, tmp_path / "selected", kind="file")
+    _, orphan = admit_case(committer, tmp_path / "orphan", kind="file", unit_index=1)
 
-    def stop(boundary: str, receipt: SealedDelivery, table_path: str | None) -> None:
-        if boundary == "planned":
+    def stop(stage: str, _table_path: str | None) -> None:
+        if stage == "phase2_index":
             message = "interrupted selected publication"
             raise RuntimeError(message)
 
     monkeypatch.setattr(committer, "_checkpoint", stop)
     with pytest.raises(RuntimeError, match="interrupted selected publication"):
-        committer.accept(selected)
+        commit_receipt(committer, selected)
     before = _objects(fs, root), _objects(fs, files)
     reopened = open_retained_store(
         root, files, fs=fs, storage_options=storage.delta_storage_options()
     )
     assert (_objects(fs, root), _objects(fs, files)) == before
-    selected_state = reopened.journal.state(selected.delivery.attempt.assignment)
-    orphan_state = reopened.journal.state(orphan.delivery.attempt.assignment)
-    assert selected_state is not None
-    assert selected_state.winner is not None
-    assert orphan_state is not None
-    assert orphan_state.winner is None
-    with pytest.raises(StoreIntegrityError, match="complete"):
-        reopened.accepted_projection(selected)
-    reopened.recover(selected.delivery.attempt.assignment)
-    assert reopened.accepted_projection(selected) == case.projection
-    assert reopened.journal.state(orphan.delivery.attempt.assignment) == orphan_state
-    assert fs.exists(orphan.seal_uri)
+    # Unsettled unit is invisible to both FixedStoreView and RetainedReader.
+    view = FixedStoreView(reopened, capture_store_snapshot(reopened))
+    assert view.committed_index().collect().is_empty()
+    with pytest.raises(StoreIntegrityError, match=r"Settled unit\(s\) not found"):
+        RetainedReader(reopened).read_unit(selected.delivery.delivery_id)
+    assert fs.exists(selected.done_uri)
+    assert fs.exists(orphan.done_uri)
+
+    # Retrying the interrupted unit settles it without touching the orphan.
+    commit_receipt(reopened, selected)
+    _assert_projections_match(
+        RetainedReader(reopened).read_unit(selected.delivery.delivery_id).projection,
+        case.projection,
+    )
+    assert fs.exists(orphan.done_uri)

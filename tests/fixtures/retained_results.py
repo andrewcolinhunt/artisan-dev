@@ -228,12 +228,14 @@ def main() -> None:
     if request.get("interrupt"):
         import artisan.storage.io.retained_seal as module
 
-        module.publish_immutable_bytes = lambda *_args, **_kwargs: os._exit(29)
+        module.atomic_write_bytes = lambda *_args, **_kwargs: os._exit(29)
     receipt = stage_retained_result(
         request["staging_root"],
         completion,
         case.projection,
         case.artifacts,
+        pipeline_run_id=request.get("pipeline_run_id", "synthetic-pipeline"),
+        step_number=int(request.get("step_number", 7)),
         fs=storage.filesystem(),
     )
     Path(request["receipt"]).write_text(receipt.model_dump_json())

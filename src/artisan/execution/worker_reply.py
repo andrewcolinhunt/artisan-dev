@@ -13,11 +13,11 @@ from artisan.execution.assignment_reply import (
     matching_failure_diagnostics,
 )
 from artisan.execution.worker_bootstrap import PreparedProcessCall, execute_worker_call
-from artisan.schemas.execution.assignment import SealedDelivery
+from artisan.schemas.execution.assignment import StagedDelivery
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.worker_transport import WorkerTransportHeader
 from artisan.utils.command_supervisor import (
-    CommandGate,
+    CommandScope,
     attached_worker_unit,
 )
 
@@ -50,19 +50,15 @@ def record_worker_diagnostics(diagnostics: DeliveryDiagnostics) -> None:
 
 
 def execute_call_directory(
-    directory: Path, *, attachment: dict[str, str] | CommandGate | None = None
+    directory: Path, *, scope: CommandScope | None = None
 ) -> bytes:
-    """Verify context, attachment and header before loading an authorized live call."""
+    """Verify context, scope, and header before loading an authorized live call."""
     context = AssignmentReplyContext.model_validate_json(
         (directory / "reply-context.json").read_bytes()
     )
     with capture_delivery_diagnostics_slot() as diagnostic_slot:
         try:
-            with (
-                attached_worker_unit(attachment)
-                if attachment is not None
-                else nullcontext()
-            ):
+            with attached_worker_unit(scope) if scope is not None else nullcontext():
                 header = WorkerTransportHeader.model_validate_json(
                     (directory / "header.json").read_bytes()
                 )
@@ -73,7 +69,7 @@ def execute_call_directory(
                     ),
                 )
             captured_diagnostics = diagnostic_slot[0] if diagnostic_slot else None
-            receipt = SealedDelivery.model_validate(result)
+            receipt = StagedDelivery.model_validate(result)
             reply = AssignmentReply(
                 attempt=context.attempt,
                 kind="success",
@@ -95,13 +91,12 @@ def execute_call_directory(
 
 
 def _select_success_diagnostics(
-    diagnostics: DeliveryDiagnostics | None, receipt: SealedDelivery
+    diagnostics: DeliveryDiagnostics | None, receipt: StagedDelivery
 ) -> DeliveryDiagnostics | None:
     if (
         diagnostics is not None
         and diagnostics.delivery == receipt.delivery
         and diagnostics.outcome == "success"
-        and diagnostics.seal_digest == receipt.seal_digest
     ):
         return diagnostics
     return None

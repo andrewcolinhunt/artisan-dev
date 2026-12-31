@@ -12,7 +12,7 @@ from enum import StrEnum, auto
 from typing import TYPE_CHECKING, ClassVar
 
 import polars as pl
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from artisan.execution.inputs.grouping import (
     _match_by_name,
@@ -112,14 +112,14 @@ class DeclareLineage(OperationDefinition):
     independent_input_streams: ClassVar[bool] = True
 
     class Params(BaseModel):
-        """DeclareLineage parameters.
+        """DeclareLineage parameters."""
 
-        Attributes:
-            pairing: Strategy for matching parents to children. Required;
-                no default. ``LINEAGE`` is rejected at execute time.
-        """
-
-        pairing: GroupByStrategy
+        pairing: GroupByStrategy = Field(
+            description=(
+                "Strategy for matching parents to children. Required; "
+                "no default. ``LINEAGE`` is rejected at execute time."
+            ),
+        )
 
     params: Params
 

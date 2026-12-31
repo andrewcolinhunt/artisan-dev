@@ -96,7 +96,6 @@ class TestDescribe:
             describe("does_not_exist")
         assert exc_info.value.code == "unknown_operation"
         assert exc_info.value.envelope.field == "name"
-        assert exc_info.value.envelope.recovery_hint == "CHECK_INPUT"
 
     def test_unknown_operation_suggests_close_match(self) -> None:
         with pytest.raises(ArtisanError) as exc_info:

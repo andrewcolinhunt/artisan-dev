@@ -1,4 +1,4 @@
-"""Confined, query-owned reads of portable inspection evidence."""
+"""Confined, query-owned reads of schema_version=1 and schema_version=2 publications."""
 
 from __future__ import annotations
 
@@ -17,21 +17,41 @@ from artisan.errors import ArtifactIntegrityError, StoreIntegrityError
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.admission import ManagedCarrier
-from artisan.schemas.execution.retained_result import RetainedTableFile
-from artisan.schemas.provenance.projection import BoundaryProjection
+from artisan.schemas.execution.retained_result import StagedTableFile
+from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.storage._publication_filesystem import _PublicationFileSystem
+from artisan.storage._publication_v1 import (
+    V1_ARTIFACT_INDEX_SCHEMA,
+    V1Carrier,
+    V1RetainedInspectionManifest,
+    read_v1_parquet,
+    read_v1_steps,
+    v1_artifact_edges,
+    v1_execution_edges,
+    v1_role_exports,
+    validate_v1_artifact_index,
+    validate_v1_run_rows,
+)
 from artisan.storage._retained_publication import (
     PublicationExport,
-    RetainedInspectionManifest,
-    _validate_artifact_index,
+    PublicationManifest,
+    V2PublicationManifest,
 )
 from artisan.storage.core.accepted_membership import ACCEPTED_MEMBERSHIP_SCHEMA
 from artisan.storage.core.artifact_store import ArtifactStore
-from artisan.storage.core.projected_edges import artifact_edges, execution_edges
+from artisan.storage.core.projected_edges import (
+    ARTIFACT_EDGES_SCHEMA,
+    EXECUTION_EDGES_SCHEMA,
+)
+from artisan.storage.core.step_history import select_current_steps
 from artisan.storage.core.table_schemas import (
     ARTIFACT_INDEX_SCHEMA,
     ARTIFACT_LOCATIONS_SCHEMA,
+    PROVENANCE_CONTEXT_SCHEMA,
+    PROVENANCE_EDGES_SCHEMA,
+    PROVENANCE_OCCURRENCES_SCHEMA,
     STEPS_SCHEMA,
+    UNITS_SCHEMA,
 )
 from artisan.storage.io.table_payload import capture_table_payload
 from artisan.utils.hashing import compute_stream_digest
@@ -61,7 +81,7 @@ class PublicationReadScope:
         """Return only this caller's active captured view."""
         return self._current.get()
 
-    def _manifest(self) -> RetainedInspectionManifest:
+    def _manifest(self) -> PublicationManifest:
         if self.view is not None:
             return self.view.manifest
         manifest = self.publication.metadata()
@@ -140,7 +160,9 @@ class _InspectionFileSystem(_PublicationFileSystem):
         return _capture_carrier(stream, carrier, path)
 
 
-def _capture_carrier(stream: BinaryIO, carrier: ManagedCarrier, path: str) -> BinaryIO:
+def _capture_carrier(
+    stream: BinaryIO, carrier: ManagedCarrier | V1Carrier, path: str
+) -> BinaryIO:
     """Copy and verify before returning an independently read-only descriptor."""
     reader: _CapturedCarrier | None = None
     try:
@@ -182,12 +204,12 @@ class _CapturedCarrier(BufferedReader):
 
 
 class _PublicationView:
-    """Read metadata and requested typed payloads from one captured manifest."""
+    """Read metadata and requested typed payloads from one captured manifest (v1 or v2)."""
 
     def __init__(
         self,
         scope: PublicationReadScope,
-        manifest: RetainedInspectionManifest,
+        manifest: PublicationManifest,
         scratch: Path,
     ) -> None:
         self.scope = scope
@@ -205,7 +227,9 @@ class _PublicationView:
     ) -> None:
         self.scope.validate_binding(root, fs, storage_options)
 
-    def _capture(self, item: RetainedTableFile, schema: dict[str, Any]) -> pl.LazyFrame:
+    def _capture_v2(
+        self, item: StagedTableFile, schema: dict[str, Any]
+    ) -> pl.LazyFrame:
         if item.table_path not in self._tables:
             captured = capture_table_payload(
                 item,
@@ -219,35 +243,117 @@ class _PublicationView:
 
     def _artifact_index(self) -> pl.DataFrame:
         if self._index is None:
-            self._index = self._capture(
-                self.manifest.artifact_index, ARTIFACT_INDEX_SCHEMA
-            ).collect()
-            _validate_artifact_index(self.manifest, self._index)
+            if isinstance(self.manifest, V1RetainedInspectionManifest):
+                self._index = read_v1_parquet(
+                    self.scope.publication.directory,
+                    self.manifest.artifact_index,
+                    V1_ARTIFACT_INDEX_SCHEMA,
+                )
+                validate_v1_artifact_index(self.manifest, self._index)
+            else:
+                self._index = self._capture_v2(
+                    self.manifest.artifact_index, ARTIFACT_INDEX_SCHEMA
+                ).collect()
         return self._index
 
     def scan(self, table: str | TablePath) -> pl.LazyFrame:
         """Scan only the requested metadata or registered artifact table."""
         path = table.value if isinstance(table, TablePath) else table
-        if path == TablePath.ARTIFACT_INDEX:
+        if path == TablePath.ARTIFACT_INDEX.value:
             return self._artifact_index().lazy()
-        if path == TablePath.ARTIFACT_LOCATIONS:
+        if path == TablePath.ARTIFACT_LOCATIONS.value:
             return self._locations().lazy()
-        if path == TablePath.STEPS:
+        if path == TablePath.STEPS.value:
             return self._lifecycle()
+        if isinstance(self.manifest, V2PublicationManifest):
+            if path == TablePath.UNITS.value:
+                return self._capture_v2(self.manifest.units, UNITS_SCHEMA)
+            if path == TablePath.PROVENANCE_EDGES.value:
+                return self._capture_v2(
+                    self.manifest.provenance_edges, PROVENANCE_EDGES_SCHEMA
+                )
+            if path == TablePath.PROVENANCE_OCCURRENCES.value:
+                return self._capture_v2(
+                    self.manifest.provenance_occurrences, PROVENANCE_OCCURRENCES_SCHEMA
+                )
+            if path == TablePath.PROVENANCE_CONTEXT.value:
+                return self._capture_v2(
+                    self.manifest.provenance_context, PROVENANCE_CONTEXT_SCHEMA
+                )
         return self._content(path)
 
-    def _scientific_projections(self) -> dict[str, BoundaryProjection]:
-        return {
-            source.delivery.delivery_id: source.projection
-            for source in self.manifest.sources
-            if source.delivery.attempt.replay_of_execution_run_id is None
-        }
-
     def artifact_edges(self, *, direct: bool) -> pl.LazyFrame:
-        return artifact_edges(self._scientific_projections(), direct=direct).lazy()
+        if isinstance(self.manifest, V1RetainedInspectionManifest):
+            return v1_artifact_edges(
+                self.manifest,
+                direct=direct,
+                directory=self.scope.publication.directory,
+            ).lazy()
+        relation = "association" if direct else "parent"
+        units = (
+            self.scan(TablePath.UNITS)
+            .filter(
+                pl.col("status").is_in(["completed", "reused"])
+                & pl.col("replay_of_unit_id").is_null()
+            )
+            .select("unit_id")
+        )
+        boundary_occ = (
+            self.scan(TablePath.PROVENANCE_OCCURRENCES)
+            .filter(pl.col("kind").is_in(["input", "context"]))
+            .select(
+                "unit_id",
+                pl.col("occurrence_key").alias("source_key"),
+                pl.lit(True).alias("_is_boundary"),
+            )
+            .unique()
+        )
+        return (
+            self.scan(TablePath.PROVENANCE_EDGES)
+            .filter(
+                (pl.col("relation") == relation)
+                & (pl.col("source_artifact_id") != pl.col("target_artifact_id"))
+            )
+            .join(units, on="unit_id", how="semi")
+            .join(boundary_occ, on=["unit_id", "source_key"], how="left")
+            .select(
+                pl.col("unit_id").alias("execution_run_id"),
+                "source_artifact_id",
+                "target_artifact_id",
+                "source_artifact_type",
+                "target_artifact_type",
+                "source_role",
+                "target_role",
+                pl.col("_is_boundary").fill_null(False).alias("step_boundary"),
+            )
+            .unique()
+            .cast(cast(Any, ARTIFACT_EDGES_SCHEMA))
+        )
 
     def execution_edges(self) -> pl.LazyFrame:
-        return execution_edges(self._scientific_projections()).lazy()
+        if isinstance(self.manifest, V1RetainedInspectionManifest):
+            return v1_execution_edges(self.manifest).lazy()
+        units = (
+            self.scan(TablePath.UNITS)
+            .filter(
+                pl.col("status").is_in(["completed", "reused"])
+                & pl.col("replay_of_unit_id").is_null()
+            )
+            .select("unit_id")
+        )
+        return (
+            self.scan(TablePath.PROVENANCE_OCCURRENCES)
+            .filter(pl.col("kind").is_in(["input", "output"]))
+            .join(units, on="unit_id", how="semi")
+            .select(
+                pl.col("unit_id").alias("execution_run_id"),
+                pl.col("kind").alias("direction"),
+                "role",
+                "artifact_id",
+            )
+            .unique()
+            .cast(cast(Any, EXECUTION_EDGES_SCHEMA))
+        )
 
     def _locations(self) -> pl.DataFrame:
         carriers = {item.digest: item for item in self.manifest.carriers}
@@ -277,19 +383,38 @@ class _PublicationView:
         if definition is None:
             msg = "Inspection content type must be registered by the caller"
             raise ValueError(msg)
-        item = next(
-            (item for item in self.manifest.tables if item.table_path == path), None
-        )
-        if item is None:
-            if (
-                self._artifact_index()
-                .filter(pl.col("artifact_type") == definition.key)
-                .height
-            ):
-                msg = "Inspection index has no corresponding content payload"
-                raise StoreIntegrityError(msg)
-            return pl.DataFrame(schema=definition.polars_schema()).lazy()
-        frame = self._capture(item, definition.polars_schema())
+        if isinstance(self.manifest, V1RetainedInspectionManifest):
+            v1_item = next(
+                (entry for entry in self.manifest.tables if entry.table_path == path),
+                None,
+            )
+            if v1_item is None:
+                if (
+                    self._artifact_index()
+                    .filter(pl.col("artifact_type") == definition.key)
+                    .height
+                ):
+                    msg = "Inspection index has no corresponding content payload"
+                    raise StoreIntegrityError(msg)
+                return pl.DataFrame(schema=definition.polars_schema()).lazy()
+            frame = read_v1_parquet(
+                self.scope.publication.directory, v1_item, definition.polars_schema()
+            ).lazy()
+        else:
+            v2_item = next(
+                (entry for entry in self.manifest.tables if entry.table_path == path),
+                None,
+            )
+            if v2_item is None:
+                if (
+                    self._artifact_index()
+                    .filter(pl.col("artifact_type") == definition.key)
+                    .height
+                ):
+                    msg = "Inspection index has no corresponding content payload"
+                    raise StoreIntegrityError(msg)
+                return pl.DataFrame(schema=definition.polars_schema()).lazy()
+            frame = self._capture_v2(v2_item, definition.polars_schema())
         index = (
             frame.select("artifact_id", "origin_step_number", "metadata")
             .with_columns(pl.lit(definition.key).alias("artifact_type"))
@@ -305,15 +430,18 @@ class _PublicationView:
         return frame
 
     def _lifecycle(self) -> pl.LazyFrame:
-        runs = self.manifest.runs
-        if runs is None:
-            msg = "Inspection bundle has no run inventory"
-            raise ValueError(msg)
-        return self._capture(runs.lifecycle, STEPS_SCHEMA)
+        if isinstance(self.manifest, V1RetainedInspectionManifest):
+            runs = self.manifest.runs
+            if runs is None:
+                msg = "Inspection bundle has no run inventory"
+                raise ValueError(msg)
+            return read_v1_steps(
+                self.scope.publication.directory, runs.lifecycle
+            ).lazy()
+        return self._capture_v2(self.manifest.steps, STEPS_SCHEMA)
 
     def step_names(self, pipeline_run_id: str | None) -> dict[int, str]:
         from artisan.orchestration.engine.publication_runs import _validate_run_rows
-        from artisan.storage.core.step_history import select_current_steps
 
         attempts = _validate_run_rows(self.manifest, self._lifecycle().collect())
         return {
@@ -325,56 +453,111 @@ class _PublicationView:
         self, artifact_type: str, *, pipeline_run_id: str | None = None
     ) -> dict[int, set[str]]:
         """Read current accepted exports from the captured publication inventory."""
-        from artisan.orchestration.engine.publication_runs import (
-            _exports,
-            _validate_run_rows,
-        )
-        from artisan.storage.core.step_history import select_current_steps
+        if isinstance(self.manifest, V1RetainedInspectionManifest):
+            attempts = validate_v1_run_rows(self.manifest, self._lifecycle().collect())
+            selected: dict[int, set[str]] = {}
+            for state in select_current_steps(attempts, pipeline_run_id):
+                for item in (occ for _, occ in v1_role_exports(self.manifest, state)):
+                    if item.artifact_type == artifact_type:
+                        selected.setdefault(state.step_number, set()).add(
+                            item.artifact_id
+                        )
+            return selected
 
-        attempts = _validate_run_rows(self.manifest, self._lifecycle().collect())
-        selected: dict[int, set[str]] = {}
-        for state in select_current_steps(attempts, pipeline_run_id):
-            for item in _exports(self.manifest, state):
-                if item.artifact_type == artifact_type:
-                    selected.setdefault(state.step_number, set()).add(item.artifact_id)
-        return selected
+        membership = self.accepted_membership_df(pipeline_run_id=pipeline_run_id)
+        rows = (
+            membership.filter(pl.col("artifact_type") == artifact_type)
+            .select("step_number", "artifact_id")
+            .iter_rows()
+        )
+        selected_v2: dict[int, set[str]] = {}
+        for number, artifact_id in rows:
+            selected_v2.setdefault(int(number), set()).add(artifact_id)
+        return selected_v2
 
     def accepted_membership_df(
         self, *, pipeline_run_id: str | None = None
     ) -> pl.DataFrame:
         """Read run-scoped accepted membership with roles and origin steps."""
-        from artisan.orchestration.engine.publication_runs import (
-            _role_exports,
-            _validate_run_rows,
-        )
-        from artisan.storage.core.step_history import select_current_steps
+        from artisan.orchestration.engine.publication_runs import _validate_run_rows
 
         attempts = _validate_run_rows(self.manifest, self._lifecycle().collect())
         states = select_current_steps(attempts, pipeline_run_id)
-        rows = [
-            (
-                state.pipeline_run_id,
-                state.step_number,
-                state.step_name,
-                state.step_run_id,
-                role,
-                item.artifact_type,
-                item.artifact_id,
+        if isinstance(self.manifest, V1RetainedInspectionManifest):
+            rows = [
+                (
+                    state.pipeline_run_id,
+                    state.step_number,
+                    state.step_name,
+                    state.step_run_id,
+                    role,
+                    item.artifact_type,
+                    item.artifact_id,
+                )
+                for state in states
+                for role, item in v1_role_exports(self.manifest, state)
+            ]
+            if not rows:
+                return pl.DataFrame(schema=ACCEPTED_MEMBERSHIP_SCHEMA)
+            base_schema = {
+                k: v
+                for k, v in ACCEPTED_MEMBERSHIP_SCHEMA.items()
+                if k != "origin_step_number"
+            }
+            base = pl.DataFrame(rows, schema=base_schema, orient="row").unique()
+            index = self._artifact_index().select("artifact_id", "origin_step_number")
+            return (
+                base.join(index, on="artifact_id", how="left")
+                .select(list(ACCEPTED_MEMBERSHIP_SCHEMA))
+                .sort("step_number", "role", "artifact_id")
             )
+
+        usable = [
+            state
             for state in states
-            for role, item in _role_exports(self.manifest, state)
+            if state.status in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}
         ]
-        if not rows:
+        if not usable:
             return pl.DataFrame(schema=ACCEPTED_MEMBERSHIP_SCHEMA)
-        base_schema = {
-            k: v
-            for k, v in ACCEPTED_MEMBERSHIP_SCHEMA.items()
-            if k != "origin_step_number"
-        }
-        base = pl.DataFrame(rows, schema=base_schema, orient="row").unique()
+        step_meta = pl.DataFrame(
+            [
+                {
+                    "pipeline_run_id": state.pipeline_run_id,
+                    "step_number": state.step_number,
+                    "step_name": state.step_name,
+                    "step_run_id": state.step_run_id,
+                }
+                for state in usable
+            ],
+            schema={
+                "pipeline_run_id": pl.String,
+                "step_number": pl.Int32,
+                "step_name": pl.String,
+                "step_run_id": pl.String,
+            },
+        )
+        settled_units = (
+            self.scan(TablePath.UNITS)
+            .filter(
+                pl.col("step_run_id").is_in([s.step_run_id for s in usable])
+                & pl.col("status").is_in(["completed", "reused"])
+            )
+            .select("unit_id", "step_run_id")
+        )
+        outputs = (
+            self.scan(TablePath.PROVENANCE_OCCURRENCES)
+            .filter(pl.col("kind") == "output")
+            .join(settled_units, on="unit_id", how="inner")
+            .select("step_run_id", "role", "artifact_type", "artifact_id")
+            .unique()
+            .collect()
+        )
+        if outputs.is_empty():
+            return pl.DataFrame(schema=ACCEPTED_MEMBERSHIP_SCHEMA)
         index = self._artifact_index().select("artifact_id", "origin_step_number")
         return (
-            base.join(index, on="artifact_id", how="left")
+            outputs.join(step_meta, on="step_run_id", how="inner")
+            .join(index, on="artifact_id", how="left")
             .select(list(ACCEPTED_MEMBERSHIP_SCHEMA))
             .sort("step_number", "role", "artifact_id")
         )

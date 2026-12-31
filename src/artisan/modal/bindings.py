@@ -15,13 +15,12 @@ from artisan.orchestration.runner_api import (
     EnvironmentSource,
     LocalLauncherIdentity,
     PreparedCalleePayload,
-    PreparedCommandWitness,
     PreparedNativeEnvironment,
 )
 from artisan.schemas.composites.plan import CalledOperationContract
 
 PIXI = Path("/usr/local/bin/artisan-pixi")
-BUILDER = Path("/opt/artisan/builder")
+UV = Path("/usr/local/bin/artisan-uv")
 LAYOUT_FILE = Path("/opt/artisan/modal-layout.json")
 
 
@@ -52,9 +51,7 @@ class ImageLayout(_ClosedModel):
 
     worker_source: str = Field(pattern=r"^[0-9a-f]{64}$")
     environments: tuple[ImageEnvironment, ...] = Field(min_length=1)
-    pixi_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     worker_entrypoint_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    witness: PreparedCommandWitness | None = None
 
     @model_validator(mode="after")
     def _validate_selection(self) -> ImageLayout:
@@ -67,11 +64,8 @@ class ImageLayout(_ClosedModel):
             message = "Image layout requires exactly one worker matching worker_source"
             raise ValueError(message)
         workspaces = [item.workspace for item in self.environments]
-        if len(workspaces) != len(set(workspaces)) or any(
-            workspace.is_relative_to(BUILDER) or BUILDER.is_relative_to(workspace)
-            for workspace in workspaces
-        ):
-            message = "Image layout workspaces must be unique and disjoint from builder"
+        if len(workspaces) != len(set(workspaces)):
+            message = "Image layout workspaces must be unique"
             raise ValueError(message)
         return self
 
@@ -95,10 +89,9 @@ class ImageLayout(_ClosedModel):
 
 
 class ModalRuntimePayload(_ClosedModel):
-    """Supported SDK metadata at the platform-owned import location."""
+    """Observed Modal SDK version metadata."""
 
-    sdk_version: Literal["1.4.1"]
-    mount: Literal["/pkg"] = "/pkg"
+    sdk_version: str = Field(min_length=1, max_length=64)
 
 
 class ImageStartup(_ClosedModel):
@@ -132,9 +125,6 @@ class ImageStartup(_ClosedModel):
             ):
                 message = "Startup target differs from its exact image layout"
                 raise ValueError(message)
-        if self.launcher.pixi_sha256 != self.layout.pixi_sha256:
-            message = "Startup Pixi binary differs from its captured build input"
-            raise ValueError(message)
         return self
 
     @property
@@ -151,7 +141,6 @@ class PreparedModalImage(_ClosedModel):
 
     image_id: str = Field(pattern=r"^im-[A-Za-z0-9]+$")
     base_image: str = Field(pattern=r"^.+@sha256:[0-9a-f]{64}$")
-    builder_version: Literal["2025.06"] = "2025.06"
     recipe_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     startup: ImageStartup
 
@@ -198,7 +187,6 @@ class RemoteModalCalledOperation(_ClosedModel):
     max_containers: int | None = Field(default=None, ge=1, strict=True)
     image_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     base_image: str = Field(pattern=r"^.+@sha256:[0-9a-f]{64}$")
-    builder_version: Literal["2025.06"] = "2025.06"
     function: ModalFunctionRuntime
     runtime: ModalRuntimePayload
     callee_software_digest: str = Field(pattern=r"^[0-9a-f]{64}$")

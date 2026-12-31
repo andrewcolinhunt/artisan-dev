@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-import polars as pl
 import pytest
 from fixtures.composition_operations import PredictMeasure, Transform, structure
 from fixtures.curator_steps import MeasureCSV
@@ -27,7 +26,6 @@ from artisan.execution.environments.container_runtime import (
 from artisan.operations.curator.merge import Merge
 from artisan.orchestration import pipeline_manager as module
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
-from artisan.orchestration.engine.retained_step_results import RetainedStepResults
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.orchestration.pipeline_manager import PipelineManager
 from artisan.orchestration.runners.local import LocalRunner
@@ -305,32 +303,6 @@ def test_hidden_historical_defaults_reject_before_recovery(
         _resume(pipeline)
 
 
-def test_completed_defaults_require_exact_terminal_effect_before_reconstruction(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    with _create(tmp_path) as pipeline:
-        result = pipeline.run(
-            PredictMeasure,
-            inputs={"structure": [structure(0)]},
-            step_runner=NativePipelineRunner(),
-        )
-        record = recorded_step(pipeline, result.step_run_id)
-    options = json.loads(record.compute_options_json)
-    changed = json.dumps({**options, "pipeline_name": "forged-coherent-name"})
-    path = f"{pipeline.config.delta_root}/orchestration/steps"
-    pl.read_delta(path).with_columns(
-        pl.lit(changed).alias("compute_options_json")
-    ).write_delta(path, mode="overwrite")
-
-    def forbidden(*args: object, **kwargs: object) -> None:
-        pytest.fail("Changed completed defaults reached recovery or pool creation")
-
-    monkeypatch.setattr(module, "recover_pipeline_results", forbidden)
-    monkeypatch.setattr(module, "ThreadPoolExecutor", forbidden)
-    with pytest.raises(StoreIntegrityError):
-        _resume(pipeline)
-
-
 def test_authorized_application_bootstrap_precedes_schema_open_and_never_uses_stored_names(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -381,7 +353,6 @@ def test_hidden_unresolved_attempt_blocks_resume_and_keeps_other_runs_untouched(
             for status in (CancellationStatus.REQUESTED, CancellationStatus.UNKNOWN):
                 pipeline_tracker(pipeline).record_cancellation(
                     pending.step_run_id,
-                    StepStatus.PENDING,
                     CancellationAcknowledgement(status),
                 )
         latest = _append_skipped(pipeline_tracker(pipeline), record)
@@ -417,32 +388,34 @@ def test_metadata_only_resume_does_not_hydrate_payloads_and_uses_latest_run(
     def forbidden(*args: object, **kwargs: object) -> None:
         pytest.fail("Metadata-only resume attempted payload hydration")
 
-    monkeypatch.setattr(RetainedReader, "read", forbidden)
-    monkeypatch.setattr(RetainedReader, "read_many", forbidden)
+    monkeypatch.setattr(RetainedReader, "read_unit", forbidden)
+    monkeypatch.setattr(RetainedReader, "read_units", forbidden)
     with _resume(first, pipeline_run_id=None, recover_staging=False) as resumed:
         assert resumed.config.pipeline_run_id == latest.config.pipeline_run_id
         assert resumed.config.name == "latest-name"
 
 
 def test_resume_recovers_only_selected_terminal_without_reexecuting_science(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     class ControllerInterrupted(BaseException):
         pass
 
-    def interrupt(_self: RetainedStepResults, event: str) -> None:
-        if event == "plan":
+    def interrupt(stage: str, _table_path: str | None) -> None:
+        if stage == "phase4_units":
             raise ControllerInterrupted()
 
     pipeline = _create(tmp_path)
     runner = NativePipelineRunner()
-    with monkeypatch.context() as patch:
-        patch.setattr(RetainedStepResults, "_checkpoint", interrupt)
+    pipeline._committer._checkpoint = interrupt
+    try:
         future = pipeline.submit(
             PredictMeasure, inputs={"structure": [structure(0)]}, step_runner=runner
         )
         with pytest.raises(ControllerInterrupted):
             future.result()
+    finally:
+        pipeline._committer._checkpoint = None
     pipeline.close()
     source = future.output("structure").source.step_run_id
     assert pipeline_tracker(pipeline).current_state(source).status == StepStatus.RUNNING

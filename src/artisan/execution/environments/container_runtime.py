@@ -5,12 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from artisan.execution.environments.apptainer_gpu import capture_apptainer_payload
 from artisan.schemas.execution.container_environment import (
     ContainerLauncherIdentity,
 )
@@ -45,14 +45,14 @@ def validate_gpu_devices(devices: tuple[str, ...] | None) -> None:
 
 
 def capture_gpu_driver(devices: tuple[str, ...] | None) -> GPUDriverIdentity | None:
-    """Measure selected device models and driver bytes without creating a context."""
+    """Query selected device models and driver version via nvidia-smi."""
     validate_gpu_devices(devices)
     if not devices:
         return None
-    executable = Path("/usr/bin/nvidia-smi")
+    executable = shutil.which("nvidia-smi") or "/usr/bin/nvidia-smi"
     output = subprocess.check_output(
         [
-            str(executable),
+            executable,
             "--query-gpu=index,uuid,name,driver_version",
             "--format=csv,noheader",
         ],
@@ -81,14 +81,12 @@ def capture_gpu_driver(devices: tuple[str, ...] | None) -> GPUDriverIdentity | N
     return GPUDriverIdentity(
         driver_version=versions.pop(),
         device_models=tuple(sorted({record[2] for record in selected})),
-        libcuda_sha256=file_digest(Path("/lib/x86_64-linux-gnu/libcuda.so.1")),
-        nvidia_smi_sha256=file_digest(executable),
     )
 
 
 @dataclass(frozen=True)
 class DockerRuntime:
-    """A local daemon and measured CLI; remote engine fallback is unsupported."""
+    """A local daemon and explicit CLI; remote engine fallback is unsupported."""
 
     executable: Path
     endpoint: str = "unix:///var/run/docker.sock"
@@ -112,17 +110,17 @@ class DockerRuntime:
         )
 
     def identity(self) -> ContainerLauncherIdentity:
-        """Require the qualified engine profile and bind its actual daemon identity."""
+        """Bind the local Docker client/server version and daemon identity."""
         version = self.output(
             ["version", "--format", "{{.Client.Version}}/{{.Server.Version}}"]
         ).strip()
-        if version != "28.5.1/28.5.1":
-            msg = "Prepared Docker execution requires qualified client/server 28.5.1"
+        client, separator, server = version.partition("/")
+        if not client or not separator or not server:
+            msg = "Docker engine did not report client and server versions"
             raise ValueError(msg)
         return ContainerLauncherIdentity(
             kind="docker",
             version=version,
-            executable_sha256=file_digest(self.executable),
             engine_id=self.output(["info", "--format", "{{.ID}}"]).strip(),
         )
 
@@ -158,18 +156,14 @@ class ApptainerRuntime:
             raise ValueError(msg)
 
     def identity(self) -> ContainerLauncherIdentity:
-        """Measure the qualified launcher before image conversion or execution."""
+        """Measure the launcher version before image conversion or execution."""
         version = subprocess.check_output(
             [str(self.executable), "--version"], text=True, timeout=10
         ).strip()
-        if version != "apptainer version 1.5.4":
-            msg = "Prepared SIF execution requires qualified Apptainer 1.5.4"
+        if not version:
+            msg = "Apptainer launcher did not report a version"
             raise ValueError(msg)
         return ContainerLauncherIdentity(
             kind="apptainer",
             version=version,
-            executable_sha256=file_digest(self.executable),
-            helpers=capture_apptainer_payload(
-                self.executable, nvidia=bool(self.gpu_devices)
-            ),
         )

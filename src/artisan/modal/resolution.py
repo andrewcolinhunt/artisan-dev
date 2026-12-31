@@ -32,7 +32,6 @@ from artisan.orchestration.runner_api import (
     RuntimeCompatibility,
     callee_definitions,
     classify_called_operations,
-    contract_has_commands,
     controller_definition_sources,
     controller_worker_sources,
     observed_controller_sources,
@@ -275,11 +274,6 @@ def bind_remote_callee(
         )
         for selection in callee_selections
     )
-    has_commands = bool(tools)
-    witness = image.startup.layout.witness if has_commands else None
-    if has_commands and witness is None:
-        msg = "Modal callback commands require a measured command witness in the image"
-        raise ValueError(msg)
     callee_bindings = PreparedLocalBindings(
         worker=worker,
         tools=tools,
@@ -287,7 +281,6 @@ def bind_remote_callee(
         pixi=PIXI,
         system_env=Path("/usr/bin/env"),
         launcher=image.startup.launcher,
-        command_witness=witness,
         application_modules=applications,
         external_files=external_files or {},
     )
@@ -306,7 +299,6 @@ def bind_remote_callee(
         max_containers=max_containers,
         image_digest=image.digest,
         base_image=image.base_image,
-        builder_version=image.builder_version,
         function=profile,
         runtime=image.startup.runtime,
         callee_software_digest=callee_bindings.scientific_software_digest(),
@@ -350,11 +342,6 @@ def bind_software(
             )
         else:
             called_operations.append(InProcessCalledOperation(contract=contract))
-    has_commands = bool(tools) or any(
-        contract_has_commands(item.contract)
-        for item in called_operations
-        if isinstance(item, InProcessCalledOperation)
-    )
     local = PreparedLocalBindings(
         worker=worker,
         tools=tools,
@@ -362,7 +349,6 @@ def bind_software(
         pixi=PIXI,
         system_env=Path("/usr/bin/env"),
         launcher=image.startup.launcher,
-        command_witness=image.startup.layout.witness if has_commands else None,
         application_modules=applications,
         external_files=external_files or {},
     )
