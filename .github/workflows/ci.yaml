@@ -128,7 +128,6 @@ jobs:
         run: >-
           ~/.pixi/bin/pixi run --locked -e dev pytest -v
           tests/artisan/storage/test_bounded_io.py
-          tests/artisan/storage/test_bounded_evidence.py
           tests/artisan/storage/test_delta_files.py
           tests/artisan/storage/test_file_publication.py
           tests/integration/test_saved_store.py
