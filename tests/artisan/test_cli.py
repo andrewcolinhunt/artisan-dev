@@ -611,8 +611,9 @@ def test_store_gc_forwards_vacuum_and_files_root(
 def test_store_gc_on_empty_store_returns_zero_counts(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    _seed_steps(tmp_path, [])
-    assert main(["store", "gc", "--delta-root", str(tmp_path), "--json"]) == 0
+    delta_root = tmp_path / "delta"
+    _seed_steps(delta_root, [])
+    assert main(["store", "gc", "--delta-root", str(delta_root), "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload == {
         "removed_provenance_rows": 0,
