@@ -58,7 +58,7 @@ class _DockerSupervisor:
             self.connected = False
             with suppress(KeyError, ValueError):
                 self.selector.unregister(self.connection)
-        self._trigger_cancel(grace=DOCKER_TERM_SECONDS, timeout=NESTED_DEADLINE_SECONDS)
+        self._trigger_cancel(grace=DOCKER_TERM_SECONDS, timeout=CLEANUP_SECONDS)
 
     def _trigger_cancel(self, *, grace: float, timeout: float) -> None:
         now = time.monotonic()
@@ -81,7 +81,8 @@ class _DockerSupervisor:
                 with suppress(BlockingIOError, OSError):
                     os.read(self._sig_r, 64)
                 self._trigger_cancel(
-                    grace=DOCKER_TERM_SECONDS, timeout=NESTED_DEADLINE_SECONDS
+                    grace=min(DOCKER_TERM_SECONDS, 2.0),
+                    timeout=NESTED_DEADLINE_SECONDS,
                 )
             elif key.data == "control":
                 self._drain_control()
