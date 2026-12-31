@@ -194,6 +194,10 @@ def test_ambiguous_and_corrupt_bindings_are_errors_not_missing_images(
     with pytest.raises(ValueError, match="Invalid JSON") as corrupt:
         lookup_image(worker, (tool,), package_names=(), cache_root=tmp_path)
     assert not isinstance(corrupt.value, MissingPreparedImage)
+    # Valid JSON from an older incompatible binding schema is ignored as a cache miss.
+    duplicate.write_text('{"builder_version": "2025.06", "legacy": true}')
+    selected = lookup_image(worker, (tool,), package_names=(), cache_root=tmp_path)
+    assert selected.image == image
 
 
 def test_exact_target_set_matching_disambiguates_worker_and_tool_images(

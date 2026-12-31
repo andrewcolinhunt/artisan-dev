@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import subprocess
 import tempfile
 from pathlib import Path
+
+from pydantic import ValidationError
 
 from artisan.execution.environments.container_runtime import DockerRuntime
 from artisan.execution.environments.container_source import (
@@ -146,7 +149,16 @@ def lookup_oci_environment(
     inputs = read_environment_inputs(declaration, platform=native_platform())
     matches = []
     for binding in sorted(cache_root.glob("oci/*/binding.json")):
-        target = PreparedOCIEnvironment.model_validate_json(binding.read_bytes())
+        raw = binding.read_bytes()
+        try:
+            parsed = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            msg = f"Invalid JSON in OCI environment binding {binding}: {exc}"
+            raise ValueError(msg) from exc
+        try:
+            target = PreparedOCIEnvironment.model_validate(parsed)
+        except ValidationError:
+            continue
         if (
             target.native.platform != native_platform()
             or target.native.source.name != declaration.name
@@ -172,7 +184,16 @@ def _reuse_oci_environment(
     pixi_version()
     inputs = read_environment_inputs(declaration, platform=native_platform())
     for binding in sorted(cache_root.glob("oci/*/binding.json")):
-        target = PreparedOCIEnvironment.model_validate_json(binding.read_bytes())
+        raw = binding.read_bytes()
+        try:
+            parsed = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            msg = f"Invalid JSON in OCI environment binding {binding}: {exc}"
+            raise ValueError(msg) from exc
+        try:
+            target = PreparedOCIEnvironment.model_validate(parsed)
+        except ValidationError:
+            continue
         if (
             target.native.platform != native_platform()
             or target.native.source.name != declaration.name

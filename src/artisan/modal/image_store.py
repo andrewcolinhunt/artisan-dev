@@ -9,6 +9,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from artisan.modal.bindings import PreparedModalImage
 from artisan.modal.preparation import BASE_IMAGE
 from artisan.orchestration.runner_api import (
@@ -134,7 +136,19 @@ def lookup_image(
     observed: dict[tuple[Environment, EnvironmentSource, str], bool] = {}
     matches = []
     for path in sorted(cache_root.glob("modal/images/*/binding.json")):
-        binding = PreparedModalImage.model_validate_json(path.read_bytes())
+        raw = path.read_bytes()
+        try:
+            parsed = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            msg = f"Invalid JSON in Modal image binding {path}: {exc}"
+            raise ValueError(msg) from exc
+        if not isinstance(parsed, dict):
+            msg = f"Invalid JSON object in Modal image binding {path}"
+            raise ValueError(msg)
+        try:
+            binding = PreparedModalImage.model_validate(parsed)
+        except ValidationError:
+            continue
         if binding.base_image != base_image:
             continue
         try:

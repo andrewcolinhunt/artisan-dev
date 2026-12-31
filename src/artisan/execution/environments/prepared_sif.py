@@ -11,6 +11,8 @@ import tarfile
 import tempfile
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from artisan.execution.environments.cache_entries import (
     SIF_ENTRIES,
     new_entry,
@@ -125,7 +127,16 @@ def lookup_sif_environment(
 ) -> PreparedSIFEnvironment:
     """Find an exact derived SIF without conversion or image provisioning."""
     for binding in sorted(cache_root.glob(f"{SIF_ENTRIES}/*/binding.json")):
-        target = PreparedSIFEnvironment.model_validate_json(binding.read_bytes())
+        raw = binding.read_bytes()
+        try:
+            parsed = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            msg = f"Invalid JSON in SIF environment binding {binding}: {exc}"
+            raise ValueError(msg) from exc
+        try:
+            target = PreparedSIFEnvironment.model_validate(parsed)
+        except ValidationError:
+            continue
         if target.oci.digest == oci.digest:
             verify_sif_environment(target, apptainer=apptainer)
             return target
@@ -143,7 +154,16 @@ def lookup_sif_source_environment(
     inputs = read_environment_inputs(declaration, platform=native_platform())
     matches = []
     for binding in sorted(cache_root.glob(f"{SIF_ENTRIES}/*/binding.json")):
-        target = PreparedSIFEnvironment.model_validate_json(binding.read_bytes())
+        raw = binding.read_bytes()
+        try:
+            parsed = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            msg = f"Invalid JSON in SIF environment binding {binding}: {exc}"
+            raise ValueError(msg) from exc
+        try:
+            target = PreparedSIFEnvironment.model_validate(parsed)
+        except ValidationError:
+            continue
         source = target.oci.native.source
         if (
             target.oci.native.platform != native_platform()
