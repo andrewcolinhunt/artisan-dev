@@ -35,9 +35,8 @@ from artisan.storage._publication_runs import (
     InspectedRedaction,
 )
 from artisan.storage._publication_v1 import (
-    V1_STEPS_SCHEMA,
     V1RetainedInspectionManifest,
-    read_v1_parquet,
+    read_v1_steps,
     v1_role_exports,
     v1_unit_counts,
     validate_v1_run_rows,
@@ -407,7 +406,7 @@ def _read_runs(publication: PublicationExport) -> _ReadRuns:
         if runs is None:
             msg = "Inspection bundle has no run inventory"
             raise ValueError(msg)
-        rows = read_v1_parquet(publication.directory, runs.lifecycle, V1_STEPS_SCHEMA)
+        rows = read_v1_steps(publication.directory, runs.lifecycle)
         attempts = validate_v1_run_rows(manifest, rows)
         return _ReadRuns(
             manifest, rows, attempts, publication._artifact_index(manifest)

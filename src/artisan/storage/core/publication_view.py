@@ -22,10 +22,10 @@ from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.storage._publication_filesystem import _PublicationFileSystem
 from artisan.storage._publication_v1 import (
     V1_ARTIFACT_INDEX_SCHEMA,
-    V1_STEPS_SCHEMA,
     V1Carrier,
     V1RetainedInspectionManifest,
     read_v1_parquet,
+    read_v1_steps,
     v1_artifact_edges,
     v1_execution_edges,
     v1_role_exports,
@@ -284,7 +284,11 @@ class _PublicationView:
 
     def artifact_edges(self, *, direct: bool) -> pl.LazyFrame:
         if isinstance(self.manifest, V1RetainedInspectionManifest):
-            return v1_artifact_edges(self.manifest, direct=direct).lazy()
+            return v1_artifact_edges(
+                self.manifest,
+                direct=direct,
+                directory=self.scope.publication.directory,
+            ).lazy()
         relation = "association" if direct else "parent"
         units = (
             self.scan(TablePath.UNITS)
@@ -431,8 +435,8 @@ class _PublicationView:
             if runs is None:
                 msg = "Inspection bundle has no run inventory"
                 raise ValueError(msg)
-            return read_v1_parquet(
-                self.scope.publication.directory, runs.lifecycle, V1_STEPS_SCHEMA
+            return read_v1_steps(
+                self.scope.publication.directory, runs.lifecycle
             ).lazy()
         return self._capture_v2(self.manifest.steps, STEPS_SCHEMA)
 

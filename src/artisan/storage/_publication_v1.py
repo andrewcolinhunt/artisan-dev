@@ -85,6 +85,10 @@ V1_STEPS_SCHEMA: dict[str, Any] = {
     "metadata": pl.String,
 }
 
+V1_STEPS_SCHEMA_LEGACY: dict[str, Any] = {
+    key: dtype for key, dtype in V1_STEPS_SCHEMA.items() if key != "store_sequence"
+}
+
 V1_ARTIFACT_EDGES_SCHEMA: dict[str, Any] = {
     "execution_run_id": pl.String,
     "source_artifact_id": pl.String,
@@ -93,6 +97,18 @@ V1_ARTIFACT_EDGES_SCHEMA: dict[str, Any] = {
     "target_artifact_type": pl.String,
     "source_role": pl.String,
     "target_role": pl.String,
+    "step_boundary": pl.Boolean,
+}
+
+V1_CURATOR_ARTIFACT_EDGES_SCHEMA: dict[str, Any] = {
+    "execution_run_id": pl.String,
+    "source_artifact_id": pl.String,
+    "target_artifact_id": pl.String,
+    "source_artifact_type": pl.String,
+    "target_artifact_type": pl.String,
+    "source_role": pl.String,
+    "target_role": pl.String,
+    "group_id": pl.String,
     "step_boundary": pl.Boolean,
 }
 
@@ -185,9 +201,18 @@ class V1AcceptedOccurrence(_V1Model):
         return data
 
 
+class V1AcceptedCuratorOccurrence(_V1Model):
+    step_run_id: _Digest32
+    plan_digest: _Digest32
+    address: V1OccurrenceAddress
+
+
+type V1AcceptedProducer = V1AcceptedOccurrence | V1AcceptedCuratorOccurrence
+
+
 class V1BoundaryInputAttribution(_V1Model):
     boundary: V1OccurrenceAddress
-    producer: V1AcceptedOccurrence | None
+    producer: V1AcceptedProducer | None
 
 
 class V1OccurrenceRelation(_V1Model):
@@ -268,6 +293,55 @@ class V1InspectedResult(_V1Model):
     redacted_configuration_fields: tuple[Literal["unavailable_reason"], ...] = ()
 
 
+class V1CuratorContentOccurrence(_V1Model):
+    occurrence: V1ProjectedOccurrence
+    sources: tuple[V1AcceptedProducer, ...] = ()
+
+
+class V1CuratorQueryMembership(_V1Model):
+    primary: V1OccurrenceAddress
+    artifact_type: str = Field(min_length=1, strict=True)
+    members: tuple[V1OccurrenceAddress, ...]
+
+
+class V1CuratorProjection(_V1Model):
+    domain: Literal["artisan.curator-projection"] = "artisan.curator-projection"
+    occurrences: tuple[V1CuratorContentOccurrence, ...]
+    outputs: tuple[V1RoleOccurrences, ...]
+    queries: tuple[V1CuratorQueryMembership, ...] = ()
+    references: tuple[V1FrozenReferences, ...] = ()
+    lineage: tuple[V1OccurrenceRelation, ...] = ()
+
+
+class V1CuratorInputMember(_V1Model):
+    artifact_id: _ArtifactId
+    artifact_type: str = Field(min_length=1, strict=True)
+    producers: tuple[V1AcceptedProducer, ...] = ()
+
+
+class V1CuratorInputRole(_V1Model):
+    role: str = Field(min_length=1, strict=True)
+    members: tuple[V1CuratorInputMember, ...]
+
+
+class V1InspectedCurator(_V1Model):
+    step_run_id: _Digest32
+    execution_run_id: _Digest32
+    plan_digest: _Digest32
+    admission_digest: _Digest32
+    operation_name: str = Field(min_length=1, strict=True)
+    operation_version: str = Field(min_length=1, strict=True)
+    definition: dict[str, Any] | None
+    software_digest: _Digest64 | None
+    inputs: tuple[V1CuratorInputRole, ...]
+    associations: tuple[dict[str, Any], ...]
+    view: dict[str, Any]
+    projection: V1CuratorProjection
+    success: bool = Field(strict=True)
+    replay_of_execution_run_id: _Digest32 | None = None
+    omitted_fields: tuple[Literal["step_record"], ...] = ("step_record",)
+
+
 class V1InspectedRegistration(_V1Model):
     step_run_id: _Digest32
     step_number: int = Field(ge=0, strict=True)
@@ -306,8 +380,15 @@ class V1InspectedWholeReuse(_V1Model):
     cache_policy: CachePolicy
 
 
+class V1InspectedCuratorSelection(_V1Model):
+    kind: Literal["curator"] = "curator"
+    source_step_run_id: _Digest32
+    source_plan_digest: _Digest32
+    execution_run_id: _Digest32
+
+
 type V1InspectedSelection = Annotated[
-    V1InspectedCurrentUnits | V1InspectedWholeReuse,
+    V1InspectedCurrentUnits | V1InspectedWholeReuse | V1InspectedCuratorSelection,
     Field(discriminator="kind"),
 ]
 
@@ -362,8 +443,10 @@ class V1RetainedInspectionManifest(_V1Model):
     schema_version: Literal[1] = 1
     purpose: Literal["sanitized_inspection"] = "sanitized_inspection"
     sources: tuple[V1InspectedResult, ...]
+    curator_sources: tuple[V1InspectedCurator, ...] = ()
     registration_sources: tuple[V1InspectedRegistration, ...]
     artifact_index: V1TableFile
+    curator_artifact_edges: V1TableFile | None = None
     runs: V1InspectedRuns | None = None
     tables: tuple[V1TableFile, ...]
     carriers: tuple[V1Carrier, ...]
@@ -382,6 +465,12 @@ class V1RetainedInspectionManifest(_V1Model):
     def _validate_digest(self) -> V1RetainedInspectionManifest:
         if self.artifact_index.table_path != TablePath.ARTIFACT_INDEX.value:
             msg = "Inspection index has another logical schema"
+            raise ValueError(msg)
+        if (
+            self.curator_artifact_edges is not None
+            and self.curator_artifact_edges.table_path != "provenance/artifact_edges"
+        ):
+            msg = "Inspection curator edges have another logical schema"
             raise ValueError(msg)
         if {binding.carrier_digest for binding in self.external_bindings} != {
             carrier.digest for carrier in self.carriers
@@ -414,6 +503,8 @@ def load_v1_manifest(directory: Path, encoded: bytes) -> V1RetainedInspectionMan
         *(item.filename for item in manifest.tables),
         *(item.relative_path for item in manifest.carriers),
     }
+    if manifest.curator_artifact_edges is not None:
+        expected.add(manifest.curator_artifact_edges.filename)
     if manifest.runs is not None:
         expected.add(manifest.runs.lifecycle.filename)
     actual = {
@@ -444,19 +535,56 @@ def read_v1_parquet(
     return frame
 
 
+def read_v1_steps(directory: Path, item: V1TableFile) -> pl.DataFrame:
+    """Read and verify a v1 run-lifecycle Parquet file (with or without store_sequence)."""
+    path = directory / item.filename
+    with path.open("rb") as stream:
+        digest, size = compute_stream_digest(stream)
+    if (digest, size) != (item.digest, item.size_bytes):
+        msg = f"Inspection table {item.filename!r} bytes changed"
+        raise StoreIntegrityError(msg)
+    frame = pl.read_parquet(path)
+    schema = dict(frame.schema)
+    if frame.height != item.row_count or schema not in (
+        V1_STEPS_SCHEMA,
+        V1_STEPS_SCHEMA_LEGACY,
+    ):
+        msg = f"Inspection table {item.filename!r} differs from expected schema or rows"
+        raise StoreIntegrityError(msg)
+    if "store_sequence" not in schema:
+        frame = frame.with_columns(
+            pl.lit(None, dtype=pl.Int64).alias("store_sequence")
+        ).select(list(V1_STEPS_SCHEMA))
+    return frame
+
+
 def validate_v1_artifact_index(
     manifest: V1RetainedInspectionManifest, index: pl.DataFrame
 ) -> None:
     """Verify v1 index membership against declared sources and registrations."""
-    expected = {
-        (item.artifact_id, item.artifact_type)
-        for source in manifest.sources
-        for item in source.projection.occurrences
-    } | {
-        (artifact_id, "file_ref")
-        for source in manifest.registration_sources
-        for artifact_id in source.input_artifact_ids
-    }
+    expected = (
+        {
+            (item.artifact_id, item.artifact_type)
+            for source in manifest.sources
+            for item in source.projection.occurrences
+        }
+        | {
+            (item.occurrence.artifact_id, item.occurrence.artifact_type)
+            for source in manifest.curator_sources
+            for item in source.projection.occurrences
+        }
+        | {
+            (member.artifact_id, member.artifact_type)
+            for source in manifest.curator_sources
+            for role in source.inputs
+            for member in role.members
+        }
+        | {
+            (artifact_id, "file_ref")
+            for source in manifest.registration_sources
+            for artifact_id in source.input_artifact_ids
+        }
+    )
     if (
         index.height != len(expected)
         or index["artifact_id"].n_unique() != len(expected)
@@ -565,7 +693,10 @@ def _validate_v1_terminals(runs: V1InspectedRuns, attempts: list[StepState]) -> 
 
 
 def v1_artifact_edges(
-    manifest: V1RetainedInspectionManifest, *, direct: bool
+    manifest: V1RetainedInspectionManifest,
+    *,
+    direct: bool,
+    directory: Path | None = None,
 ) -> pl.DataFrame:
     """Compute content-ID artifact edges from frozen v1 source projections."""
     rows: list[dict[str, Any]] = []
@@ -592,9 +723,25 @@ def v1_artifact_edges(
                     "step_boundary": src.address in boundary,
                 }
             )
-    return pl.DataFrame(rows, schema=V1_ARTIFACT_EDGES_SCHEMA).unique(
-        maintain_order=True
+    scientific = pl.DataFrame(rows, schema=V1_ARTIFACT_EDGES_SCHEMA)
+    if manifest.curator_artifact_edges is None:
+        return scientific.unique(maintain_order=True)
+    if directory is None:
+        msg = "Publication directory is required to read v1 curator artifact edges"
+        raise ValueError(msg)
+    curator_raw = read_v1_parquet(
+        directory, manifest.curator_artifact_edges, V1_CURATOR_ARTIFACT_EDGES_SCHEMA
     )
+    replay_ids = [
+        source.execution_run_id
+        for source in manifest.curator_sources
+        if source.replay_of_execution_run_id is not None
+    ]
+    curator = curator_raw.filter(
+        ~pl.col("execution_run_id").is_in(replay_ids)
+        & (pl.col("source_artifact_id") != pl.col("target_artifact_id"))
+    ).select(list(V1_ARTIFACT_EDGES_SCHEMA))
+    return pl.concat([scientific, curator]).unique(maintain_order=True)
 
 
 def v1_execution_edges(manifest: V1RetainedInspectionManifest) -> pl.DataFrame:
@@ -619,6 +766,33 @@ def v1_execution_edges(manifest: V1RetainedInspectionManifest) -> pl.DataFrame:
                 for group in groups
                 for address in group.occurrences
             )
+    for curator in manifest.curator_sources:
+        if curator.replay_of_execution_run_id is not None:
+            continue
+        rows.extend(
+            {
+                "execution_run_id": curator.execution_run_id,
+                "direction": "input",
+                "role": group.role,
+                "artifact_id": member.artifact_id,
+            }
+            for group in curator.inputs
+            for member in group.members
+        )
+        curator_ids = {
+            item.occurrence.address: item.occurrence.artifact_id
+            for item in curator.projection.occurrences
+        }
+        rows.extend(
+            {
+                "execution_run_id": curator.execution_run_id,
+                "direction": "output",
+                "role": group.role,
+                "artifact_id": curator_ids[address],
+            }
+            for group in curator.projection.outputs
+            for address in group.occurrences
+        )
     return pl.DataFrame(rows, schema=V1_EXECUTION_EDGES_SCHEMA).unique(
         maintain_order=True
     )
@@ -635,6 +809,21 @@ def v1_role_exports(
     selected = steps[state.step_run_id].selection
     if isinstance(selected, V1InspectedWholeReuse):
         selected = steps[selected.source_step_run_id].selection
+    if isinstance(selected, V1InspectedCuratorSelection):
+        curator = next(
+            item
+            for item in manifest.curator_sources
+            if item.execution_run_id == selected.execution_run_id
+        )
+        curator_inventory = {
+            item.occurrence.address: item.occurrence
+            for item in curator.projection.occurrences
+        }
+        return tuple(
+            (group.role, curator_inventory[address])
+            for group in curator.projection.outputs
+            for address in group.occurrences
+        )
     assert isinstance(selected, V1InspectedCurrentUnits)
     sources = {item.delivery.delivery_id: item for item in manifest.sources}
     exported: list[tuple[str, V1ProjectedOccurrence]] = []

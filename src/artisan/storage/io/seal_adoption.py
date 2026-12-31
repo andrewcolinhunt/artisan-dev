@@ -182,7 +182,7 @@ def adopt_step_staged_units(
         if marker.status == "completed":
             normalized_root = normalize_local_staging_root(staging_root, committer.fs)
             candidate_input = Path(
-                admission_directory(normalized_root / "admissions", marker.attempt)
+                admission_directory(normalized_root / "_inputs", marker.attempt)
             )
             completed_batch.append(
                 StagedUnitCommit(

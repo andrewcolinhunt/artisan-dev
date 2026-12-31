@@ -1367,3 +1367,59 @@ def test_lineage_pairing_empty_role_and_three_non_shared_roles(
             step_run_id="4" * 32,
             reader=reader,
         )
+
+
+def test_prepare_stored_inputs_reuses_explicit_input_for_associated_artifact() -> None:
+    from artisan.orchestration.engine.pipeline_inputs import StoredInput
+    from artisan.orchestration.engine.retained_inputs import prepare_stored_inputs
+    from artisan.schemas.provenance.occurrence import ReferenceContext
+    from artisan.storage.core.retained_reader import AssociationQuery
+
+    primary = _csv(1, "primary.csv")
+    associated_metric = MetricArtifact.draft({"score": 1}, "score.json").finalize()
+    extra_metric = MetricArtifact.draft({"score": 2}, "extra.json").finalize()
+    recipe = _recipe("source", "context", associated=("metric",))
+    primary_input = StoredInput(primary.artifact_id, "csv")
+    assoc_input = StoredInput(associated_metric.artifact_id, "metric")
+
+    unit = prepare_stored_inputs(
+        {"source": [primary_input], "context": [assoc_input]},
+        recipe,
+        {
+            AssociationQuery(primary.artifact_id, "metric"): (
+                associated_metric.artifact_id,
+                extra_metric.artifact_id,
+            ),
+            AssociationQuery(associated_metric.artifact_id, "metric"): (),
+        },
+        step_run_id="9" * 32,
+    )
+
+    source_addr = unit.boundary.input_roles()["source"][0]
+    context_addr = unit.boundary.input_roles()["context"][0]
+    assoc_entries = unit.boundary.frozen_context.associations
+    source_assoc = next(a for a in assoc_entries if a.primary == source_addr)
+    assert source_assoc.members[0] == context_addr
+    assert source_assoc.members[1].invocation_id.endswith("/context")
+
+    # Associated artifact already present in inputs must appear only once in occurrences.
+    assoc_addrs = [
+        item.address
+        for item in unit.boundary.occurrences
+        if item.artifact_id == associated_metric.artifact_id
+    ]
+    assert assoc_addrs == [context_addr]
+
+    artifacts = {
+        item.address: (
+            primary
+            if item.artifact_id == primary.artifact_id
+            else associated_metric
+            if item.artifact_id == associated_metric.artifact_id
+            else extra_metric
+        )
+        for item in unit.boundary.occurrences
+    }
+    resolved = ReferenceContext(artifacts).referent(associated_metric.artifact_id)
+    assert resolved is not None
+    assert resolved.address == context_addr

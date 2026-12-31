@@ -259,3 +259,16 @@ def test_closed_manager_rejects_new_work_without_new_pending_attempt(
         pipeline.config.pipeline_run_id
     )
     assert runner.resolutions == 0
+
+
+def test_pipeline_run_accepts_string_failure_policy(
+    tmp_path: Path,
+) -> None:
+    pipeline, _ = _pipeline(tmp_path)
+    with pipeline:
+        result = pipeline.run(
+            Transform,
+            inputs={"structure": [structure(0)]},
+            failure_policy="continue",
+        )
+        assert result.status == StepStatus.SUCCEEDED

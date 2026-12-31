@@ -201,3 +201,36 @@ def test_recovery_requires_an_existing_explicit_run(
             committer,
             pipeline_run_id=run,
         )
+
+
+def test_recover_cleans_only_selected_run_retained_staging(
+    committer: RetainedCommitter,
+    tmp_path: Path,
+) -> None:
+    from artisan.schemas.execution.assignment import AssignmentIdentity
+
+    _, prepared, receipts = _scientific_step(committer, tmp_path, count=1)
+    commit_receipt(committer, receipts[0], preserve_staging=True)
+    # Publish terminal state while staging is preserved.
+    _recover(committer, preserve_staging=True)
+
+    staging_root = Path(f"{committer.delta_root}/staging")
+    done_path = Path(receipts[0].done_uri)
+    assert done_path.is_file()
+
+    # Also simulate retained transient _inputs for this step and an unrelated run.
+    own_assignment = AssignmentIdentity(
+        step_run_id=prepared.step_run_id, unit_index=0
+    ).assignment_id
+    own_input_file = staging_root / "_inputs" / own_assignment / "0" / "admission.json"
+    own_input_file.parent.mkdir(parents=True, exist_ok=True)
+    own_input_file.write_text("{}")
+
+    other_file = staging_root / "other-run" / ("f" * 32) / "unit_0" / "done.json"
+    other_file.parent.mkdir(parents=True, exist_ok=True)
+    other_file.write_text("{}")
+
+    _recover(committer, preserve_staging=False)
+    assert not done_path.exists()
+    assert not own_input_file.exists()
+    assert other_file.is_file()

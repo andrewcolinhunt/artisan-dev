@@ -149,25 +149,30 @@ def prepare_stored_inputs(
         for role, values in inputs.items()
         for address, value in zip(slots[role], values, strict=True)
     ]
-    context = {
-        artifact_id: OccurrenceAddress(
-            invocation_id=f"{assignment.assignment_id}/context",
-            role="captured",
-            index=index,
-        )
-        for index, artifact_id in enumerate(
-            dict.fromkeys(member for found in associated.values() for member in found)
-        )
-    }
+    representatives: dict[str, OccurrenceAddress] = {}
+    for address, value in entries:
+        representatives.setdefault(value.artifact_id, address)
     types = {
         member: query.artifact_type
         for query, found in associated.items()
         for member in found
     }
-    entries.extend(
-        (address, StoredInput(artifact_id, types[artifact_id]))
-        for artifact_id, address in context.items()
-    )
+    context: dict[str, OccurrenceAddress] = {}
+    context_index = 0
+    for artifact_id in dict.fromkeys(
+        member for found in associated.values() for member in found
+    ):
+        if artifact_id in representatives:
+            context[artifact_id] = representatives[artifact_id]
+        else:
+            address = OccurrenceAddress(
+                invocation_id=f"{assignment.assignment_id}/context",
+                role="captured",
+                index=context_index,
+            )
+            context_index += 1
+            context[artifact_id] = address
+            entries.append((address, StoredInput(artifact_id, types[artifact_id])))
     kinds = {spec.role: spec.with_associated for spec in recipe.inputs}
     return UnitInputs(
         assignment,

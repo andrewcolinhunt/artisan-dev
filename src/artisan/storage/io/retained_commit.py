@@ -645,6 +645,7 @@ class RetainedCommitter:
                     _prune_empty_ancestors(unit_dir.parent, levels=2)
                     if item.input_dir is not None and item.input_dir.exists():
                         shutil.rmtree(item.input_dir, ignore_errors=True)
+                        _prune_empty_ancestors(item.input_dir.parent, levels=2)
             self._notify("phase5_cleanup", None)
             return written
 
@@ -827,6 +828,7 @@ class RetainedCommitter:
                 for item in units:
                     if item.input_dir is not None and item.input_dir.exists():
                         shutil.rmtree(item.input_dir, ignore_errors=True)
+                        _prune_empty_ancestors(item.input_dir.parent, levels=2)
             return written
 
     def _persist_failed_unit_inputs(self, units: Sequence[FailedUnitCommit]) -> None:

@@ -1328,8 +1328,8 @@ def _start_record(
                 **defaults.options(),
                 "application_modules": application_modules,
                 "dynamic_output_roles": runtime_defined_outputs(definition),
-                "cache_policy": request.cache_policy.value,
-                "failure_policy": request.failure_policy.value,
+                "cache_policy": CachePolicy(request.cache_policy).value,
+                "failure_policy": FailurePolicy(request.failure_policy).value,
                 "resources": recorder.sanitize_json(request.resources),
                 "execution": recorder.sanitize_json(request.batch_strategy),
             }

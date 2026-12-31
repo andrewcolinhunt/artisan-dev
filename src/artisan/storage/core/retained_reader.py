@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import cast
@@ -314,6 +314,19 @@ class RetainedReader:
         return _associated_many_in_view(queries, view)
 
 
+_LAZY_CACHE_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _artifact_approx_bytes(artifact: Artifact) -> int:
+    size = getattr(artifact, "size_bytes", None)
+    if isinstance(size, int) and size > 0:
+        return size
+    content = getattr(artifact, "content", None)
+    if isinstance(content, (bytes, bytearray)):
+        return len(content)
+    return 4096
+
+
 def _lazy_stored_artifacts(
     projection: BoundaryProjection,
     committer: RetainedCommitter,
@@ -323,9 +336,16 @@ def _lazy_stored_artifacts(
         item.address: (item.artifact_id, item.artifact_type)
         for item in projection.occurrences
     }
+    cache: OrderedDict[str, tuple[Artifact, int]] = OrderedDict()
+    cached_bytes = 0
 
     def read_one(address: OccurrenceAddress) -> Artifact:
+        nonlocal cached_bytes
         artifact_id, artifact_type = identities[address]
+        hit = cache.get(artifact_id)
+        if hit is not None:
+            cache.move_to_end(artifact_id)
+            return hit[0]
         loaded = read_stored_content({artifact_id: artifact_type}, committer, view=view)
         if artifact_id not in loaded:
             if artifact_type not in ArtifactTypeDef.get_all():
@@ -333,7 +353,15 @@ def _lazy_stored_artifacts(
                 raise StoreIntegrityError(msg)
             msg = f"Stored content for artifact {artifact_id} is missing"
             raise StoreIntegrityError(msg)
-        return loaded[artifact_id]
+        artifact = loaded[artifact_id]
+        size = _artifact_approx_bytes(artifact)
+        if size <= _LAZY_CACHE_MAX_BYTES // 2:
+            while cache and cached_bytes + size > _LAZY_CACHE_MAX_BYTES:
+                _, (_, evicted) = cache.popitem(last=False)
+                cached_bytes -= evicted
+            cache[artifact_id] = (artifact, size)
+            cached_bytes += size
+        return artifact
 
     return OccurrenceArtifacts(identities, read_one)
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from collections import Counter
 
 from artisan.errors import StoreIntegrityError
@@ -10,7 +11,9 @@ from artisan.orchestration.engine.retained_step_results import RetainedStepResul
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.composites.plan import ExecutionRecipe
 from artisan.schemas.enums import FailurePolicy
+from artisan.schemas.execution.assignment import AssignmentIdentity
 from artisan.schemas.orchestration.step_lifecycle import (
+    TERMINAL_STEP_STATUSES,
     CancellationStatus,
     StepStatus,
 )
@@ -20,7 +23,11 @@ from artisan.storage.io.ownership_resolution import (
     is_valid_ownership_resolution,
     read_all_ownership_resolutions,
 )
-from artisan.storage.io.retained_commit import RetainedCommitter
+from artisan.storage.io.retained_commit import (
+    RetainedCommitter,
+    _prune_empty_ancestors,
+)
+from artisan.storage.io.retained_seal import normalize_local_staging_root
 from artisan.storage.io.seal_adoption import (
     adopt_step_staged_units,
     reconstruct_infrastructure_error,
@@ -80,7 +87,52 @@ def recover_pipeline_results(
             finished_running,
             staging_root=staging_root,
         )
-        return _run_attempts(committer, pipeline_run_id)
+        final_states = _run_attempts(committer, pipeline_run_id)
+        if (
+            staging_root is not None
+            and committer.holds_writer_lock
+            and not preserve_staging
+        ):
+            _cleanup_terminal_staging(
+                committer,
+                pipeline_run_id=pipeline_run_id,
+                states=final_states,
+                staging_root=staging_root,
+            )
+        return final_states
+
+
+def _cleanup_terminal_staging(
+    committer: RetainedCommitter,
+    *,
+    pipeline_run_id: str,
+    states: tuple[StepState, ...],
+    staging_root: str,
+) -> None:
+    """Remove retained staging files for closed steps of ``pipeline_run_id`` only."""
+    normalized = normalize_local_staging_root(staging_root, committer.fs)
+    resolutions = read_all_ownership_resolutions(committer.delta_root, committer.fs)
+    inputs_root = normalized / "_inputs"
+    for state in states:
+        if state.status not in TERMINAL_STEP_STATUSES:
+            continue
+        if state.cancellation_status == CancellationStatus.UNKNOWN and not (
+            is_valid_ownership_resolution(resolutions.get(state.step_run_id), state)
+        ):
+            continue
+        step_dir = normalized / pipeline_run_id / state.step_run_id
+        if step_dir.exists() and not step_dir.is_symlink():
+            shutil.rmtree(step_dir, ignore_errors=True)
+            _prune_empty_ancestors(step_dir.parent, levels=1)
+        total = summarize_step_units(committer, state).total_units
+        for unit_index in range(total):
+            assignment_id = AssignmentIdentity(
+                step_run_id=state.step_run_id, unit_index=unit_index
+            ).assignment_id
+            input_dir = inputs_root / assignment_id
+            if input_dir.exists() and not input_dir.is_symlink():
+                shutil.rmtree(input_dir, ignore_errors=True)
+    _prune_empty_ancestors(inputs_root, levels=1)
 
 
 def _adopt_and_publish_running_step(
