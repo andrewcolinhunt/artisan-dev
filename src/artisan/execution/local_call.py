@@ -16,6 +16,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from artisan.execution.environments.observed_worker import (
+    apply_observed_worker_config,
+    write_observed_worker_config,
+)
 from artisan.execution.local_profile import LocalWorkerProfile
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.worker_ownership import OwnershipState, WorkerOwner
@@ -266,17 +270,19 @@ class LocalCallHandle[ResultT](ABC):
         environment = self._profile.environment(
             directory / "launcher", self._runtime_env
         )
-        command = environment.wrap_command(
-            [
-                "python",
-                "-I",
-                "-m",
-                "artisan.execution.local_call",
-                str(directory / "header.json"),
-                str(directory / "payload.bin"),
-                str(directory / "result.json"),
-            ]
-        )
+        observed_config = write_observed_worker_config(directory, self._profile.worker)
+        raw_command = [
+            "python",
+            "-I",
+            "-m",
+            "artisan.execution.local_call",
+            str(directory / "header.json"),
+            str(directory / "payload.bin"),
+            str(directory / "result.json"),
+        ]
+        if observed_config is not None:
+            raw_command.extend(["--observed-config", str(observed_config)])
+        command = environment.wrap_command(raw_command)
         self._check_cancelled()
         assert isinstance(self._owner, CommandScope)
         process = ManagedProcess(
@@ -427,8 +433,12 @@ def main() -> None:
     parser.add_argument("header", type=Path)
     parser.add_argument("payload", type=Path)
     parser.add_argument("result", type=Path)
+    parser.add_argument("--observed-config", type=Path, default=None)
     args = parser.parse_args()
-    encoded = execute_call_directory(args.header.parent)
+    allow_unpackaged = apply_observed_worker_config(args.observed_config)
+    encoded = execute_call_directory(
+        args.header.parent, allow_unpackaged_applications=allow_unpackaged
+    )
     temporary = args.result.with_suffix(".pending")
     _write_private(temporary, encoded)
     temporary.replace(args.result)

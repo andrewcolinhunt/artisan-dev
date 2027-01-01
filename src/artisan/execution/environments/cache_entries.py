@@ -22,6 +22,8 @@ from pathlib import Path
 DEPENDENCY_ENTRIES = "deps"
 TARGET_ENTRIES = "targets"
 SIF_ENTRIES = "sif-images"
+WHEEL_ENTRIES = "wheels"
+PACKAGE_STAT_ENTRIES = "package-stat"
 TRASH = "trash"
 
 _USED_FORMAT = "{:010d}\n"

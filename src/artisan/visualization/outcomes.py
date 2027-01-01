@@ -648,6 +648,13 @@ def _reference(
     }
 
 
+def _traverse_value(values: dict[str, Any], path: list[str]) -> Any:
+    value: Any = values
+    for key in path:
+        value = value[key]
+    return value
+
+
 def _observations_from_rows(
     rows: pl.DataFrame,
     origins: dict[str, int | None],
@@ -663,6 +670,8 @@ def _observations_from_rows(
         msg = "Accepted metric rows are missing or duplicated"
         raise ArtifactIntegrityError(msg)
     observations = []
+    valid_counts: dict[tuple[str, ...], int] = {}
+    non_numeric_types: dict[tuple[str, ...], set[MetricValueType]] = {}
     for row in rows.sort("artifact_id").iter_rows(named=True):
         artifact = _hydrate_metric(row, origins[row["artifact_id"]])
         assert artifact.content is not None
@@ -671,18 +680,51 @@ def _observations_from_rows(
             if projection.metric_paths
             else (None, None)
         )
+        measurements: list[MetricMeasurement] = []
+        for path in projection.metric_paths:
+            measurement = _measurement(values, path, reason)
+            measurements.append(measurement)
+            path_key = tuple(path)
+            if measurement.status == "valid":
+                valid_counts[path_key] = valid_counts.get(path_key, 0) + 1
+            elif (
+                measurement.reason in {"non_numeric_value", "non_scalar_value"}
+                and values is not None
+            ):
+                observed_type = _json_value_type(_traverse_value(values, path))
+                non_numeric_types.setdefault(path_key, set()).add(observed_type)
         observations.append(
             MetricObservation(
                 **_reference(artifact, selection),
-                measurements=[
-                    _measurement(values, path, reason)
-                    for path in projection.metric_paths
-                ],
+                measurements=measurements,
                 metadata={
                     key: _selected_metadata(artifact.metadata, key)
                     for key in projection.metadata_keys
                 },
             )
+        )
+    invalid_paths = [
+        (path, sorted(non_numeric_types[tuple(path)]))
+        for path in projection.metric_paths
+        if valid_counts.get(tuple(path), 0) == 0 and non_numeric_types.get(tuple(path))
+    ]
+    if invalid_paths:
+        details = ", ".join(
+            f"{'.'.join(path)!r} (observed types: {', '.join(types)})"
+            for path, types in invalid_paths
+        )
+        msg = (
+            "Non-numeric metric path(s) cannot be read by "
+            f"read_metric_observations(): {details}."
+        )
+        raise OutcomeSelectionError(
+            msg,
+            field="metric_paths",
+            hint=(
+                "read_metric_observations() only evaluates numeric (int/float) "
+                "metric paths. Use inspect_metrics() to read non-numeric metric "
+                "JSON fields, or pass artifact metadata keys via metadata_keys=[...]."
+            ),
         )
     return observations
 

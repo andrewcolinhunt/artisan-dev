@@ -184,8 +184,8 @@ Call `finalize()` when you have finished submitting steps, including when every
 step used `run()`. It releases the pipeline's executor and runner resources, and
 lets [another process write to the store](configuring-execution.md#a-store-that-another-process-is-writing).
 `overall_success` is true when the run has at least one step and every current
-step succeeded or was skipped. When skipped work matters, check `status` and
-`skip_reason` in each entry of `summary["steps"]`.
+step succeeded or was skipped. When skipped work matters, check `step_name`,
+`status`, and `skip_reason` in each entry of `summary["steps"]`.
 
 ---
 
@@ -195,8 +195,10 @@ step succeeded or was skipped. When skipped work matters, check `status` and
 
 `run()` waits and returns a `StepResult`. `submit()` freezes the call, records a
 pending step, and returns a `StepFuture`. Both wire downstream with `.output("role")`.
-Use `submit()` to keep the caller available, then call `.result()` for the result
-or `finalize()` to wait for all work and clean up. Operations and composites use
+Use `submit()` to keep the caller available, then call `.done()` to check
+completion, `.result()` for the result, `pipeline.artifact_ids(...)` to fetch
+accepted artifact IDs without hydrating payloads, or `finalize()` to wait for
+all work and clean up. Operations and composites use
 these same methods. A curator with output roles discovered during execution
 requires `future.result().output(role)` for those roles.
 
@@ -329,8 +331,13 @@ are misplaced" when recorded ancestry shows that items of different pairs belong
 together. Usually two merges list their streams in a different order, or a `Filter`
 removed different items from each input. The error names one item, its partner, and the closer match.
 
-- If one input descends from the other, pass `group_by=GroupByStrategy.LINEAGE`.
-  The error suggests this only if it gives every item exactly one partner.
+- If one input descends from the other, pass
+  `group_by=GroupByStrategy.ANCESTOR_DESCENDANT`. The error suggests this only
+  if it gives every item exactly one partner.
+- If parallel branches descend from shared ancestors, pass
+  `group_by=GroupByStrategy.COMMON_ANCESTOR`. The error suggests this when it
+  pairs every item once, or notes how many tuples it would keep when items were
+  dropped.
 - If related items have the same file name, pass `group_by=GroupByStrategy.NAME`.
 - Otherwise, pair the inputs before the step that filters or merges them, rerun
   failed units, or run one operation on the other's output.

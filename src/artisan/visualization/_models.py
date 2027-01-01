@@ -8,6 +8,12 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from artisan.schemas.execution.command_record import CommandRecording
+from artisan.schemas.execution.delivery_diagnostics import (
+    CallbackDiagnostic,
+    DiagnosticOutcome,
+    ExecutionResourcesObservation,
+)
+from artisan.schemas.execution.gpu import ObservedGPUHost
 
 
 class _StrictModel(BaseModel):
@@ -97,3 +103,44 @@ def _command_coverage(
         if any(status != "unavailable" for status in statuses)
         else "unavailable"
     )
+
+
+class InvocationInspection(_StrictModel):
+    """Per-invocation metadata, recorded commands, and captured tool output."""
+
+    invocation_id: str = Field(min_length=1, strict=True)
+    call_path: tuple[str, ...]
+    operation_name: str = Field(min_length=1, strict=True)
+    operation_version: str = Field(min_length=1, strict=True)
+    succeeded: bool = Field(strict=True)
+    duration_seconds: float
+    phase: str | None
+    error: str | None
+    commands: CommandRecording
+    tool_output: str | None
+
+
+class ExecutionInspection(_StrictModel):
+    """Full inspection payload for one committed execution unit."""
+
+    execution_run_id: str = Field(min_length=1, strict=True)
+    pipeline_run_id: str
+    step_number: int
+    step_name: str
+    step_run_id: str
+    unit_index: int
+    operation_name: str
+    operation_class: str
+    status: Literal["succeeded", "failed"]
+    compute_backend: str
+    duration_seconds: float | None
+    error: str | None
+    diagnostics_status: Literal["complete", "partial", "unavailable"]
+    outcome: DiagnosticOutcome | None
+    cleanup: Literal["closed", "unknown"] | None
+    timestamp_start: datetime | None
+    gpu_host: ObservedGPUHost | None
+    execution_resources: ExecutionResourcesObservation | None
+    omitted_invocations: int | None
+    invocations: list[InvocationInspection]
+    callbacks: list[CallbackDiagnostic]

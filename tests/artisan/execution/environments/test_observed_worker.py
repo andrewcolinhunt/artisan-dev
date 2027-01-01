@@ -222,3 +222,70 @@ def test_observe_current_worker_reflects_live_environment_changes(
     assert qualified_second.environment["OBSERVED_LIVE_VAR"] == "second"
     assert qualified_first.digest != qualified_second.digest
     assert "secret-two" in qualified_second.sensitive_values
+
+
+def test_capture_observed_sys_path_excludes_pth_editable_roots_and_binds_digest(
+    worker: ObservedWorker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import sysconfig
+
+    from artisan.execution.environments.observed_worker import (
+        capture_observed_sys_path,
+    )
+
+    # Simulate an isolated interpreter whose sys.path contains only stdlib, site-packages,
+    # and a .pth-injected editable root (src/).
+    fake_site = tmp_path / "site-packages"
+    fake_site.mkdir()
+    editable_src = tmp_path / "my_editable" / "src"
+    editable_src.mkdir(parents=True)
+    (fake_site / "_editable.pth").write_text(f"# comment\n{editable_src}\nimport sys\n")
+    fake_stdlib = tmp_path / "stdlib"
+    (fake_stdlib / "lib-dynload").mkdir(parents=True)
+
+    path_map = {
+        "stdlib": str(fake_stdlib),
+        "platstdlib": str(fake_stdlib),
+        "purelib": str(fake_site),
+        "platlib": str(fake_site),
+    }
+    monkeypatch.setattr(sysconfig, "get_path", lambda k: path_map[k])
+    monkeypatch.setattr(
+        sys,
+        "path",
+        [
+            str(fake_stdlib),
+            str(fake_stdlib / "lib-dynload"),
+            str(fake_site),
+            str(editable_src),
+        ],
+    )
+    assert capture_observed_sys_path() == ()
+
+    # Packaged editable run (extra_sys_path == ()) leaves PYTHONPATH untouched.
+    cmd_env_empty = ObservedCommandEnvironment(worker, tmp_path / "scratch-empty")
+    assert "PYTHONPATH" not in cmd_env_empty.prepare_env()
+
+    # Adding a user directory captures it in order and changes ObservedWorker.digest.
+    proto_dir = tmp_path / "proto_ops"
+    proto_dir.mkdir()
+    monkeypatch.setattr(sys, "path", [str(proto_dir), *sys.path])
+    captured = capture_observed_sys_path()
+    assert captured == (proto_dir.resolve(),)
+
+    with_extra = replace(worker, extra_sys_path=captured)
+    assert with_extra.digest != worker.digest
+
+    # ObservedCommandEnvironment merges extra_sys_path onto PYTHONPATH without duplicates.
+    with_existing = replace(
+        with_extra,
+        environment={
+            **worker.environment,
+            "PYTHONPATH": f"/existing{os.pathsep}{proto_dir.resolve()}",
+        },
+    )
+    merged_pp = ObservedCommandEnvironment(
+        with_existing, tmp_path / "scratch-pp"
+    ).prepare_env()["PYTHONPATH"]
+    assert merged_pp.split(os.pathsep) == ["/existing", str(proto_dir.resolve())]

@@ -1,6 +1,6 @@
-"""Integration tests for LINEAGE grouping and with_associated.
+"""Integration tests for ANCESTOR_DESCENDANT, COMMON_ANCESTOR, and with_associated.
 
-Defines custom operations for LINEAGE grouping and with_associated specs,
+Defines custom operations for ancestry grouping and with_associated specs,
 then tests each pattern end-to-end.
 """
 
@@ -16,12 +16,15 @@ import pytest
 
 pytestmark = pytest.mark.integration
 
+from artisan.composites import CompositeContext, CompositeDefinition
 from artisan.operations.base.operation_definition import OperationDefinition
+from artisan.operations.curator import Filter
 from artisan.operations.examples import DataGenerator, DataTransformer, MetricCalculator
 from artisan.schemas import ArtifactResult
 from artisan.schemas.enums import GroupByStrategy
 from artisan.schemas.execution.batch_strategy import BatchStrategy
 from artisan.schemas.operation_config.runner_resources import RunnerResources
+from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.specs.input_models import (
     ExecuteInput,
     PostprocessInput,
@@ -42,7 +45,7 @@ from .conftest import (
 
 
 class DualInputLineage(OperationDefinition):
-    """Dual-input operation using LINEAGE grouping."""
+    """Dual-input operation using ANCESTOR_DESCENDANT grouping."""
 
     name = "dual_input_lineage"
     description = "Copy primary CSV inputs (lineage matching)"
@@ -64,7 +67,7 @@ class DualInputLineage(OperationDefinition):
             derives_from={"inputs": ["primary", "secondary"]},
         ),
     }
-    group_by: GroupByStrategy | None = GroupByStrategy.LINEAGE
+    group_by: GroupByStrategy | None = GroupByStrategy.ANCESTOR_DESCENDANT
 
     runner_resources: RunnerResources = RunnerResources(time_limit="00:10:00")
     batch_strategy: BatchStrategy = BatchStrategy(job_name="dual_input_lineage")
@@ -181,7 +184,7 @@ class AssociatedMetricConsumer(OperationDefinition):
 
 
 def test_lineage_grouping(pipeline_env: dict[str, str]):
-    """LINEAGE grouping: match by shared ancestry."""
+    """ANCESTOR_DESCENDANT grouping: match by directed ancestry."""
     delta_root = pipeline_env["delta_root"]
 
     pipeline = create_native_pipeline(
@@ -323,7 +326,7 @@ class DualInputDataLineage(OperationDefinition):
 def test_lineage_grouping_sibling_collision_deterministic(
     pipeline_env: dict[str, str],
 ):
-    """LINEAGE pairs each grandchild with its direct-parent sibling.
+    """ANCESTOR_DESCENDANT pairs each grandchild with its direct-parent sibling.
 
     Pipeline shape (the bug case the directional matcher fixes):
 
@@ -333,8 +336,8 @@ def test_lineage_grouping_sibling_collision_deterministic(
         Step 2: DataTransformer(variants=3)
                   on [S_1, S_2, S_3]              → 9 grandchildren G_i_j
                                                      (each ← its S_i)
-        Step 3: DualInputCrossProduct with
-                  group_by=LINEAGE,
+        Step 3: DualInputDataLineage with
+                  group_by=ANCESTOR_DESCENDANT,
                   primary=siblings,
                   secondary=grandchildren        → 9 pairs
 
@@ -386,7 +389,7 @@ def test_lineage_grouping_sibling_collision_deterministic(
             "primary": step1.output("dataset"),
             "secondary": step2.output("dataset"),
         },
-        group_by=GroupByStrategy.LINEAGE,
+        group_by=GroupByStrategy.ANCESTOR_DESCENDANT,
     )
 
     result = pipeline.finalize()
@@ -790,3 +793,385 @@ def test_name_grouping_creates_co_input_edges(pipeline_env: dict[str, str]):
     assert len(pair_execution_ids) == 2, (
         f"Each pair must have its own execution, got {pair_execution_ids}"
     )
+
+
+class TripleInputDiamond(OperationDefinition):
+    """Three-input CSV operation for testing k=3 COMMON_ANCESTOR diamonds."""
+
+    name = "triple_input_diamond"
+    description = "Combine three CSV inputs from parallel branches"
+
+    class InputRole(StrEnum):
+        branch_a = "branch_a"
+        branch_b = "branch_b"
+        branch_c = "branch_c"
+
+    class OutputRole(StrEnum):
+        result = "result"
+
+    inputs: ClassVar[dict[str, InputSpec]] = {
+        InputRole.branch_a: InputSpec(artifact_type="csv"),
+        InputRole.branch_b: InputSpec(artifact_type="csv"),
+        InputRole.branch_c: InputSpec(artifact_type="csv"),
+    }
+    outputs: ClassVar[dict[str, OutputSpec]] = {
+        OutputRole.result: OutputSpec(
+            artifact_type="csv",
+            derives_from={"inputs": ["branch_a", "branch_b", "branch_c"]},
+        ),
+    }
+    group_by: GroupByStrategy | None = GroupByStrategy.COMMON_ANCESTOR
+    runner_resources: RunnerResources = RunnerResources(time_limit="00:10:00")
+    batch_strategy: BatchStrategy = BatchStrategy(job_name="triple_input_diamond")
+
+    def preprocess(self, inputs: PreprocessInput) -> dict[str, Any]:
+        return prepare_paired_files(inputs)
+
+    def execute_function(self, inputs: ExecuteInput) -> dict[str, Any]:
+        out_dir = inputs.execute_dir
+        os.makedirs(out_dir, exist_ok=True)
+        paths = []
+        for role in ("branch_a", "branch_b", "branch_c"):
+            val = inputs.inputs.get(role, [])
+            if isinstance(val, (str, Path)):
+                val = [val]
+            paths.append(Path(val[0]))
+        out_path = (
+            Path(out_dir) / f"{paths[0].stem}__{paths[1].stem}__{paths[2].stem}.csv"
+        )
+        out_path.write_bytes(b"\n---\n".join(p.read_bytes() for p in paths))
+        return {
+            "records": [
+                {"path": str(out_path), "sources": inputs.inputs["source_ids"][0]}
+            ]
+        }
+
+    def postprocess(self, inputs: PostprocessInput) -> ArtifactResult:
+        return declared_file_result(inputs)
+
+
+class DiamondPairComposite(CompositeDefinition):
+    """Root composite pairing parallel diamond branches via COMMON_ANCESTOR."""
+
+    name = "diamond_pair_composite"
+    group_by: GroupByStrategy | None = GroupByStrategy.COMMON_ANCESTOR
+
+    class InputRole(StrEnum):
+        primary = "primary"
+        secondary = "secondary"
+
+    class OutputRole(StrEnum):
+        result = "result"
+
+    inputs: ClassVar[dict[str, InputSpec]] = {
+        InputRole.primary: InputSpec(artifact_type="csv"),
+        InputRole.secondary: InputSpec(artifact_type="csv"),
+    }
+    outputs: ClassVar[dict[str, OutputSpec]] = {
+        OutputRole.result: OutputSpec(artifact_type="csv"),
+    }
+
+    def compose(self, ctx: CompositeContext) -> None:
+        paired = ctx.call(
+            DualInputDataLineage,
+            inputs={
+                "primary": ctx.input("primary"),
+                "secondary": ctx.input("secondary"),
+            },
+        )
+        ctx.output("result", paired.output("result"))
+
+
+def test_common_ancestor_asymmetric_diamond_with_filters_and_one_to_n(
+    pipeline_env: dict[str, str],
+) -> None:
+    """Asymmetric diamond with independent Filters and 1:N fan-out pairs cleanly."""
+    delta_root = pipeline_env["delta_root"]
+    pipeline = create_native_pipeline(
+        name="test_common_ancestor_diamond",
+        delta_root=delta_root,
+        staging_root=pipeline_env["staging_root"],
+        working_root=pipeline_env["working_root"],
+    )
+
+    # Step 0: 3 source designs
+    designs = pipeline.run(DataGenerator, params={"count": 3, "seed": 42})
+    # Step 1 (Branch A, depth 1): 1 transform per design -> 3 items
+    branch_a = pipeline.run(
+        DataTransformer,
+        inputs={"dataset": designs.output("datasets")},
+        params={"scale_factor": 1.5, "variants": 1, "seed": 100},
+    )
+    # Step 2 (Branch B, depth 2, 1:2 fan-out): transform -> transform(variants=2) -> 6 items
+    branch_b_mid = pipeline.run(
+        DataTransformer,
+        inputs={"dataset": designs.output("datasets")},
+        params={"scale_factor": 2.0, "variants": 1, "seed": 200},
+    )
+    branch_b = pipeline.run(
+        DataTransformer,
+        inputs={"dataset": branch_b_mid.output("dataset")},
+        params={"scale_factor": 0.5, "variants": 2, "seed": 300},
+    )
+    # Score both branches and apply independent Filters dropping different designs
+    pipeline.run(MetricCalculator, inputs={"dataset": branch_a.output("dataset")})
+    pipeline.run(MetricCalculator, inputs={"dataset": branch_b.output("dataset")})
+
+    filtered_a = pipeline.run(
+        Filter,
+        inputs={"passthrough": branch_a.output("dataset")},
+        params={
+            "criteria": [
+                {"metric": "distribution.max", "operator": "ge", "value": -1e9}
+            ]
+        },
+    )
+    filtered_b = pipeline.run(
+        Filter,
+        inputs={"passthrough": branch_b.output("dataset")},
+        params={
+            "criteria": [
+                {"metric": "distribution.max", "operator": "ge", "value": -1e9}
+            ]
+        },
+    )
+
+    # Reconverge via COMMON_ANCESTOR: 3 x (1:2) = 6 pairs
+    joined = pipeline.run(
+        DualInputDataLineage,
+        inputs={
+            "primary": filtered_a.output("passthrough"),
+            "secondary": filtered_b.output("passthrough"),
+        },
+        group_by=GroupByStrategy.COMMON_ANCESTOR,
+    )
+    # Root composite with group_by=COMMON_ANCESTOR also works at the pipeline boundary
+    comp = pipeline.run(
+        DiamondPairComposite,
+        inputs={
+            "primary": filtered_a.output("passthrough"),
+            "secondary": filtered_b.output("passthrough"),
+        },
+    )
+
+    result = pipeline.finalize()
+    assert result["overall_success"]
+    assert count_artifacts_by_step(delta_root, joined.step_number) == 6
+    # Composite runs the same inner op on the same pairs, so content-addressed
+    # artifacts deduplicate to step 8 while step 9 accepts all 6 occurrences.
+    assert count_executions_by_step(delta_root, comp.step_number) == 6
+    joined_outputs = get_execution_outputs(delta_root, joined.step_number, "result")
+    comp_outputs = get_execution_outputs(delta_root, comp.step_number, "result")
+    assert len(joined_outputs) == 6
+    assert set(comp_outputs) == set(joined_outputs)
+
+    # Verify every paired output's primary and secondary share the exact same design ancestor
+    design_ids = set(get_execution_outputs(delta_root, 0, "datasets"))
+    a_ids = set(get_execution_outputs(delta_root, 1, "dataset"))
+    b_ids = set(get_execution_outputs(delta_root, 3, "dataset"))
+
+    a_to_design = {
+        row["target_artifact_id"]: row["source_artifact_id"]
+        for row in load_artifact_edges(delta_root, list(a_ids)).iter_rows(named=True)
+        if row["source_artifact_id"] in design_ids
+    }
+    mid_ids = set(get_execution_outputs(delta_root, 2, "dataset"))
+    mid_to_design = {
+        row["target_artifact_id"]: row["source_artifact_id"]
+        for row in load_artifact_edges(delta_root, list(mid_ids)).iter_rows(named=True)
+        if row["source_artifact_id"] in design_ids
+    }
+    b_to_design = {
+        row["target_artifact_id"]: mid_to_design[row["source_artifact_id"]]
+        for row in load_artifact_edges(delta_root, list(b_ids)).iter_rows(named=True)
+        if row["source_artifact_id"] in mid_to_design
+    }
+    by_out: dict[str, dict[str, str]] = {}
+    for row in load_artifact_edges(delta_root, joined_outputs).iter_rows(named=True):
+        src, tgt = row["source_artifact_id"], row["target_artifact_id"]
+        if src in a_ids:
+            by_out.setdefault(tgt, {})["a"] = src
+        elif src in b_ids:
+            by_out.setdefault(tgt, {})["b"] = src
+    assert len(by_out) == 6
+    for parents in by_out.values():
+        assert a_to_design[parents["a"]] == b_to_design[parents["b"]]
+
+
+def test_common_ancestor_independent_filter_drops_only_pairs_survivors(
+    pipeline_env: dict[str, str],
+) -> None:
+    """Independent Filters dropping different designs under a shared root drop orphans."""
+    from artisan.visualization import inspect_metrics
+
+    delta_root = pipeline_env["delta_root"]
+    pipeline = create_native_pipeline(
+        name="test_common_ancestor_filter_drops",
+        delta_root=delta_root,
+        staging_root=pipeline_env["staging_root"],
+        working_root=pipeline_env["working_root"],
+    )
+
+    # Shared single root -> 3 sibling designs so all branches share a common root
+    root = pipeline.run(DataGenerator, params={"count": 1, "seed": 42})
+    designs = pipeline.run(
+        DataTransformer,
+        inputs={"dataset": root.output("datasets")},
+        params={"scale_factor": 1.0, "noise_amplitude": 0.5, "variants": 3, "seed": 7},
+    )
+    scores = pipeline.run(
+        MetricCalculator, inputs={"dataset": designs.output("dataset")}
+    )
+    metrics_df = inspect_metrics(delta_root, step_number=scores.step_number)
+    medians = sorted(metrics_df["distribution.median"].to_list())
+    assert len(medians) == 3
+    assert medians[0] < medians[1] < medians[2]
+
+    # Filter designs differently for each branch: A drops lowest, B drops highest
+    kept_for_a = pipeline.run(
+        Filter,
+        inputs={"passthrough": designs.output("dataset")},
+        params={
+            "criteria": [
+                {
+                    "metric": "distribution.median",
+                    "operator": "ge",
+                    "value": medians[1],
+                    "step_number": scores.step_number,
+                }
+            ]
+        },
+    )
+    kept_for_b = pipeline.run(
+        Filter,
+        inputs={"passthrough": designs.output("dataset")},
+        params={
+            "criteria": [
+                {
+                    "metric": "distribution.median",
+                    "operator": "le",
+                    "value": medians[1],
+                    "step_number": scores.step_number,
+                }
+            ]
+        },
+    )
+    branch_a = pipeline.run(
+        DataTransformer,
+        inputs={"dataset": kept_for_a.output("passthrough")},
+        params={"scale_factor": 1.5, "variants": 1, "seed": 100},
+    )
+    branch_b = pipeline.run(
+        DataTransformer,
+        inputs={"dataset": kept_for_b.output("passthrough")},
+        params={"scale_factor": 2.0, "variants": 2, "seed": 200},
+    )
+    joined = pipeline.run(
+        DualInputDataLineage,
+        inputs={
+            "primary": branch_a.output("dataset"),
+            "secondary": branch_b.output("dataset"),
+        },
+        group_by=GroupByStrategy.COMMON_ANCESTOR,
+    )
+
+    result = pipeline.finalize()
+    assert result["overall_success"]
+    assert len(get_execution_outputs(delta_root, branch_a.step_number, "dataset")) == 2
+    assert len(get_execution_outputs(delta_root, branch_b.step_number, "dataset")) == 4
+    # Only the middle design survives on both branches -> 1 x 2 = 2 pairs; orphans dropped
+    assert count_artifacts_by_step(delta_root, joined.step_number) == 2
+
+
+def test_common_ancestor_three_way_diamond(pipeline_env: dict[str, str]) -> None:
+    """3-way hierarchical diamond pairs cleanly without spurious N:M blowup."""
+    delta_root = pipeline_env["delta_root"]
+    pipeline = create_native_pipeline(
+        name="test_common_ancestor_three_way",
+        delta_root=delta_root,
+        staging_root=pipeline_env["staging_root"],
+        working_root=pipeline_env["working_root"],
+    )
+
+    designs = pipeline.run(DataGenerator, params={"count": 2, "seed": 42})
+    branch_a = pipeline.run(
+        DataTransformer,
+        inputs={"dataset": designs.output("datasets")},
+        params={"scale_factor": 1.1, "variants": 1, "seed": 10},
+    )
+    seqs = pipeline.run(
+        DataTransformer,
+        inputs={"dataset": designs.output("datasets")},
+        params={"scale_factor": 1.2, "variants": 2, "seed": 20},
+    )
+    branch_b = pipeline.run(
+        DataTransformer,
+        inputs={"dataset": seqs.output("dataset")},
+        params={"scale_factor": 1.3, "variants": 1, "seed": 30},
+    )
+    branch_c = pipeline.run(
+        DataTransformer,
+        inputs={"dataset": seqs.output("dataset")},
+        params={"scale_factor": 1.4, "variants": 1, "seed": 40},
+    )
+    joined = pipeline.run(
+        TripleInputDiamond,
+        inputs={
+            "branch_a": branch_a.output("dataset"),
+            "branch_b": branch_b.output("dataset"),
+            "branch_c": branch_c.output("dataset"),
+        },
+    )
+
+    result = pipeline.finalize()
+    assert result["overall_success"]
+    # 2 designs * 2 seqs = 4 hierarchical triples (not 2 * 2 * 2 = 8 N:M)
+    assert count_artifacts_by_step(delta_root, joined.step_number) == 4
+
+
+def test_common_ancestor_rejects_n_to_m_and_directed_inputs_in_pipeline(
+    pipeline_env: dict[str, str],
+) -> None:
+    """Pipeline steps fail loudly on N:M fan-out and directed ancestry under COMMON_ANCESTOR."""
+    pipeline = create_native_pipeline(
+        name="test_common_ancestor_failures",
+        delta_root=pipeline_env["delta_root"],
+        staging_root=pipeline_env["staging_root"],
+        working_root=pipeline_env["working_root"],
+    )
+
+    designs = pipeline.run(DataGenerator, params={"count": 1, "seed": 42})
+    branch_a = pipeline.run(
+        DataTransformer,
+        inputs={"dataset": designs.output("datasets")},
+        params={"scale_factor": 1.5, "variants": 2, "seed": 100},
+    )
+    branch_b = pipeline.run(
+        DataTransformer,
+        inputs={"dataset": designs.output("datasets")},
+        params={"scale_factor": 2.0, "variants": 2, "seed": 200},
+    )
+
+    nm_step = pipeline.run(
+        DualInputDataLineage,
+        inputs={
+            "primary": branch_a.output("dataset"),
+            "secondary": branch_b.output("dataset"),
+        },
+        group_by=GroupByStrategy.COMMON_ANCESTOR,
+    )
+    assert nm_step.status == StepStatus.FAILED
+    assert "N:M fan-out" in (nm_step.error or "")
+
+    directed_step = pipeline.run(
+        DualInputDataLineage,
+        inputs={
+            "primary": designs.output("datasets"),
+            "secondary": branch_a.output("dataset"),
+        },
+        group_by=GroupByStrategy.COMMON_ANCESTOR,
+    )
+    assert directed_step.status == StepStatus.FAILED
+    assert "GroupByStrategy.ANCESTOR_DESCENDANT" in (directed_step.error or "")
+
+    pipeline.finalize()

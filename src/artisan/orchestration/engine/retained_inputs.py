@@ -101,8 +101,9 @@ def prepare_step_inputs(
     paired, _ = split_shared_inputs(selected, recipe.policy.shared_input_roles)
     associations = sources.associated(recipe, selected)
     lineage = (
-        sources.lineage(paired)
-        if recipe.policy.group_by == GroupByStrategy.LINEAGE
+        sources.lineage(paired, strategy=recipe.policy.group_by)
+        if recipe.policy.group_by
+        in (GroupByStrategy.ANCESTOR_DESCENDANT, GroupByStrategy.COMMON_ANCESTOR)
         and len(paired) > 1
         and any(paired.values())
         else None
@@ -645,15 +646,16 @@ class _InputSources:
         return reference
 
     def lineage(
-        self, inputs: Mapping[str, Sequence[InputSelection]]
+        self,
+        inputs: Mapping[str, Sequence[InputSelection]],
+        *,
+        strategy: GroupByStrategy = GroupByStrategy.ANCESTOR_DESCENDANT,
     ) -> LineageSnapshot:
         nodes: dict[AcceptedOccurrence, AcceptedOccurrence] = {}
         for selections in inputs.values():
             for item in selections:
-                if item.producer is None:
-                    msg = "LINEAGE grouping requires accepted producer scope for every input"
-                    raise ValueError(msg)
-                nodes[item.producer] = self._with_own_parents(item.producer)
+                producer = item.accepted_producer(strategy=strategy)
+                nodes[producer] = self._with_own_parents(producer)
         parents = {}
         pending = list(nodes.values())
         while pending:

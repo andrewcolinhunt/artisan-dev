@@ -55,6 +55,7 @@ def observed_controller_sources(
     *,
     application_modules: Sequence[str] = (),
     worker_environment: Environment | None = None,
+    allow_unpackaged: bool = False,
 ) -> tuple[tuple[str, ...], dict[str, dict[str, Path]]]:
     """Qualify current installed ownership without a canonical source declaration."""
     return observed_definition_sources(
@@ -62,6 +63,7 @@ def observed_controller_sources(
         provider_types,
         application_modules=application_modules,
         worker_environment=worker_environment,
+        allow_unpackaged=allow_unpackaged,
     )
 
 
@@ -71,6 +73,7 @@ def observed_definition_sources(
     *,
     application_modules: Sequence[str] = (),
     worker_environment: Environment | None = None,
+    allow_unpackaged: bool = False,
 ) -> tuple[tuple[str, ...], dict[str, dict[str, Path]]]:
     """Collect observed import ownership for trusted live definition roots."""
     owners = installed_packages_distributions()
@@ -108,6 +111,7 @@ def observed_definition_sources(
         editable_sources=sources,
         application_modules=application_modules,
         owners=owners,
+        allow_unpackaged=allow_unpackaged,
     )
     return names, {name: paths for name, paths in sources.items() if name in names}
 
@@ -136,6 +140,7 @@ def collect_definition_packages(
     editable_sources: Mapping[str, Mapping[str, Path]] | None = None,
     application_modules: Sequence[str] = (),
     owners: Mapping[str, Sequence[str]] | None = None,
+    allow_unpackaged: bool = False,
 ) -> tuple[str, ...]:
     """Derive required code packages without importing recorded names.
 
@@ -146,10 +151,10 @@ def collect_definition_packages(
     actually belong to that distribution's files or qualified editable selection.
     Runtime compatibility subsequently checks the selected package versions.
 
-    Unpackaged definitions and module shadowing fail before transport. Editable
-    selections come from verified canonical-source preparation or independently
-    observed installed import roots, never a user dependency list or a serialized
-    worker header.
+    When ``allow_unpackaged=True`` (used only for non-cacheable bare
+    ``LocalRunner()`` runs), live filesystem-backed modules and namespace packages
+    that do not shadow any installed distribution are permitted without a
+    ``.dist-info`` owner. Otherwise unpackaged definitions fail before transport.
     """
     modules = _required_modules(definitions, provider_types, application_modules)
     distribution_owners = (
@@ -163,34 +168,101 @@ def collect_definition_packages(
         name: frozenset(source.resolve() for source in files.values())
         for name, files in selections.items()
     }
+    selection_top_levels = _selection_top_levels(selections)
     distribution_paths: dict[str, frozenset[Path]] = {}
     packages = set(TRANSPORT_PACKAGES)
     for name in sorted(modules):
         module = sys.modules.get(name)
-        if module is None or name == "__main__":
+        if name == "__main__":
+            msg = (
+                "Worker code '__main__' cannot be imported in a worker subprocess; "
+                "place custom operations and artifact types in a .py module on "
+                "sys.path or PYTHONPATH for bare LocalRunner(), or package them "
+                "via Environment.from_pixi(..., extra_packages=[...]) for "
+                "prepared, Modal, and Slurm runners"
+            )
+            raise ValueError(msg)
+        if module is None:
             msg = f"Worker code {name!r} must come from an imported installed package"
             raise ValueError(msg)
         if _standard_library(module):
             continue
         filename = getattr(module, "__file__", None)
         resolved = None if filename is None else Path(filename).resolve()
-        candidates = {*distribution_owners.get(name.partition(".")[0], ()), *selections}
+        top = name.partition(".")[0]
+        top_owners = distribution_owners.get(top, ())
+        candidates = {*top_owners, *selections}
         matches = {
             canonicalize_name(candidate)
             for candidate in candidates
             if resolved is not None
             and resolved in _owned_paths(candidate, selection_paths, distribution_paths)
         }
-        if len(matches) != 1:
-            msg = (
-                f"Worker module {name!r} has no unique qualified distribution owner; "
-                "install the package into the active environment or declare it via "
-                "Environment.from_pixi(..., extra_packages=[...]); bare PYTHONPATH "
-                "without a declared package owner is unsupported"
-            )
-            raise ValueError(msg)
-        packages.update(matches)
+        if len(matches) == 1:
+            packages.update(matches)
+            continue
+        if len(matches) == 0 and allow_unpackaged:
+            if top_owners or top in selection_top_levels:
+                msg = (
+                    f"Worker module {name!r} shadows an installed distribution; "
+                    "remove the shadowing file from sys.path or PYTHONPATH"
+                )
+                raise ValueError(msg)
+            if _has_live_filesystem_backing(module, resolved):
+                continue
+        msg = (
+            f"Worker module {name!r} has no unique qualified distribution owner; "
+            "use bare LocalRunner() for quick local prototyping with modules on "
+            "sys.path or PYTHONPATH, or install the package into the active "
+            "environment / declare it via "
+            "Environment.from_pixi(..., extra_packages=[...]) for prepared, "
+            "Modal, and Slurm runners"
+        )
+        raise ValueError(msg)
     return tuple(sorted(packages))
+
+
+def unpackaged_controller_search_roots(
+    plan: CompiledPlan,
+    provider_types: Sequence[type],
+    *,
+    application_modules: Sequence[str] = (),
+    worker_environment: Environment | None = None,
+) -> tuple[Path, ...]:
+    """Return filesystem search roots for unpackaged modules required by ``plan``."""
+    return unpackaged_definition_search_roots(
+        _plan_definitions(plan, worker_environment=worker_environment),
+        provider_types,
+        application_modules=application_modules,
+    )
+
+
+def unpackaged_definition_search_roots(
+    definitions: Sequence[type[OperationDefinition] | type[CompositeDefinition]],
+    provider_types: Sequence[type],
+    *,
+    application_modules: Sequence[str] = (),
+) -> tuple[Path, ...]:
+    """Return filesystem search roots for unpackaged modules required by ``definitions``."""
+    modules = _required_modules(
+        definitions, provider_types, application_modules, require_imported=False
+    )
+    owners = installed_packages_distributions()
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for name in sorted(modules):
+        module = sys.modules.get(name)
+        if module is None or _standard_library(module):
+            continue
+        top = name.partition(".")[0]
+        if owners.get(top):
+            continue
+        top_module = sys.modules.get(top) or module
+        for root in _module_search_roots(top_module):
+            if root not in seen:
+                seen.add(root)
+                roots.append(root)
+    return tuple(roots)
 
 
 def qualified_controller_sources(
@@ -334,15 +406,19 @@ def _required_modules(
     definitions: Sequence[type[OperationDefinition] | type[CompositeDefinition]],
     provider_types: Sequence[type],
     application_modules: Sequence[str],
+    *,
+    require_imported: bool = True,
 ) -> set[str]:
     if not provider_types:
         msg = "Worker coverage requires trusted provider code roots"
         raise ValueError(msg)
-    for provider in provider_types:
-        _require_imported_definition(provider)
+    if require_imported:
+        for provider in provider_types:
+            _require_imported_definition(provider)
     classes = list(provider_types)
     for definition in definitions:
-        _require_imported_definition(definition)
+        if require_imported:
+            _require_imported_definition(definition)
         classes.append(definition)
         params = parameter_class(definition)
         if params is not None:
@@ -440,3 +516,48 @@ def _owned_paths(
     )
     distribution_paths[canonical] = paths
     return paths
+
+
+def _selection_top_levels(
+    selections: Mapping[str, Mapping[str, Path]],
+) -> set[str]:
+    tops: set[str] = set()
+    for files in selections.values():
+        for rel in files:
+            head = rel.replace("\\", "/").split("/", 1)[0]
+            if head.endswith(".py"):
+                head = head.removesuffix(".py")
+            if head.isidentifier():
+                tops.add(head)
+    return tops
+
+
+def _has_live_filesystem_backing(module: ModuleType, resolved: Path | None) -> bool:
+    if resolved is not None:
+        return resolved.is_file()
+    raw_path = getattr(module, "__path__", None)
+    if raw_path is None:
+        return False
+    entries = list(raw_path)
+    return bool(entries) and all(Path(entry).is_dir() for entry in entries)
+
+
+def _module_search_roots(module: ModuleType) -> tuple[Path, ...]:
+    filename = getattr(module, "__file__", None)
+    if filename is not None:
+        resolved = Path(filename).resolve()
+        if not resolved.is_file():
+            return ()
+        root = (
+            resolved.parent.parent if resolved.stem == "__init__" else resolved.parent
+        )
+        return (root,) if root.is_dir() else ()
+    raw_path = getattr(module, "__path__", None)
+    if raw_path is None:
+        return ()
+    roots: list[Path] = []
+    for entry in raw_path:
+        path = Path(entry).resolve()
+        if path.is_dir() and path.parent.is_dir() and path.parent not in roots:
+            roots.append(path.parent)
+    return tuple(roots)

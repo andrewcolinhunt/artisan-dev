@@ -50,7 +50,10 @@ from artisan.execution.callback_wire import (
 from artisan.execution.composition import ExecuteAdapter
 from artisan.execution.compute.base import ExecuteRouter
 from artisan.execution.compute.native_routing import native_router
-from artisan.execution.environments.observed_worker import ObservedWorker
+from artisan.execution.environments.observed_worker import (
+    ObservedWorker,
+    write_observed_worker_config,
+)
 from artisan.execution.external_access import freeze_external_files
 from artisan.execution.inputs.local_context import capture_local_context
 from artisan.execution.invocation import InvocationPaths, invoke_operation
@@ -348,6 +351,9 @@ class IsolatedLocalCallbackDispatcher:
         command_env = self.worker_profile.environment(
             launcher_scratch, self.runtime_env
         )
+        observed_config = write_observed_worker_config(
+            isolated_dir, self.worker_profile.worker
+        )
         raw_argv = [
             "python",
             "-I",
@@ -355,6 +361,8 @@ class IsolatedLocalCallbackDispatcher:
             "artisan.execution._isolated_callback_worker",
             str(isolated_dir),
         ]
+        if observed_config is not None:
+            raw_argv.extend(["--observed-config", str(observed_config)])
         argv = command_env.wrap_command(raw_argv, str(call_dir))
         env = command_env.prepare_env()
         for key in (*CALLBACK_ENV, PROGRESS_FILE_ENV):

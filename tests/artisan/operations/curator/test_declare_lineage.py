@@ -5,7 +5,7 @@ Tests cover:
 1. Pairing strategies (ZIP, NAME, CROSS_PRODUCT) and their validation.
 2. Source-existence checks via artifact_index lookup.
 3. Self-loop rejection.
-4. LINEAGE-as-pairing rejection.
+4. ANCESTOR_DESCENDANT / COMMON_ANCESTOR-as-pairing rejection.
 5. Passthrough semantics — children IDs preserved unchanged.
 """
 
@@ -247,16 +247,38 @@ class TestDeclareLineageCrossProduct:
 class TestDeclareLineageValidation:
     """Validation tests: pairing strategy, source existence, self-loops."""
 
-    def test_should_reject_lineage_strategy(self):
-        """pairing=LINEAGE raises — DeclareLineage creates lineage, not consumes it."""
+    def test_should_reject_ancestor_descendant_strategy(self):
+        """pairing=ANCESTOR_DESCENDANT raises — DeclareLineage creates lineage, not consumes it."""
         parents = [_id("a")]
         children = [_id("x")]
         store = _make_store(
             types={parents[0]: "csv", children[0]: "csv"},
         )
 
-        op = _make_op(GroupByStrategy.LINEAGE)
-        with pytest.raises(ValueError, match="does not support pairing=LINEAGE"):
+        op = _make_op(GroupByStrategy.ANCESTOR_DESCENDANT)
+        with pytest.raises(
+            ValueError,
+            match=r"does not support pairing=GroupByStrategy\.ANCESTOR_DESCENDANT",
+        ):
+            op.execute_curator(
+                inputs={"parents": _df(parents), "children": _df(children)},
+                step_number=0,
+                artifact_store=store,
+            )
+
+    def test_should_reject_common_ancestor_strategy(self):
+        """pairing=COMMON_ANCESTOR raises ValueError pointing to direct pairing."""
+        parents = [_id("a")]
+        children = [_id("x")]
+        store = _make_store(
+            types={parents[0]: "csv", children[0]: "csv"},
+        )
+
+        op = _make_op(GroupByStrategy.COMMON_ANCESTOR)
+        with pytest.raises(
+            ValueError,
+            match=r"does not support pairing=GroupByStrategy\.COMMON_ANCESTOR",
+        ):
             op.execute_curator(
                 inputs={"parents": _df(parents), "children": _df(children)},
                 step_number=0,

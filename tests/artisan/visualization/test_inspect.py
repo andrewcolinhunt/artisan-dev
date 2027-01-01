@@ -1061,6 +1061,131 @@ def test_inspect_arrays_and_csv_step_name_and_role_filters(root: Path) -> None:
         inspect_arrays(root, step_run_id=attempt0, step_name="wrong")
 
 
+def test_inspect_metrics_csv_arrays_repeated_step_name_and_all_steps(
+    root: Path, tmp_path: Path
+) -> None:
+    from artisan.storage import ArtifactStore, export_publication
+
+    c1 = _data(10, step=1, name="step1.csv")
+    c2 = _data(20, step=2, name="step2.csv")
+    m1 = _metric({"score": 1.0}, step=1, name="m1_metrics.json")
+    m2 = _metric({"score": 2.0}, step=2, name="m2_metrics.json")
+    a1 = ArrayArtifact.draft_dense(
+        "s",
+        [1.0],
+        [ArrayAxis(entity_type="residue", length=1)],
+        dtype="float32",
+        original_name="a1.arrow",
+        step_number=1,
+    ).finalize()
+    a2 = ArrayArtifact.draft_dense(
+        "s",
+        [2.0],
+        [ArrayAxis(entity_type="residue", length=1)],
+        dtype="float32",
+        original_name="a2.arrow",
+        step_number=2,
+    ).finalize()
+
+    # Run 1: repeated succeeded step_name
+    commit_inspection_attempt(
+        root,
+        run_id="run-ok",
+        number=1,
+        name="transform",
+        outputs={"primary": [c1, m1, a1]},
+    )
+    commit_inspection_attempt(
+        root,
+        run_id="run-ok",
+        number=2,
+        name="transform",
+        outputs={"primary": [c2, m2, a2]},
+    )
+    # Run 2: step 1 succeeded, step 2 failed with same step_name (no fallback!)
+    commit_inspection_attempt(
+        root,
+        run_id="run-fail-retry",
+        number=1,
+        name="transform",
+        outputs={"primary": [c1, m1, a1]},
+    )
+    commit_inspection_attempt(
+        root,
+        run_id="run-fail-retry",
+        number=2,
+        name="transform",
+        status="failed",
+        error="retry failed",
+    )
+
+    store = ArtifactStore(str(root))
+    publication = export_publication(store, tmp_path / "bundle", redact=())
+
+    # Contradictory all_steps validation (even when step_name is None)
+    for reader in (inspect_metrics, inspect_csv, inspect_arrays):
+        with pytest.raises(ValueError, match="all_steps=True"):
+            reader(root, step_number=1, all_steps=True)
+        with pytest.raises(ValueError, match="all_steps=True"):
+            reader(root, step_run_id="a" * 32, all_steps=True)
+
+    # inspect_metrics parity across live store and PublicationExport
+    for source in (root, store, publication):
+        latest_m = inspect_metrics(
+            source, pipeline_run_id="run-ok", step_name="transform"
+        )
+        assert latest_m["step"].to_list() == [2]
+        assert latest_m["score"].to_list() == [2.0]
+
+        all_m = inspect_metrics(
+            source, pipeline_run_id="run-ok", step_name="transform", all_steps=True
+        )
+        assert all_m["step"].to_list() == [1, 2]
+        assert all_m["score"].to_list() == [1.0, 2.0]
+
+        failed_m = inspect_metrics(
+            source, pipeline_run_id="run-fail-retry", step_name="transform"
+        )
+        assert failed_m.is_empty()
+
+        failed_m_all = inspect_metrics(
+            source,
+            pipeline_run_id="run-fail-retry",
+            step_name="transform",
+            all_steps=True,
+        )
+        assert failed_m_all["step"].to_list() == [1]
+
+    # inspect_csv
+    assert inspect_csv(root, pipeline_run_id="run-ok", step_name="transform")[
+        "value"
+    ].to_list() == [20]
+    assert sorted(
+        inspect_csv(
+            root, pipeline_run_id="run-ok", step_name="transform", all_steps=True
+        )["value"].to_list()
+    ) == [10, 20]
+    with pytest.raises(ValueError, match="No matching CSV artifacts found"):
+        inspect_csv(root, pipeline_run_id="run-fail-retry", step_name="transform")
+    assert inspect_csv(
+        root, pipeline_run_id="run-fail-retry", step_name="transform", all_steps=True
+    )["value"].to_list() == [10]
+
+    # inspect_arrays
+    assert inspect_arrays(root, pipeline_run_id="run-ok", step_name="transform")[
+        "artifact_id"
+    ].to_list() == [a2.artifact_id]
+    assert inspect_arrays(
+        root, pipeline_run_id="run-ok", step_name="transform", all_steps=True
+    )["artifact_id"].to_list() == [a1.artifact_id, a2.artifact_id]
+    assert inspect_arrays(
+        root, pipeline_run_id="run-fail-retry", step_name="transform"
+    ).is_empty()
+    assert inspect_arrays(
+        root, pipeline_run_id="run-fail-retry", step_name="transform", all_steps=True
+    )["artifact_id"].to_list() == [a1.artifact_id]
+
+
 def test_inspect_failures_includes_pipeline_run_id_and_step_name(root: Path) -> None:
     exec_one = commit_observed_execution(
         root, run_id="run-alpha", number=1, name="alpha_step", error="alpha boom"

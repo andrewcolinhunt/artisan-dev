@@ -156,19 +156,21 @@ performs no installation. Choose the packaging tier that fits the dependency:
    `Environment.from_pixi(base_manifest, name="default", extra_packages=(pkg_dir,))`
    for local pure-Python PEP 517 packages (`hatchling`, `setuptools`,
    `flit_core`, `uv_build`, etc.) whose dependencies are already in the base
-   `pixi.lock`. Bare `PYTHONPATH` works for `artisan op list/describe` and
-   standalone readers, not for pipeline workers.
+   `pixi.lock`. For quick local prototyping, bare `LocalRunner()` also accepts
+   unpackaged `.py` modules on `sys.path` / `PYTHONPATH` (non-cacheable,
+   non-shadowing, outside `__main__`), whereas prepared `LocalRunner(environment=...)`,
+   `ModalRunner`, and `SlurmRunner` require installed packages or `extra_packages`.
 
 See [environments and hygiene](references/environments-and-hygiene.md).
 
 `EnvironmentSource` hashes only the selected environment and platform slices
 (`selected_manifest_sha256`, `selected_lock_sha256`), declared assets and
-activation scripts, local package source fingerprints, and semantic wheel
-digests. Unselected Pixi environments, tasks, and platforms, lint/docs/dev tool
-sections, TOML comments, and unpackaged `project.readme` edits (when not
-packaged into the wheel or listed in `assets`) do not invalidate caches. Custom
-Modal `base_image` overrides must provide `git` when any locked environment
-contains `git+` PyPI dependencies.
+activation scripts, and semantic wheel digests (`wheel_sha256`), using scoped
+host-local stat checks during lookup. Unselected Pixi environments, tasks, and
+platforms, lint/docs/dev tool sections, TOML comments, and unpackaged
+`project.readme` edits (when not packaged into the wheel or listed in `assets`)
+do not invalidate caches. Custom Modal `base_image` overrides must provide `git`
+when any locked environment contains `git+` PyPI dependencies.
 
 The runner's environment supplies worker Python and native libraries. An
 operation's `environment` supplies its command software; it does not move native
@@ -183,7 +185,8 @@ canonical software recipe. An undeclared tool environment intentionally inherits
 the worker; a missing declared target must fail instead of falling back.
 
 An operation can declare `runner_resources`, `batch_strategy`, and `group_by`
-defaults for its submitted boundary. Keep provider-specific `extra` options
+defaults (`ZIP`, `ANCESTOR_DESCENDANT`, `COMMON_ANCESTOR`, `NAME`, or
+`CROSS_PRODUCT`) for its submitted boundary. Keep provider-specific `extra` options
 (such as `gpu_type`) out of portable operation `runner_resources` defaults so
 local and Slurm runners remain valid. Sparse submission overrides retain omitted
 fields. A composite enclosing the operation chooses its own worker allocation;
@@ -195,11 +198,12 @@ prepare with the same effective overrides.
 
 ## Package and verify
 
-Put application definitions in importable installed modules (or layer a
+Put application definitions in importable installed modules or layer a
 pure-Python local package onto a locked base environment with
-`Environment.from_pixi(..., extra_packages=(pkg_dir,))` instead of relying on
-bare `PYTHONPATH`, which only works for `artisan op list/describe` and
-standalone readers, not pipeline workers). Supply trusted
+`Environment.from_pixi(..., extra_packages=(pkg_dir,))` for prepared, Modal,
+and Slurm runners (unpackaged `.py` modules on `sys.path` / `PYTHONPATH` are
+supported only for quick local prototyping on bare `LocalRunner()` and
+standalone CLI/readers). Supply trusted
 initializer modules through `application_modules` to pipeline create/resume and
 runner preparation when registrations are needed. Workers verify that code's
 software coverage before decoding live calls; a driver-only import or a stored

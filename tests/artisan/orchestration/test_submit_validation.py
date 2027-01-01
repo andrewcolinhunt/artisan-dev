@@ -217,3 +217,30 @@ def test_required_command_parameters_survive_direct_and_composite_submission(
     command = plan.calls[0].plan if composite else plan
     assert command.recipe.params_json == '{"count":3}'
     assert command.instantiate().params.count == 3
+
+
+def test_ingest_csv_accepts_dict_raw_paths_and_merge_rejects_raw_paths(
+    tmp_path: Path,
+) -> None:
+    from artisan.operations.curator import IngestCSV
+    from artisan.schemas.orchestration.step_lifecycle import StepStatus
+
+    csv_file = tmp_path / "sample.csv"
+    csv_file.write_text("x\n1\n2\n")
+
+    with _pipeline(tmp_path) as pipeline:
+        res_dict = pipeline.run(IngestCSV, inputs={"file": [csv_file]})
+        assert res_dict.status == StepStatus.SUCCEEDED, res_dict.error
+        assert res_dict.succeeded_count == 1
+
+        res_list = pipeline.run(IngestCSV, inputs=[str(csv_file)])
+        assert res_list.status == StepStatus.SUCCEEDED, res_list.error
+
+        # Merge has runtime_defined_inputs=True -> dict raw paths rejected (never KeyError)
+        with pytest.raises(TypeError):
+            pipeline.submit(Merge, inputs={"file": [str(csv_file)]})
+
+        # Empty dict raw path list skips cleanly
+        res_empty = pipeline.run(IngestCSV, inputs={"file": []})
+        assert res_empty.status == StepStatus.SKIPPED
+        assert res_empty.skip_reason == "empty_inputs"

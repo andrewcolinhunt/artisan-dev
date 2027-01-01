@@ -312,7 +312,7 @@ def test_pending_future_does_not_block_submit(tmp_path: Path) -> None:
         future = RunSteps().submit(execution, pool)
         assert entered.wait(5)
         assert future.status == StepStatus.PENDING
-        assert not future.done
+        assert not future.done()
         release.set()
         assert future.result(timeout=30).status == StepStatus.SUCCEEDED
 
@@ -478,7 +478,7 @@ def test_pack_slot_waits_for_every_member_and_preserves_unit_order(
             assert execution.handles[0].done()
             time.sleep(0.1)
             assert runner.packs == [(0, 1)]
-            assert not future.done
+            assert not future.done()
         finally:
             runner.release.set()
         final = future.result(timeout=30)
@@ -574,7 +574,7 @@ def test_accepted_unit_retains_pack_capacity_until_transport_closes(
             assert len(_completed_units(execution)) == 1
             time.sleep(0.1)
             assert runner.packs == [(0,)]
-            assert not future.done
+            assert not future.done()
         finally:
             runner.owner.state = closure
         final = future.result(timeout=30)
@@ -652,7 +652,7 @@ def test_unstarted_units_run_again_only_after_their_worker_closed(
         crashed_owner = runner.owner
         try:
             assert runner.packs == [(0, 1, 2)]
-            assert not future.done
+            assert not future.done()
         finally:
             crashed_owner.state = closure
         final = future.result(timeout=30)
@@ -842,7 +842,7 @@ def test_terminal_unknown_before_future_completion_still_retains_cleanup(
         future = RunSteps().submit(execution, pool)
         try:
             assert persisted.wait(20)
-            assert not future.done
+            assert not future.done()
             assert future.status == StepStatus.FAILED
             assert execution.cancel().status == CancellationStatus.UNKNOWN
             assert execution.worker_owners == (runner.owner,)
@@ -1850,7 +1850,7 @@ def test_failed_source_waits_for_exact_shared_worker_closure(
             time.sleep(0.01)
         try:
             assert execution._observed_failures
-            assert not future.done
+            assert not future.done()
             assert (
                 read_execution_source(
                     runner.committer, runner.deliveries[0].delivery_id

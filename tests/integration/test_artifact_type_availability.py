@@ -81,7 +81,7 @@ def test_unregistered_type_blocks_only_its_own_artifacts(tmp_path: Path) -> None
         """
         run = load()["run"]
         assert run in list_runs(delta)["pipeline_run_id"].to_list()
-        assert run_status(delta, run).last_status == StepStatus.SUCCEEDED
+        assert run_status(delta, run).status == StepStatus.SUCCEEDED
 
         store = ArtifactStore(delta)
         files, notes, (metric, *_) = ids("csv"), ids("application_note"), ids("metric")
@@ -185,7 +185,7 @@ def test_type_registered_later_extends_an_existing_store(
         import integration_registration_application as application
         store = ArtifactStore(delta)
         assert store.get_artifact(ids("csv")[0]).content
-        assert run_status(delta, load()["run"]).last_status == StepStatus.SUCCEEDED
+        assert run_status(delta, load()["run"]).status == StepStatus.SUCCEEDED
         assert inspect_step(delta, 1, pipeline_run_id=load()["run"]).height == 2
         assert not note_table.exists()
         """,

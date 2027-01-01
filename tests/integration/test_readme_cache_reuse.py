@@ -186,11 +186,8 @@ def test_native_pipeline_reuses_steps_across_readme_edits_and_misses_when_packag
         )
         prepared_v1 = lookup_native_environment(omitted_env, cache_root=cache_root)
         by_root = {pkg.root: pkg for pkg in prepared_v1.source.packages}
-        assert by_root["."].ignored_readme == "README.md"
-        assert (
-            by_root[".artisan-overlays/readme-omitted-demo"].ignored_readme
-            == "README.md"
-        )
+        assert "." in by_root
+        assert ".artisan-overlays/readme-omitted-demo" in by_root
         assert "README.md" not in {item.path for item in prepared_v1.source.files}
         assert ".artisan-overlays/readme-omitted-demo/README.md" not in {
             item.path for item in prepared_v1.source.files
@@ -288,9 +285,7 @@ def test_native_pipeline_reuses_steps_across_readme_edits_and_misses_when_packag
         )
         pkg_target_v1 = lookup_native_environment(packaged_env, cache_root=cache_root)
         pkg_by_root = {pkg.root: pkg for pkg in pkg_target_v1.source.packages}
-        assert (
-            pkg_by_root[".artisan-overlays/readme-packaged-demo"].ignored_readme is None
-        )
+        assert ".artisan-overlays/readme-packaged-demo" in pkg_by_root
 
         with PipelineManager.create(
             "readme-packaged-run-1",
@@ -555,12 +550,8 @@ def test_setuptools_and_flit_packages_in_git_repo_qualify_and_reuse_cache(
         assert by_root[".artisan-overlays/st-probe-demo"].top_level_modules == (
             "st_probe_demo",
         )
-        assert by_root[".artisan-overlays/st-probe-demo"].ignored_readme == "README.md"
         assert by_root[".artisan-overlays/flit-probe-demo"].top_level_modules == (
             "flit_probe_demo",
-        )
-        assert (
-            by_root[".artisan-overlays/flit-probe-demo"].ignored_readme == "README.md"
         )
 
         # Run 1: both setuptools and flit operations execute cleanly.
@@ -649,7 +640,7 @@ def test_setuptools_and_flit_packages_in_git_repo_qualify_and_reuse_cache(
         )
         pkg_target = lookup_native_environment(st_pkg_env, cache_root=cache_root)
         pkg_roots = {pkg.root: pkg for pkg in pkg_target.source.packages}
-        assert pkg_roots[".artisan-overlays/st-pkg-readme"].ignored_readme is None
+        assert ".artisan-overlays/st-pkg-readme" in pkg_roots
         (st_pkg_dir / "src/st_pkg_readme/README.md").write_text(
             "st-packaged-v2\n", encoding="utf-8"
         )

@@ -17,11 +17,15 @@ from fixtures.prepared_layout import write_prepared_environment
 
 from artisan.execution.environments import container_source, native
 from artisan.execution.environments.local_packages import (
+    PackageStatRecord,
+    _stage_source_tree,
     build_local_packages,
     build_wheel,
+    current_python_tag,
+    discover_package_inputs,
+    package_stat_path,
     source_matches,
-    source_tree_fingerprint,
-    verify_current_source,
+    wheel_cache_entry,
 )
 from artisan.execution.environments.native import (
     _dependency_key,
@@ -95,13 +99,13 @@ def _dynamic_activation(
     )
 
 
-def test_source_tree_fingerprint_ignores_build_caches_readme_and_sidecars(
+def test_discover_package_inputs_ignores_build_caches_readme_and_sidecars(
     local_source: Path,
 ) -> None:
     (local_source / "README.md").write_text("# v1\n")
-    before = source_tree_fingerprint(local_source, ignored_readme="README.md")
+    before = discover_package_inputs(local_source)
 
-    # Ignored generated directories and sidecar files leave fingerprint unchanged.
+    # Ignored generated directories, non-packaged trees, and sidecar files leave entries unchanged.
     for rel in (
         "src/probe/__pycache__/mod.cpython-312.pyc",
         "build/lib/probe/__init__.py",
@@ -109,28 +113,34 @@ def test_source_tree_fingerprint_ignores_build_caches_readme_and_sidecars(
         "probe.egg-info/PKG-INFO",
         ".pytest_cache/v/cache/stepwise",
         ".git/HEAD",
+        "runs/exp01/data.parquet",
+        "docs/guide.md",
+        "tests/test_probe.py",
+        ".env",
         NATIVE_ACTIVATION_FILENAME,
     ):
         path = local_source / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("transient")
     (local_source / "README.md").write_text("# v2 completely rewritten\n")
-    assert source_tree_fingerprint(local_source, ignored_readme="README.md") == before
+    after = discover_package_inputs(local_source)
+    assert after.entries == before.entries
+    assert after.packaging_manifest_sha256 == before.packaging_manifest_sha256
 
-    # Editing or adding real source files changes the fingerprint.
-    (local_source / "src/probe/__init__.py").write_text("value = 2\n")
-    assert source_tree_fingerprint(local_source, ignored_readme="README.md") != before
+    # Editing or adding real source files changes discovered entries.
+    (local_source / "src/probe/__init__.py").write_text("value = 222\n")
+    assert discover_package_inputs(local_source).entries != before.entries
 
 
-def test_source_tree_fingerprint_hashes_symlinks_without_following(
+def test_discover_package_inputs_records_symlinks_without_following(
     local_source: Path,
 ) -> None:
     link = local_source / "src/probe/alias.py"
     link.symlink_to("__init__.py")
-    first = source_tree_fingerprint(local_source)
+    first = discover_package_inputs(local_source).entries
     link.unlink()
     link.symlink_to("other.py")
-    assert source_tree_fingerprint(local_source) != first
+    assert discover_package_inputs(local_source).entries != first
 
 
 def test_lookup_source_package_never_executes_backend_or_installer(
@@ -143,9 +153,14 @@ def test_lookup_source_package_never_executes_backend_or_installer(
     )
     declaration = Environment.from_pixi(local_source / "pyproject.toml")
     inputs = read_environment_inputs(declaration, platform="linux-64")
-    built = build_local_packages(inputs, output_dir=tmp_path / "wheels")
-    captured = capture_environment_source(inputs, built.sources)
     cache_root = tmp_path / "cache"
+    built = build_local_packages(
+        inputs,
+        output_dir=tmp_path / "wheels",
+        cache_root=cache_root,
+        platform="linux-64",
+    )
+    captured = capture_environment_source(inputs, built.sources)
     target = write_prepared_environment(
         cache_root,
         inputs,
@@ -280,27 +295,49 @@ def test_non_hatchling_pep517_builds_inside_git_repo_with_parent_gitignore(
     assert not (pkg / ".gitignore").exists()
 
     decl = Environment.from_pixi(pkg / "pyproject.toml")
+    cache_root = tmp_path / f"cache-{backend}"
     inputs_v1 = read_environment_inputs(decl, platform="linux-64")
-    built_v1 = build_local_packages(inputs_v1, output_dir=tmp_path / f"whl-{backend}-1")
+    built_v1 = build_local_packages(
+        inputs_v1,
+        output_dir=tmp_path / f"whl-{backend}-1",
+        cache_root=cache_root,
+        platform="linux-64",
+    )
     source_v1 = capture_environment_source(inputs_v1, built_v1.sources).source
 
     assert source_v1.packages[0].top_level_modules == ("nested_exp",)
-    assert source_v1.packages[0].ignored_readme == "README.md"
-    verify_current_source(decl, source_v1, "linux-64")
+    assert source_v1.packages[0].wheel_sha256 == built_v1.wheels[0].sha256
+    container_source.verify_container_source(
+        decl, source_v1, "linux-64", cache_root=cache_root
+    )
 
     # Editing unpackaged README preserves source_matches and semantic wheel digest.
     (pkg / "README.md").write_text("# Nested README v2\n\nExtra prose.\n")
     inputs_v2 = read_environment_inputs(decl, platform="linux-64")
-    assert source_matches(inputs_v2, source_v1)
-    built_v2 = build_local_packages(inputs_v2, output_dir=tmp_path / f"whl-{backend}-2")
+    assert source_matches(
+        inputs_v2, source_v1, platform="linux-64", cache_root=cache_root
+    )
+    built_v2 = build_local_packages(
+        inputs_v2,
+        output_dir=tmp_path / f"whl-{backend}-2",
+        cache_root=cache_root,
+        platform="linux-64",
+    )
     assert built_v2.wheels == built_v1.wheels
     assert built_v2.sources == built_v1.sources
 
     # Editing Python code invalidates source_matches and changes the semantic wheel digest.
     (module_dir / "__init__.py").write_text("VALUE = 99\n")
     inputs_v3 = read_environment_inputs(decl, platform="linux-64")
-    assert not source_matches(inputs_v3, source_v1)
-    built_v3 = build_local_packages(inputs_v3, output_dir=tmp_path / f"whl-{backend}-3")
+    assert not source_matches(
+        inputs_v3, source_v1, platform="linux-64", cache_root=cache_root
+    )
+    built_v3 = build_local_packages(
+        inputs_v3,
+        output_dir=tmp_path / f"whl-{backend}-3",
+        cache_root=cache_root,
+        platform="linux-64",
+    )
     assert built_v3.wheels[0].sha256 != built_v1.wheels[0].sha256
 
 
@@ -334,12 +371,18 @@ def test_unpackaged_readme_preserves_real_wheel_metadata_and_semantic_cache_key(
     _write_lock(pkg, package_name="demo")
 
     decl = Environment.from_pixi(pkg / "pyproject.toml")
+    cache_root = tmp_path / "cache"
     platform_name = native_platform()
     inputs_v1 = read_environment_inputs(decl, platform=platform_name)
-    built_v1 = build_local_packages(inputs_v1, output_dir=tmp_path / "wheels-1")
+    built_v1 = build_local_packages(
+        inputs_v1,
+        output_dir=tmp_path / "wheels-1",
+        cache_root=cache_root,
+        platform=platform_name,
+    )
     source_v1 = capture_environment_source(inputs_v1, built_v1.sources).source
 
-    assert source_v1.packages[0].ignored_readme == readme_rel
+    assert source_v1.packages[0].wheel_sha256 == built_v1.wheels[0].sha256
     assert readme_rel not in {item.path for item in source_v1.files}
     (wheel_path,) = built_v1.wheel_paths
     assert verify_wheel_metadata(wheel_path, inputs_v1.packages[0]) == "0.1.0"
@@ -353,8 +396,15 @@ def test_unpackaged_readme_preserves_real_wheel_metadata_and_semantic_cache_key(
     # Editing the README leaves source_matches, EnvironmentSource.digest, and semantic wheel equal.
     readme_file.write_text(readme_text + "\nEdited prose line.\n")
     inputs_v2 = read_environment_inputs(decl, platform=platform_name)
-    assert source_matches(inputs_v2, source_v1)
-    built_v2 = build_local_packages(inputs_v2, output_dir=tmp_path / "wheels-2")
+    assert source_matches(
+        inputs_v2, source_v1, platform=platform_name, cache_root=cache_root
+    )
+    built_v2 = build_local_packages(
+        inputs_v2,
+        output_dir=tmp_path / "wheels-2",
+        cache_root=cache_root,
+        platform=platform_name,
+    )
     source_v2 = capture_environment_source(inputs_v2, built_v2.sources).source
     assert source_v2 == source_v1
     assert source_v2.digest == source_v1.digest
@@ -404,18 +454,21 @@ def test_packaged_readme_stays_hashed_and_invalidates_on_edit(
     _write_lock(pkg, package_name="demo")
 
     decl = Environment.from_pixi(pkg / "pyproject.toml")
+    cache_root = tmp_path / f"cache-{packaging_mode}"
     platform_name = native_platform()
 
     def _capture_and_build(tag: str) -> tuple[EnvironmentSource, DerivedWheel, Path]:
         inputs = read_environment_inputs(decl, platform=platform_name)
         built = build_local_packages(
-            inputs, output_dir=tmp_path / f"whl-{packaging_mode}-{tag}"
+            inputs,
+            output_dir=tmp_path / f"whl-{packaging_mode}-{tag}",
+            cache_root=cache_root,
+            platform=platform_name,
         )
         captured = capture_environment_source(inputs, built.sources)
         return captured.source, built.wheels[0], built.wheel_paths[0]
 
     source_v1, derived_v1, wheel_v1 = _capture_and_build("v1")
-    assert source_v1.packages[0].ignored_readme is None
     if packaging_mode == "assets":
         assert readme_rel in {item.path for item in source_v1.files}
 
@@ -433,10 +486,11 @@ def test_packaged_readme_stays_hashed_and_invalidates_on_edit(
     # Editing the packaged README invalidates source_matches and changes digests.
     readme_file.write_text("# Packaged README v2\n")
     edited_inputs = read_environment_inputs(decl, platform=platform_name)
-    assert not source_matches(edited_inputs, source_v1)
+    assert not source_matches(
+        edited_inputs, source_v1, platform=platform_name, cache_root=cache_root
+    )
     source_v2, derived_v2, _ = _capture_and_build("v2")
     assert source_v2.digest != source_v1.digest
-    assert source_v2.packages[0].ignored_readme is None
     if packaging_mode != "assets":
         assert derived_v2.sha256 != derived_v1.sha256
 
@@ -461,11 +515,16 @@ def test_subdir_local_package_readme_omitted_and_dependency_key_unchanged(
     _write_lock(root, package_name="sub", rel_path="./packages/sub")
 
     decl = Environment.from_pixi(root / "pixi.toml")
+    cache_root = tmp_path / "cache"
     inputs_v1 = read_environment_inputs(decl, platform="linux-64")
-    built_v1 = build_local_packages(inputs_v1, output_dir=tmp_path / "wheels-1")
+    built_v1 = build_local_packages(
+        inputs_v1,
+        output_dir=tmp_path / "wheels-1",
+        cache_root=cache_root,
+        platform="linux-64",
+    )
     captured_v1 = capture_environment_source(inputs_v1, built_v1.sources)
 
-    assert built_v1.sources[0].ignored_readme == "README.md"
     assert "packages/sub/README.md" not in {
         item.path for item in captured_v1.source.files
     }
@@ -476,8 +535,15 @@ def test_subdir_local_package_readme_omitted_and_dependency_key_unchanged(
     # Edit subdir README: source_matches hits and dependency key stays identical.
     (sub / "README.md").write_text("# Subpackage v2 with more notes\n")
     inputs_v2 = read_environment_inputs(decl, platform="linux-64")
-    assert source_matches(inputs_v2, captured_v1.source)
-    built_v2 = build_local_packages(inputs_v2, output_dir=tmp_path / "wheels-2")
+    assert source_matches(
+        inputs_v2, captured_v1.source, platform="linux-64", cache_root=cache_root
+    )
+    built_v2 = build_local_packages(
+        inputs_v2,
+        output_dir=tmp_path / "wheels-2",
+        cache_root=cache_root,
+        platform="linux-64",
+    )
     captured_v2 = capture_environment_source(inputs_v2, built_v2.sources)
     assert captured_v2.source == captured_v1.source
     assert captured_v2.source.digest == captured_v1.source.digest
@@ -570,3 +636,475 @@ def test_build_wheel_allows_output_dir_inside_source_tree(local_source: Path) ->
     wheel = build_wheel(local_source, output_dir=local_source / "wheels")
     assert wheel.is_file()
     assert wheel.parent == (local_source / "wheels").resolve()
+
+
+def test_scoped_staging_excludes_runs_docs_tests_and_gitignored_files(
+    local_source: Path, tmp_path: Path
+) -> None:
+    (local_source / ".gitignore").write_text("runs/\n*.parquet\nscratch/\n")
+    for rel in (
+        "runs/big/part0.parquet",
+        "docs/index.md",
+        "tests/test_a.py",
+        ".env",
+        "src/probe/temp.parquet",
+        "src/probe/scratch/ignored.py",
+    ):
+        p = local_source / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("ignored")
+    (local_source / "LICENSE").write_text("BSD-3-Clause\n")
+    (local_source / "README.md").write_text("# Readme\n")
+    (local_source / "pyproject.toml").write_text(
+        (local_source / "pyproject.toml")
+        .read_text()
+        .replace('version="0.1.0"', 'version="0.1.0"\nreadme="README.md"')
+    )
+
+    staged = tmp_path / "staged"
+    _stage_source_tree(local_source, staged)
+    staged_rels = {
+        p.relative_to(staged).as_posix() for p in staged.rglob("*") if p.is_file()
+    }
+    assert staged_rels == {
+        "pyproject.toml",
+        "README.md",
+        "LICENSE",
+        "src/probe/__init__.py",
+    }
+
+    # Stat discovery watches src/probe and LICENSE, but NOT README.md or runs/.
+    discovered = discover_package_inputs(local_source)
+    discovered_rels = {entry.rel_path for entry in discovered.entries}
+    assert discovered_rels == {"LICENSE", "src/probe/__init__.py"}
+
+
+def test_backend_gitignore_force_include_ignore_vcs_and_fallback_rules(
+    tmp_path: Path,
+) -> None:
+    # 1. Hatchling: gitignored force-include is STILL watched and staged;
+    #    include + auto-discovered NOTICE/AUTHORS/COPYING are watched.
+    hatch_pkg = tmp_path / "hatch-pkg"
+    (hatch_pkg / "src/hpkg").mkdir(parents=True)
+    (hatch_pkg / "src/hpkg/__init__.py").write_text("X = 1\n")
+    (hatch_pkg / "src/hpkg/ignored.tmp").write_text("drop\n")
+    (hatch_pkg / "generated").mkdir()
+    (hatch_pkg / "generated/weights.bin").write_bytes(b"bin")
+    (hatch_pkg / "extra").mkdir()
+    (hatch_pkg / "extra/data.json").write_text("{}\n")
+    (hatch_pkg / "NOTICE").write_text("Notice\n")
+    (hatch_pkg / "COPYING").write_text("Copy\n")
+    (hatch_pkg / "AUTHORS.md").write_text("Author\n")
+    (hatch_pkg / ".gitignore").write_text("generated/\n*.tmp\n")
+    (hatch_pkg / "pyproject.toml").write_text(
+        '[build-system]\nrequires=["hatchling"]\nbuild-backend="hatchling.build"\n'
+        '[project]\nname="hpkg"\nversion="0.1.0"\n'
+        '[tool.hatch.build.targets.wheel]\npackages=["src/hpkg"]\n'
+        'include=["extra/*.json"]\n'
+        "[tool.hatch.build.targets.wheel.force-include]\n"
+        '"generated/weights.bin"="hpkg/weights.bin"\n'
+    )
+    rels = {e.rel_path for e in discover_package_inputs(hatch_pkg).entries}
+    assert "src/hpkg/__init__.py" in rels
+    assert "src/hpkg/ignored.tmp" not in rels
+    assert "generated/weights.bin" in rels
+    assert "extra/data.json" in rels
+    assert {"NOTICE", "COPYING", "AUTHORS.md"} <= rels
+
+    # 2. Hatchling ignore-vcs = true disables .gitignore pruning.
+    (hatch_pkg / "pyproject.toml").write_text(
+        (hatch_pkg / "pyproject.toml")
+        .read_text()
+        .replace(
+            'packages=["src/hpkg"]\n',
+            'packages=["src/hpkg"]\nignore-vcs=true\n',
+        )
+    )
+    rels_no_vcs = {e.rel_path for e in discover_package_inputs(hatch_pkg).entries}
+    assert "src/hpkg/ignored.tmp" in rels_no_vcs
+
+    # 3. Setuptools and flit_core declared roots are NOT pruned by .gitignore.
+    st_pkg = tmp_path / "st-pkg"
+    (st_pkg / "src/stpkg").mkdir(parents=True)
+    (st_pkg / "src/stpkg/__init__.py").write_text("X = 1\n")
+    (st_pkg / "src/stpkg/generated.py").write_text("Y = 2\n")
+    (st_pkg / ".gitignore").write_text("generated.py\n")
+    (st_pkg / "pyproject.toml").write_text(
+        '[build-system]\nrequires=["setuptools"]\nbuild-backend="setuptools.build_meta"\n'
+        '[project]\nname="stpkg"\nversion="0.1.0"\n'
+        '[tool.setuptools.packages.find]\nwhere=["src"]\n'
+    )
+    assert "src/stpkg/generated.py" in {
+        e.rel_path for e in discover_package_inputs(st_pkg).entries
+    }
+
+    flit_pkg = tmp_path / "flit-pkg"
+    (flit_pkg / "flitpkg").mkdir(parents=True)
+    (flit_pkg / "flitpkg/__init__.py").write_text("X = 1\n")
+    (flit_pkg / "flitpkg/gen.py").write_text("Y = 2\n")
+    (flit_pkg / ".gitignore").write_text("gen.py\n")
+    (flit_pkg / "pyproject.toml").write_text(
+        '[build-system]\nrequires=["flit_core"]\nbuild-backend="flit_core.buildapi"\n'
+        '[project]\nname="flitpkg"\nversion="0.1.0"\n'
+        '[tool.flit.module]\nname="flitpkg"\n'
+    )
+    assert "flitpkg/gen.py" in {
+        e.rel_path for e in discover_package_inputs(flit_pkg).entries
+    }
+
+    # 4. Fallback triggers: MANIFEST.in, setup.py, Hatch hooks, and compiled backend.
+    for trigger_name, setup_fn in (
+        (
+            "manifest-in",
+            lambda d: (
+                (d / "MANIFEST.in").write_text("include extra.txt\n"),
+                (d / "extra.txt").write_text("data\n"),
+            ),
+        ),
+        (
+            "setup-py",
+            lambda d: (
+                (d / "setup.py").write_text("from setuptools import setup; setup()\n"),
+                (d / "extra.txt").write_text("data\n"),
+            ),
+        ),
+        (
+            "hatch-hooks",
+            lambda d: (
+                (d / "pyproject.toml").write_text(
+                    (d / "pyproject.toml").read_text()
+                    + "\n[tool.hatch.build.hooks.custom]\n"
+                ),
+                (d / "extra.txt").write_text("data\n"),
+            ),
+        ),
+        (
+            "compiled-maturin",
+            lambda d: (
+                (d / "pyproject.toml").write_text(
+                    '[build-system]\nrequires=["maturin"]\nbuild-backend="maturin"\n'
+                    '[project]\nname="rustpkg"\nversion="0.1.0"\n'
+                ),
+                (d / "Cargo.toml").write_text('[package]\nname="rustpkg"\n'),
+            ),
+        ),
+    ):
+        fb = tmp_path / f"fb-{trigger_name}"
+        (fb / "src/pkg").mkdir(parents=True)
+        (fb / "src/pkg/__init__.py").write_text("X = 1\n")
+        (fb / "runs").mkdir()
+        (fb / "runs/big.bin").write_bytes(b"ignore")
+        (fb / "docs").mkdir()
+        (fb / "docs/readme.md").write_text("ignore")
+        (fb / "tests").mkdir()
+        (fb / "tests/test_a.py").write_text("ignore")
+        (fb / "pyproject.toml").write_text(
+            '[build-system]\nrequires=["hatchling"]\nbuild-backend="hatchling.build"\n'
+            '[project]\nname="pkg"\nversion="0.1.0"\n'
+            '[tool.hatch.build.targets.wheel]\npackages=["src/pkg"]\n'
+        )
+        setup_fn(fb)
+        disc = discover_package_inputs(fb)
+        assert disc.used_fallback is True
+        disc_rels = {e.rel_path for e in disc.entries}
+        assert not any(r.startswith(("runs/", "docs/", "tests/")) for r in disc_rels)
+        assert (
+            "Cargo.toml" if trigger_name == "compiled-maturin" else "extra.txt"
+        ) in disc_rels
+
+
+def test_comment_and_linter_edits_hit_lookup_and_prepare_without_rebuilding(
+    local_source: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def install(
+        manifest: Path, name: str, *, skip: tuple[str, ...] = (), **_: object
+    ) -> None:
+        (manifest.parent / ".pixi/envs" / name).mkdir(parents=True)
+
+    monkeypatch.setattr(native, "native_platform", lambda: "linux-64")
+    monkeypatch.setattr(native, "pixi_version", Mock(return_value="0.83.0"))
+    monkeypatch.setattr(native, "_validate_manifest", Mock())
+    monkeypatch.setattr(native, "install_locked", install)
+    monkeypatch.setattr(native, "capture_native_activation", _dynamic_activation)
+    monkeypatch.setattr(native, "create_code_layer", Mock())
+
+    decl = Environment.from_pixi(local_source / "pyproject.toml")
+    cache_root = tmp_path / "cache"
+    target_v1 = prepare_native_environment(decl, cache_root=cache_root)
+
+    # Add comments and non-packaging [tool.ruff] / [tool.pytest] sections.
+    manifest = local_source / "pyproject.toml"
+    manifest.write_text(
+        "# Top-level comment\n"
+        + manifest.read_text()
+        + '\n[tool.ruff]\nline-length = 100\n[tool.pytest.ini_options]\ntestpaths = ["tests"]\n'
+    )
+    with (
+        patch("subprocess.run", side_effect=AssertionError("unexpected subprocess")),
+        patch("subprocess.Popen", side_effect=AssertionError("unexpected subprocess")),
+    ):
+        assert lookup_native_environment(decl, cache_root=cache_root) == target_v1
+        assert prepare_native_environment(decl, cache_root=cache_root) == target_v1
+
+    # Packaging metadata edit invalidates lookup immediately.
+    manifest.write_text(
+        manifest.read_text().replace('version="0.1.0"', 'version="0.2.0"')
+    )
+    with pytest.raises(ValueError, match="prepare explicitly"):
+        lookup_native_environment(decl, cache_root=cache_root)
+
+
+def test_wheel_cache_reuses_unchanged_base_and_deduplicates_noop_touch(
+    local_source: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    overlay = tmp_path / "overlay"
+    (overlay / "ovpkg").mkdir(parents=True)
+    (overlay / "ovpkg/__init__.py").write_text("OV = 1\n")
+    (overlay / "pyproject.toml").write_text(
+        '[build-system]\nrequires=["hatchling"]\nbuild-backend="hatchling.build"\n'
+        '[project]\nname="ovpkg"\nversion="0.1.0"\nrequires-python=">=3.12"\n'
+        '[tool.hatch.build.targets.wheel]\npackages=["ovpkg"]\n'
+    )
+
+    def install(
+        manifest: Path, name: str, *, skip: tuple[str, ...] = (), **_: object
+    ) -> None:
+        (manifest.parent / ".pixi/envs" / name).mkdir(parents=True)
+
+    create_layer = Mock()
+    monkeypatch.setattr(native, "native_platform", lambda: "linux-64")
+    monkeypatch.setattr(native, "pixi_version", Mock(return_value="0.83.0"))
+    monkeypatch.setattr(native, "_validate_manifest", Mock())
+    monkeypatch.setattr(native, "install_locked", install)
+    monkeypatch.setattr(native, "capture_native_activation", _dynamic_activation)
+    monkeypatch.setattr(native, "create_code_layer", create_layer)
+
+    decl = Environment.from_pixi(
+        local_source / "pyproject.toml", extra_packages=(overlay,)
+    )
+    cache_root = tmp_path / "cache"
+    built_roots: list[Path] = []
+    real_build_wheel = build_wheel
+
+    def spy_build_wheel(root: Path, **kwargs: object) -> Path:
+        built_roots.append(root.resolve())
+        return real_build_wheel(root, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        "artisan.execution.environments.local_packages.build_wheel", spy_build_wheel
+    )
+
+    target_1 = prepare_native_environment(decl, cache_root=cache_root)
+    assert built_roots == [local_source.resolve(), overlay.resolve()]
+    assert create_layer.call_count == 1
+    for wheel in target_1.wheels:
+        assert (wheel_cache_entry(cache_root, wheel.sha256) / wheel.filename).is_file()
+
+    # Edit only the overlay: base package reuses cache_root/wheels/<sha>, ONLY overlay builds!
+    built_roots.clear()
+    (overlay / "ovpkg/__init__.py").write_text("OV = 2\n")
+    target_2 = prepare_native_environment(decl, cache_root=cache_root)
+    assert built_roots == [overlay.resolve()]
+    assert target_2.workspace == target_1.workspace
+    assert target_2.code != target_1.code
+    assert create_layer.call_count == 2
+
+    # Touch overlay file (mtime_ns bump, identical bytes): rebuilds overlay once,
+    # produces identical wheel_sha256, reuses target_2 WITHOUT re-running create_code_layer,
+    # and refreshes package-stat so subsequent lookup hits!
+    built_roots.clear()
+    ov_init = overlay / "ovpkg/__init__.py"
+    st = ov_init.stat()
+    import os as _os
+
+    _os.utime(ov_init, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+    with pytest.raises(ValueError, match="prepare explicitly"):
+        lookup_native_environment(decl, cache_root=cache_root)
+    target_3 = prepare_native_environment(decl, cache_root=cache_root)
+    assert built_roots == [overlay.resolve()]
+    assert target_3 == target_2
+    assert create_layer.call_count == 2
+    assert lookup_native_environment(decl, cache_root=cache_root) == target_2
+
+
+def test_package_stat_is_root_independent_and_keyed_by_platform_and_python_tag(
+    local_source: Path, tmp_path: Path
+) -> None:
+    cache_root = tmp_path / "cache"
+    p_linux = package_stat_path(
+        cache_root,
+        local_source,
+        selected_platform="linux-64",
+        python_tag="CPython-3.12-cpython-312",
+    )
+    p_arm = package_stat_path(
+        cache_root,
+        local_source,
+        selected_platform="linux-aarch64",
+        python_tag="CPython-3.12-cpython-312",
+    )
+    p_py313 = package_stat_path(
+        cache_root,
+        local_source,
+        selected_platform="linux-64",
+        python_tag="CPython-3.13-cpython-313",
+    )
+    assert len({p_linux, p_arm, p_py313}) == 3
+
+    # Build once as root ".", then verify stat record dynamically rejects mismatched locked version.
+    decl = Environment.from_pixi(local_source / "pyproject.toml")
+    inputs = read_environment_inputs(decl, platform="linux-64")
+    built = build_local_packages(
+        inputs,
+        output_dir=tmp_path / "wheels",
+        cache_root=cache_root,
+        platform="linux-64",
+    )
+    stat_file = package_stat_path(
+        cache_root, local_source, selected_platform="linux-64"
+    )
+    record = PackageStatRecord.model_validate_json(stat_file.read_bytes())
+    assert record.wheel_sha256 == built.wheels[0].sha256
+    assert record.python_tag == current_python_tag()
+    assert not hasattr(record, "root")
+
+    # Mutate locked version expectation -> dynamic metadata validation rejects stat hit.
+    from dataclasses import replace
+
+    mismatched_inputs = replace(
+        inputs,
+        packages=(replace(inputs.packages[0], version="9.9.9"),),
+    )
+    assert not source_matches(
+        mismatched_inputs,
+        capture_environment_source(inputs, built.sources).source,
+        platform="linux-64",
+        cache_root=cache_root,
+    )
+
+
+def test_read_only_cache_root_lookup_succeeds(
+    local_source: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(native, "native_platform", lambda: "linux-64")
+    decl = Environment.from_pixi(local_source / "pyproject.toml")
+    inputs = read_environment_inputs(decl, platform="linux-64")
+    cache_root = tmp_path / "ro-cache"
+    built = build_local_packages(
+        inputs,
+        output_dir=tmp_path / "wheels",
+        cache_root=cache_root,
+        platform="linux-64",
+    )
+    captured = capture_environment_source(inputs, built.sources)
+    target = write_prepared_environment(
+        cache_root, inputs, captured, wheels=built.wheels, platform="linux-64"
+    )
+    stat_dir = cache_root / "package-stat"
+    stat_files = list(stat_dir.glob("*.json"))
+    assert len(stat_files) == 1
+    try:
+        for f in stat_files:
+            f.chmod(0o444)
+        stat_dir.chmod(0o555)
+        cache_root.chmod(0o555)
+        assert lookup_native_environment(decl, cache_root=cache_root) == target
+    finally:
+        cache_root.chmod(0o755)
+        stat_dir.chmod(0o755)
+        for f in stat_files:
+            f.chmod(0o644)
+
+
+def test_verify_container_source_requires_cache_root_only_for_local_packages(
+    local_source: Path, tmp_path: Path
+) -> None:
+    decl = Environment.from_pixi(local_source / "pyproject.toml")
+    cache_root = tmp_path / "cache"
+    inputs = read_environment_inputs(decl, platform="linux-64")
+    built = build_local_packages(
+        inputs,
+        output_dir=tmp_path / "wheels",
+        cache_root=cache_root,
+        platform="linux-64",
+    )
+    source_with_pkg = capture_environment_source(inputs, built.sources).source
+    with pytest.raises(ValueError, match="requires cache_root"):
+        container_source.verify_container_source(
+            decl, source_with_pkg, "linux-64", cache_root=None
+        )
+    container_source.verify_container_source(
+        decl, source_with_pkg, "linux-64", cache_root=cache_root
+    )
+
+    # Pure third-party environment (packages == ()) works with cache_root=None.
+    lock_path = local_source / "pixi.lock"
+    lock = json.loads(lock_path.read_text())
+    lock["environments"]["default"]["packages"]["linux-64"] = []
+    lock["packages"] = []
+    lock_path.write_text(json.dumps(lock))
+    inputs_empty = read_environment_inputs(decl, platform="linux-64")
+    source_empty = capture_environment_source(inputs_empty).source
+    container_source.verify_container_source(
+        decl, source_empty, "linux-64", cache_root=None
+    )
+
+
+def test_prepare_native_fast_reuse_holds_locks_marks_use_and_ensures_activation(
+    local_source: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def install(
+        manifest: Path, name: str, *, skip: tuple[str, ...] = (), **_: object
+    ) -> None:
+        (manifest.parent / ".pixi/envs" / name).mkdir(parents=True)
+
+    monkeypatch.setattr(native, "native_platform", lambda: "linux-64")
+    monkeypatch.setattr(native, "pixi_version", Mock(return_value="0.83.0"))
+    monkeypatch.setattr(native, "_validate_manifest", Mock())
+    monkeypatch.setattr(native, "install_locked", install)
+    monkeypatch.setattr(native, "capture_native_activation", _dynamic_activation)
+    monkeypatch.setattr(native, "create_code_layer", Mock())
+
+    decl = Environment.from_pixi(local_source / "pyproject.toml")
+    cache_root = tmp_path / "cache"
+    target = prepare_native_environment(decl, cache_root=cache_root)
+
+    locked_entries: list[Path] = []
+    used_entries: list[Path] = []
+    activation_calls: list[Path] = []
+    real_lock = native.preparation_lock
+    real_use = native.use_entry
+    real_ensure = native._ensure_native_activation
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def spy_lock(entry: Path):
+        locked_entries.append(entry)
+        with real_lock(entry) as fd:
+            yield fd
+
+    def spy_use(entry: Path) -> None:
+        used_entries.append(entry)
+        real_use(entry)
+
+    def spy_ensure(dependencies: object, **kwargs: object) -> None:
+        activation_calls.append(dependencies.workspace)  # type: ignore[attr-defined]
+        real_ensure(dependencies, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(native, "preparation_lock", spy_lock)
+    monkeypatch.setattr(native, "use_entry", spy_use)
+    monkeypatch.setattr(native, "_ensure_native_activation", spy_ensure)
+    monkeypatch.setattr(
+        native,
+        "build_local_packages",
+        lambda *_a, **_kw: pytest.fail("fast reuse should not rebuild packages"),
+    )
+
+    reused = prepare_native_environment(decl, cache_root=cache_root)
+    assert reused == target
+    assert target.code in locked_entries
+    assert target.workspace in locked_entries
+    assert target.code in used_entries
+    assert target.workspace in used_entries
+    assert activation_calls == [target.workspace]

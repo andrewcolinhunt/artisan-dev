@@ -21,7 +21,8 @@ from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.operations.curator import DeclareLineage, Filter, Merge
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.orchestration.engine.zip_ancestry import (
-    _lineage_pairs_once,
+    _ancestor_descendant_pairs_once,
+    _common_ancestor_pairs_once,
     misplaced_pairs,
 )
 from artisan.orchestration.pipeline_manager import PipelineManager
@@ -255,7 +256,7 @@ def test_an_item_beside_its_own_partner_is_not_reported() -> None:
         "no_producer",
     ],
 )
-def test_lineage_is_suggested_only_if_it_pairs_every_item_once(
+def test_ancestor_descendant_is_suggested_only_if_it_pairs_every_item_once(
     left: str, right: str, ancestry: dict[str, str], expected: bool
 ) -> None:
     streams = [
@@ -265,7 +266,45 @@ def test_lineage_is_suggested_only_if_it_pairs_every_item_once(
     parents = defaultdict(
         tuple, {item: tuple(value.split()) for item, value in ancestry.items()}
     )
-    assert _lineage_pairs_once(*streams, parents) is expected
+    assert _ancestor_descendant_pairs_once(*streams, parents) is expected
+
+
+@pytest.mark.parametrize(
+    ("streams_spec", "ancestry", "expected"),
+    [
+        ({"a": "x1 x2 x3", "b": "y2 y1 y3"}, _FAMILY, True),
+        ({"a": "x1 x2 x3", "b": "y2 y1 y3", "c": "z3 z1 z2"}, _FAMILY, False),
+        (
+            {"a": "x1 x2 x3", "b": "y2 y1 y3", "c": "w3 w1 w2"},
+            {**_FAMILY, "w1": "d1", "w2": "d2", "w3": "d3"},
+            True,
+        ),
+        ({"a": "d1 d2 d3", "b": "x2 x1 x3"}, _FAMILY, False),
+        ({"a": "x1 x2 x3", "b": "y2 y3 y4"}, _FAMILY, False),
+        ({"a": "x1 x2 ?", "b": "y2 y1 ?"}, _FAMILY, False),
+        ({"a": "x1 x2 x3", "b": "s2 s1 s3"}, _ROUNDS, False),
+    ],
+    ids=[
+        "two_branch_diamond",
+        "three_branch_with_directed_pair",
+        "three_branch_parallel_diamond",
+        "directed_parent_child",
+        "lost_different_items",
+        "no_producer",
+        "iterative_rounds",
+    ],
+)
+def test_common_ancestor_is_suggested_only_if_it_pairs_every_item_once(
+    streams_spec: dict[str, str], ancestry: dict[str, str], expected: bool
+) -> None:
+    streams = {
+        role: [None if item == "?" else item for item in value.split()]
+        for role, value in streams_spec.items()
+    }
+    parents = defaultdict(
+        tuple, {item: tuple(value.split()) for item, value in ancestry.items()}
+    )
+    assert _common_ancestor_pairs_once(streams, parents) is expected
 
 
 def test_every_pair_of_streams_is_compared() -> None:
@@ -575,7 +614,7 @@ def test_creator_streams_in_step_still_pair(store: _Store) -> None:
     assert store.pairs(result) == {(i, i + 10) for i in everyone}
 
 
-def test_reordered_curator_output_is_refused_and_lineage_pairs_it(
+def test_reordered_curator_output_is_refused_and_ancestor_descendant_pairs_it(
     store: _Store,
 ) -> None:
     child = store.derive(store.designs, add=1)
@@ -585,8 +624,8 @@ def test_reordered_curator_output_is_refused_and_lineage_pairs_it(
         result = store.run(_Pair, streams)
         assert result.status == StepStatus.FAILED
         assert "pairs are misplaced" in (result.error or "")
-        assert "group_by=GroupByStrategy.LINEAGE" in (result.error or "")
-        paired = store.run(_Pair, streams, group_by=GroupByStrategy.LINEAGE)
+        assert "group_by=GroupByStrategy.ANCESTOR_DESCENDANT" in (result.error or "")
+        paired = store.run(_Pair, streams, group_by=GroupByStrategy.ANCESTOR_DESCENDANT)
         assert store.pairs(paired) == _own(*range(1, 7))
 
     followed = store.derive(reordered, add=1)
@@ -595,9 +634,34 @@ def test_reordered_curator_output_is_refused_and_lineage_pairs_it(
     ) == _own(*range(1, 7))
     streams = {"left": store.designs, "right": reordered}
     result = store.run(_Pair, streams)
-    assert "group_by=GroupByStrategy.LINEAGE" in (result.error or "")
-    paired = store.run(_Pair, streams, group_by=GroupByStrategy.LINEAGE)
+    assert "group_by=GroupByStrategy.ANCESTOR_DESCENDANT" in (result.error or "")
+    paired = store.run(_Pair, streams, group_by=GroupByStrategy.ANCESTOR_DESCENDANT)
     assert store.pairs(paired) == _own(*range(1, 7))
+
+
+def test_reordered_parallel_diamonds_suggest_common_ancestor(store: _Store) -> None:
+    branch_a = store.derive(store.designs, add=1)
+    branch_b = store.derive(store.designs, add=2)
+    branch_c = store.derive(store.designs, add=3)
+    reordered_b = store.reorder(branch_b)
+
+    # 2-role reordered parallel diamond
+    two_streams = {"left": branch_a, "right": reordered_b}
+    result = store.run(_Pair, two_streams)
+    assert result.status == StepStatus.FAILED
+    assert "group_by=GroupByStrategy.COMMON_ANCESTOR" in (result.error or "")
+    paired = store.run(_Pair, two_streams, group_by=GroupByStrategy.COMMON_ANCESTOR)
+    assert store.pairs(paired) == _own(*range(1, 7))
+
+    # 3-role reordered parallel diamond
+    three_streams = {"left": branch_a, "middle": reordered_b, "right": branch_c}
+    result3 = store.run(_Triple, three_streams)
+    assert result3.status == StepStatus.FAILED
+    assert "group_by=GroupByStrategy.COMMON_ANCESTOR" in (result3.error or "")
+    paired3 = store.run(
+        _Triple, three_streams, group_by=GroupByStrategy.COMMON_ANCESTOR
+    )
+    assert store.pairs(paired3) == {(i, i, i) for i in range(1, 7)}
 
 
 def test_merged_streams_pair_by_position(store: _Store) -> None:
@@ -630,6 +694,9 @@ def test_filters_that_drop_different_items_are_refused(store: _Store) -> None:
         result = store.run(_Pair, {"left": left, "right": right})
         assert result.status == StepStatus.FAILED
         assert "of 5 pairs are misplaced" in (result.error or "")
+        assert "COMMON_ANCESTOR would pair 4 tuple(s) and drop unmatched items" in (
+            result.error or ""
+        )
 
 
 def test_creators_that_lose_different_units_are_refused_and_names_pair_them(
@@ -735,13 +802,15 @@ def test_a_rerun_records_the_declared_parents_again(tmp_path: Path) -> None:
             streams = {"left": parents, "right": declared}
             result = store.run(_Pair, streams)
             assert result.status == StepStatus.FAILED
-            assert "group_by=GroupByStrategy.LINEAGE" in (result.error or "")
+            assert "group_by=GroupByStrategy.ANCESTOR_DESCENDANT" in (
+                result.error or ""
+            )
             merged = store.run(Merge, [declared]).output("merged")
             for right in (declared, merged):
                 result = store.run(
                     _Pair,
                     {"left": parents, "right": right},
-                    group_by=GroupByStrategy.LINEAGE,
+                    group_by=GroupByStrategy.ANCESTOR_DESCENDANT,
                 )
                 assert result.status == StepStatus.SUCCEEDED, result.error
                 assert sorted(
@@ -768,7 +837,8 @@ def test_three_streams_are_checked_without_suggesting_lineage(store: _Store) -> 
     assert store.pairs(result) == {(i, i, i) for i in range(1, 7)}
     result = store.run(_Triple, {**streams, "right": reordered})
     assert result.status == StepStatus.FAILED
-    assert "GroupByStrategy.LINEAGE" not in (result.error or "")
+    assert "GroupByStrategy.ANCESTOR_DESCENDANT" not in (result.error or "")
+    assert "GroupByStrategy.COMMON_ANCESTOR" not in (result.error or "")
 
 
 def test_declared_lineage_refuses_misplaced_parents(store: _Store) -> None:
@@ -780,7 +850,21 @@ def test_declared_lineage_refuses_misplaced_parents(store: _Store) -> None:
     )
     assert result.status == StepStatus.FAILED
     assert "pairs are misplaced" in (result.error or "")
-    assert "GroupByStrategy.LINEAGE" not in (result.error or "")
+    assert "GroupByStrategy.ANCESTOR_DESCENDANT" not in (result.error or "")
+    assert "GroupByStrategy.COMMON_ANCESTOR" not in (result.error or "")
+    assert "Neither ANCESTOR_DESCENDANT nor COMMON_ANCESTOR" not in (result.error or "")
+
+    # Also check parallel diamond on DeclareLineage (lineage=False must not suggest COMMON_ANCESTOR)
+    branch_a = store.derive(store.designs, add=1)
+    branch_b = store.reorder(store.derive(store.designs, add=2))
+    diamond_result = store.run(
+        DeclareLineage,
+        {"parents": branch_a, "children": branch_b},
+        params=zipped,
+    )
+    assert diamond_result.status == StepStatus.FAILED
+    assert "GroupByStrategy.COMMON_ANCESTOR" not in (diamond_result.error or "")
+    assert "GroupByStrategy.ANCESTOR_DESCENDANT" not in (diamond_result.error or "")
 
     unrelated = store.derive([structure(i) for i in range(11, 17)], multiply=100)
     mixed = store.reorder(unrelated)

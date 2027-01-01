@@ -196,7 +196,10 @@ def _validate_creator_policy(instance: OperationDefinition, *, nested: bool) -> 
         GroupByStrategy.ZIP,
         GroupByStrategy.CROSS_PRODUCT,
     ):
-        msg = "Composition calls do not support NAME or LINEAGE grouping"
+        msg = (
+            "Composition calls only support implicit pairing, ZIP, or "
+            "CROSS_PRODUCT (not NAME, ANCESTOR_DESCENDANT, or COMMON_ANCESTOR)"
+        )
         raise ValueError(msg)
     if instance.independent_input_streams and (
         instance.per_artifact_dispatch

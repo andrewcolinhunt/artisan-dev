@@ -38,20 +38,24 @@ with PipelineManager.create(
     )
 ```
 
-- **Exact output references:** Wire steps with `StepResult.output(role)` or
-  `StepFuture.output(role)`. `pipeline.output(name, role)` selects the highest
-  matching `step_number` (including after append-only `resume()` retries at
-  `max(step_number) + 1`; pass `step_number=` to pin a position). Read the run
-  ID from `pipeline.config.pipeline_run_id` and skip reasons from
-  `StepResult.metadata["skip_reason"]` or `finalize()["steps"][i]["skip_reason"]`.
+- **Exact output references and artifact IDs:** Wire steps with
+  `StepResult.output(role)` or `StepFuture.output(role)`. Call
+  `pipeline.artifact_ids(step_or_ref, role=None, *, step_number=None)` to read
+  committed artifact IDs without hydrating payloads. `pipeline.output(name, role)`
+  selects the highest matching `step_number` (including after append-only
+  `resume()` retries at `max(step_number) + 1`; pass `step_number=` to pin a
+  position). Read the run ID from `pipeline.config.pipeline_run_id` and step
+  summaries from `finalize()["steps"]` (`"step_name"`, `"status"`,
+  `"skip_reason"`).
 - **Cross-run reuse in the same store:** Use
   `pipeline.get_step(step_number, pipeline_run_id=...).output(role)`. Lookup is
   read-only and does not resume the source run. Wait on any pending future owned
   by another manager before submitting consumers.
 - **Ingestion:** Bring external files into the store with a concrete curator
   such as `IngestCSV` (`artisan.operations.curator`); `IngestFiles` is an
-  abstract base class for custom ingesters and is not directly runnable. Pass a
-  raw path list directly as shorthand (`pipeline.run(IngestCSV, inputs=[str(p) for p in paths])`).
+  abstract base class for custom ingesters and is not directly runnable. Pass
+  raw paths either as a list (`inputs=[str(p) for p in paths]`) or as a role
+  dict (`inputs={"file": [Path(p) for p in paths]}`).
   Cross-store `IngestPipelineStep` requires local source roots and local storage
   (`require_local_storage()` rejects remote store URIs); its dynamic output
   roles are named after singular `artifact_type` (for example, `"csv"` or
@@ -127,12 +131,17 @@ a wrong pair, usually because `Filter` or `Merge` reordered one input or the inp
 lost different items. It cannot find a wrong pair when the right partners of both
 items are missing, so do not rely on it to align filtered streams. In a
 refinement loop, `ZIP` pairs items made from the same round's design in order.
-`LINEAGE` pairs inputs when one descends from the other, not two outputs of a
-common parent. In a loop whose rounds start from the last structure, it pairs
-structures with the next round's scores. `NAME` pairs inputs with the same file name
-stem. Both fail when nothing matches. Otherwise pair inputs before filtering or
-merging. To keep a deliberate order that `ZIP` refuses, pass one input as a list of
-registered artifact IDs.
+`ANCESTOR_DESCENDANT` pairs two input roles when one descends from the other,
+not two parallel outputs of a common parent; in a loop whose rounds start from
+the last structure, it pairs structures with the next round's scores.
+`COMMON_ANCESTOR` pairs `k >= 2` parallel branches descending from shared
+ancestors (diamonds, including asymmetric depths, `Filter`/`Merge` passthroughs,
+and `1:1`/`1:N` fan-out), dropping unmatched orphans with a warning while
+rejecting `N:M` fan-out and directed parent-child or iterative-loop streams.
+`NAME` pairs inputs with the same file name stem. All three fail when nothing
+matches. Otherwise pair inputs before filtering or merging. To keep a
+deliberate order that `ZIP` refuses, pass one input as a list of registered
+artifact IDs.
 
 ### Caching and failure semantics
 

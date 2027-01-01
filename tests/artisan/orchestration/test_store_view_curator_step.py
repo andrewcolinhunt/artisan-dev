@@ -213,7 +213,10 @@ _PROVENANCE: dict[str, Callable[[ProvenanceStore, list[str]], object]] = {
     "load_step_map": lambda store, own: store.load_step_map(set(own)),
     "load_direct_edges_df": lambda store, own: store.load_direct_edges_df(own),
     "get_direct_ancestors": lambda store, own: store.get_direct_ancestors(own[0]),
-    "get_direct_descendants": lambda store, own: store.get_direct_descendants({own[0]}),
+    "get_direct_descendants": lambda store, own: store.get_direct_descendants(own[0]),
+    "get_direct_descendants_map": lambda store, own: store.get_direct_descendants_map(
+        {own[0]}
+    ),
     "get_artifact_step_number": lambda store, own: store.get_artifact_step_number(
         own[0]
     ),

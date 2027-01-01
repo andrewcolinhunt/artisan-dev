@@ -23,6 +23,7 @@ from artisan.execution.assignment_transport import (
     WorkerExecutionContext,
 )
 from artisan.execution.composition import PlanExecution
+from artisan.execution.environments.observed_worker import ObservedWorker
 from artisan.execution.worker_directory import resolve_worker_directory
 from artisan.execution.worker_reply import record_worker_diagnostics
 from artisan.schemas.execution.admission import AdmissionRecord
@@ -77,6 +78,7 @@ def execute_staged_assignment(
         context.application_modules,
         qualified_modules=software.application_modules,
         compatibility=software.compatibility if context.application_modules else None,
+        allow_unpackaged=isinstance(getattr(software, "worker", None), ObservedWorker),
     )
     local_fs = LocalFileSystem()
     working_root.mkdir(parents=True, exist_ok=True)

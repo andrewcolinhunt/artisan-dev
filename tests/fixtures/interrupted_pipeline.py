@@ -136,7 +136,7 @@ def submit_group(pipeline: PipelineManager, source: StepFuture) -> StepFuture:
             batch_strategy={"artifacts_per_unit": 1, "units_per_worker": 2},
             name="group",
         )
-        while len(step.dispatched_attempts()) < 2 and not step.done:
+        while len(step.dispatched_attempts()) < 2 and not step.done():
             time.sleep(0.01)
     finally:
         LocalRunner.launch = launch

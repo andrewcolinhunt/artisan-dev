@@ -442,6 +442,40 @@ def _project_feature_section(
     return projected
 
 
+def project_package_manifest_digest(document: Mapping[str, Any]) -> str:
+    """Hash packaging-relevant tables of a ``pyproject.toml`` without comments or linters."""
+    return hashlib.sha256(
+        b"artisan.package-manifest\0"
+        + canonical_json_bytes(_project_package_manifest(document))
+    ).hexdigest()
+
+
+def _project_package_manifest(document: Mapping[str, Any]) -> dict[str, Any]:
+    project_table = _table(document.get("project", {}), "project")
+    projected: dict[str, Any] = {
+        "project": {
+            key: project_table[key]
+            for key in _PROJECT_PACKAGING_KEYS
+            if key in project_table
+        },
+        "build_system": _table(document.get("build-system", {}), "build-system"),
+    }
+    tool_table = _table(document.get("tool", {}), "tool")
+    selected_tools = set(_BUILD_TOOL_TABLES)
+    backend = projected["build_system"].get("build-backend")
+    if isinstance(backend, str) and backend:
+        backend_root = backend.split(".", 1)[0].split(":", 1)[0]
+        if backend_root not in {"pixi", "dexterity-artisan"}:
+            selected_tools.add(backend_root)
+            selected_tools.add(backend_root.split("_", 1)[0])
+    build_tools = {
+        key: tool_table[key] for key in sorted(selected_tools) if key in tool_table
+    }
+    if build_tools:
+        projected["build_tools"] = build_tools
+    return projected
+
+
 def _project_manifest_digest(
     document: dict[str, Any],
     *,
@@ -502,27 +536,7 @@ def _project_manifest_digest(
         "assets": list(_extra_assets(document)),
     }
     if manifest_name == "pyproject.toml" and has_root_local_package:
-        project_table = _table(document.get("project", {}), "project")
-        payload["project"] = {
-            key: project_table[key]
-            for key in _PROJECT_PACKAGING_KEYS
-            if key in project_table
-        }
-        build_system = _table(document.get("build-system", {}), "build-system")
-        payload["build_system"] = build_system
-        tool_table = _table(document.get("tool", {}), "tool")
-        selected_tools = set(_BUILD_TOOL_TABLES)
-        backend = build_system.get("build-backend")
-        if isinstance(backend, str) and backend:
-            backend_root = backend.split(".", 1)[0].split(":", 1)[0]
-            if backend_root not in {"pixi", "dexterity-artisan"}:
-                selected_tools.add(backend_root)
-                selected_tools.add(backend_root.split("_", 1)[0])
-        build_tools = {
-            key: tool_table[key] for key in sorted(selected_tools) if key in tool_table
-        }
-        if build_tools:
-            payload["build_tools"] = build_tools
+        payload.update(_project_package_manifest(document))
     return hashlib.sha256(
         b"artisan.manifest-slice\0" + canonical_json_bytes(payload)
     ).hexdigest()

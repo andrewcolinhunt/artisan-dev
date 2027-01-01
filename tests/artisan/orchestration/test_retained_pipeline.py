@@ -815,7 +815,7 @@ def test_empty_branch_skips_its_dependents_while_other_branch_runs(
         assert first.status == second.status == paired.status == StepStatus.SKIPPED
         assert merged.status == StepStatus.SUCCEEDED
         summary = pipeline.finalize()
-    assert {step["name"]: step["skip_reason"] for step in summary["steps"]} == {
+    assert {step["step_name"]: step["skip_reason"] for step in summary["steps"]} == {
         "empty": None,
         "first_dependent": "empty_inputs",
         "second_dependent": "empty_inputs",

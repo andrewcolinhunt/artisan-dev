@@ -59,11 +59,18 @@ def _source_matches(
     declaration: Environment,
     target: PreparedNativeEnvironment,
     observed: dict[tuple[Environment, EnvironmentSource, str], bool],
+    *,
+    cache_root: Path,
 ) -> bool:
     key = declaration, target.source, target.platform
     if key not in observed:
         try:
-            verify_container_source(declaration, target.source, target.platform)
+            verify_container_source(
+                declaration,
+                target.source,
+                target.platform,
+                cache_root=cache_root,
+            )
         except (FileNotFoundError, ValueError):
             observed[key] = False
         else:
@@ -75,12 +82,14 @@ def _select_target(
     binding: PreparedModalImage,
     declaration: Environment,
     observed: dict[tuple[Environment, EnvironmentSource, str], bool],
+    *,
+    cache_root: Path,
 ) -> PreparedNativeEnvironment:
     matches = [
         target
         for target in binding.startup.targets
         if target.source.name == declaration.name
-        and _source_matches(declaration, target, observed)
+        and _source_matches(declaration, target, observed, cache_root=cache_root)
     ]
     if not matches:
         message = "No unchanged image environment; prepare explicitly"
@@ -97,9 +106,13 @@ def _select_image(
     tools: Sequence[Environment],
     package_names: tuple[str, ...],
     observed: dict[tuple[Environment, EnvironmentSource, str], bool],
+    *,
+    cache_root: Path,
 ) -> ImageSelection:
     targets = {
-        declaration: _select_target(binding, declaration, observed)
+        declaration: _select_target(
+            binding, declaration, observed, cache_root=cache_root
+        )
         for declaration in dict.fromkeys((worker, *tools))
     }
     expected_digests = {target.source.digest for target in targets.values()}
@@ -152,7 +165,14 @@ def lookup_image(
         if binding.base_image != base_image:
             continue
         try:
-            selected = _select_image(binding, worker, tools, package_names, observed)
+            selected = _select_image(
+                binding,
+                worker,
+                tools,
+                package_names,
+                observed,
+                cache_root=cache_root,
+            )
         except MissingPreparedImage:
             continue
         matches.append(selected)

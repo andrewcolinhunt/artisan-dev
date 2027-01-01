@@ -58,7 +58,9 @@ def retained_run_status(
     if not states:
         return RunStatus(
             pipeline_run_id=pipeline_run_id,
-            last_status=None,
+            run_name=None,
+            status=None,
+            has_failures=False,
             step_count=0,
             started_at=None,
             ended_at=None,
@@ -79,7 +81,9 @@ def retained_run_status(
     steps = build_retained_step_statuses(committer, lifecycle, states, counts)
     return RunStatus(
         pipeline_run_id=pipeline_run_id,
-        last_status=row["last_status"],
+        run_name=row["run_name"],
+        status=row["status"],
+        has_failures=bool(row["has_failures"]),
         step_count=int(row["step_count"]),
         started_at=_iso(row["started_at"]),
         ended_at=_iso(row["ended_at"]),
@@ -262,7 +266,8 @@ def _summarize_runs(rows: pl.DataFrame, states: list[StepState]) -> pl.DataFrame
         "pipeline_run_id": pl.String,
         "run_name": pl.String,
         "step_count": pl.UInt32,
-        "last_status": pl.String,
+        "status": pl.String,
+        "has_failures": pl.Boolean,
         "started_at": pl.Datetime("us", "UTC"),
         "ended_at": pl.Datetime("us", "UTC"),
     }
@@ -284,6 +289,10 @@ def _summarize_runs(rows: pl.DataFrame, states: list[StepState]) -> pl.DataFrame
         ended_at = (
             None if active else max(state.timestamp for state in latest_positions)
         )
+        has_failures = any(
+            state.status in {StepStatus.FAILED, StepStatus.PARTIAL}
+            for state in latest_positions
+        )
         result.append(
             {
                 "pipeline_run_id": run_id,
@@ -291,7 +300,8 @@ def _summarize_runs(rows: pl.DataFrame, states: list[StepState]) -> pl.DataFrame
                     (s.run_name for s in run_states if s.run_name is not None), None
                 ),
                 "step_count": len({state.step_number for state in latest_positions}),
-                "last_status": latest.status.value,
+                "status": latest.status.value,
+                "has_failures": has_failures,
                 "started_at": started_at,
                 "ended_at": ended_at,
             }

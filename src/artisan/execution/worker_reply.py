@@ -50,7 +50,10 @@ def record_worker_diagnostics(diagnostics: DeliveryDiagnostics) -> None:
 
 
 def execute_call_directory(
-    directory: Path, *, scope: CommandScope | None = None
+    directory: Path,
+    *,
+    scope: CommandScope | None = None,
+    allow_unpackaged_applications: bool = False,
 ) -> bytes:
     """Verify context, scope, and header before loading an authorized live call."""
     context = AssignmentReplyContext.model_validate_json(
@@ -63,10 +66,15 @@ def execute_call_directory(
                     (directory / "header.json").read_bytes()
                 )
                 context.verify(header)
-                result: object = execute_worker_call(
-                    PreparedProcessCall(
-                        header, (directory / "payload.bin").read_bytes()
-                    ),
+                prepared_call: PreparedProcessCall[object] = PreparedProcessCall(
+                    header, (directory / "payload.bin").read_bytes()
+                )
+                result: object = (
+                    execute_worker_call(
+                        prepared_call, allow_unpackaged_applications=True
+                    )
+                    if allow_unpackaged_applications
+                    else execute_worker_call(prepared_call)
                 )
             captured_diagnostics = diagnostic_slot[0] if diagnostic_slot else None
             receipt = StagedDelivery.model_validate(result)

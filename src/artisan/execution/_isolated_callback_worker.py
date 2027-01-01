@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import shutil
 import sys
 import tempfile
@@ -24,6 +25,9 @@ from artisan.execution.callback_wire import (
 from artisan.execution.composition import ExecuteAdapter
 from artisan.execution.environments.container_launch import validate_container_bind_path
 from artisan.execution.environments.container_runtime import DockerRuntime
+from artisan.execution.environments.observed_worker import (
+    apply_observed_worker_config,
+)
 from artisan.execution.inputs.local_context import capture_local_context
 from artisan.execution.local_assignment import (
     PreparedLocalBindings,
@@ -93,7 +97,11 @@ def _callee_adapter_factory(
     )
 
 
-def execute_isolated_directory(isolated_dir: Path) -> None:
+def execute_isolated_directory(
+    isolated_dir: Path,
+    *,
+    allow_unpackaged_applications: bool = False,
+) -> None:
     """Execute one controller-sealed isolated callback and write response.json."""
     call_dir = isolated_dir.parent
     header = WorkerTransportHeader.model_validate_json(
@@ -108,10 +116,13 @@ def execute_isolated_directory(isolated_dir: Path) -> None:
     uncertain = False
     try:
         with managed_invocation():
-            captured, callee_bindings = execute_worker_call(
-                PreparedProcessCall[
-                    tuple[CapturedCalledOperation, PreparedLocalBindings]
-                ](header, payload)
+            prepared_call = PreparedProcessCall[
+                tuple[CapturedCalledOperation, PreparedLocalBindings]
+            ](header, payload)
+            captured, callee_bindings = (
+                execute_worker_call(prepared_call, allow_unpackaged_applications=True)
+                if allow_unpackaged_applications
+                else execute_worker_call(prepared_call)
             )
             plan = _compile_in_process_plan(captured, request.params)
             callee_bindings.verify(plan)
@@ -208,10 +219,18 @@ def execute_isolated_directory(isolated_dir: Path) -> None:
 def main(argv: list[str] | None = None) -> None:
     """Run one isolated local callback invocation from the command line."""
     args = sys.argv[1:] if argv is None else argv
-    if len(args) != 1:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--observed-config", type=Path, default=None)
+    try:
+        parsed = parser.parse_args(args)
+    except SystemExit as exc:
         msg = "Isolated callback worker requires exactly one invocation directory"
-        raise ValueError(msg)
-    execute_isolated_directory(Path(args[0]))
+        raise ValueError(msg) from exc
+    allow_unpackaged = apply_observed_worker_config(parsed.observed_config)
+    execute_isolated_directory(
+        parsed.directory, allow_unpackaged_applications=allow_unpackaged
+    )
 
 
 if __name__ == "__main__":

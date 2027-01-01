@@ -108,7 +108,7 @@ class TestDescribe:
         assert describe("IngestCSV").name == "ingest_csv"
         assert describe("DataGenerator").name == "data_generator"
         assert describe("Merge").independent_input_streams is True
-        assert describe("data_transformer_script").group_by == "lineage"
+        assert describe("data_transformer_script").group_by == "ancestor_descendant"
 
         class _EnvOp(OperationDefinition):
             name: ClassVar[str] = "_test_api_env_op"
@@ -174,6 +174,7 @@ class TestDescribe:
         assert exc_info.value.envelope.field == "name"
         assert exc_info.value.envelope.hint is not None
         assert "--load-module" in exc_info.value.envelope.hint
+        assert "load_modules=" in exc_info.value.envelope.hint
 
     def test_unknown_operation_suggests_close_match(self) -> None:
         with pytest.raises(ArtisanError) as exc_info:

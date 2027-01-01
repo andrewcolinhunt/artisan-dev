@@ -106,6 +106,7 @@ def test_a_worker_killed_before_its_first_unit_blames_no_unit(
     report = run("""
 run = UnstableRun(4)
 with run.pipeline as pipeline:
+    pipeline.close_idle_workers()
     future = run.submit(workers=1, pack=4, params={})
     (worker,) = wait_for(run.workers)
     os.kill(worker, signal.SIGKILL)
@@ -124,6 +125,7 @@ def test_fail_fast_stops_on_a_worker_that_dies_before_its_first_unit(
     report = run("""
 run = UnstableRun(4)
 with run.pipeline as pipeline:
+    pipeline.close_idle_workers()
     future = run.submit(workers=1, pack=2, params={}, failure_policy=FailurePolicy.FAIL_FAST)
     (worker,) = wait_for(run.workers)
     os.kill(worker, signal.SIGKILL)

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import os
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,10 +18,10 @@ from artisan.execution.environments.cache_entries import (
 )
 from artisan.execution.environments.code_layer import create_code_layer
 from artisan.execution.environments.local_packages import (
-    FingerprintCache,
     build_local_packages,
-    source_matches,
-    verify_current_source,
+    declared_readme_path,
+    lookup_package_sources,
+    package_root,
 )
 from artisan.execution.environments.native_activation import (
     capture_native_activation,
@@ -121,7 +120,12 @@ def prepare_native_environment(
                 len(inputs.packages),
                 declaration.name,
             )
-        built = build_local_packages(inputs, output_dir=Path(wheel_dir))
+        built = build_local_packages(
+            inputs,
+            output_dir=Path(wheel_dir),
+            cache_root=cache_root,
+            platform=selected_platform,
+        )
         captured = capture_environment_source(inputs, built.sources)
         source = captured.source
         dependencies = _prepare_dependencies(
@@ -136,7 +140,20 @@ def prepare_native_environment(
         code = _target_entry(cache_root, source, selected_platform)
         with preparation_lock(code) as lock:
             use_entry(code)
-            if not (code / BINDING_FILENAME).exists():
+            existing_valid = False
+            if (code / BINDING_FILENAME).is_file():
+                try:
+                    existing = PreparedNativeEnvironment.model_validate_json(
+                        (code / BINDING_FILENAME).read_bytes()
+                    )
+                except (OSError, ValidationError):
+                    existing = None
+                existing_valid = (
+                    existing is not None
+                    and existing.pixi_version == current_pixi
+                    and existing.workspace == dependencies.workspace
+                )
+            if not existing_valid:
                 with new_entry(code):
                     code.mkdir()
                     if built.wheel_paths:
@@ -152,7 +169,6 @@ def prepare_native_environment(
                             package_names=tuple(wheel.name for wheel in built.wheels),
                             preparation_lock=lock,
                         )
-                    verify_current_source(declaration, source, selected_platform)
                     publish_native_environment(
                         PreparedNativeEnvironment(
                             source=source,
@@ -176,44 +192,43 @@ def _reuse_native_environment(
     pixi: Path | None,
     system_env: Path | None,
 ) -> PreparedNativeEnvironment | None:
-    expected_package_roots = frozenset(package.root for package in inputs.packages)
-    fingerprint_cache: FingerprintCache = {}
-    root = cache_root / TARGET_ENTRIES
-    for path in _iter_binding_paths(root):
-        try:
-            raw = path.read_bytes()
-            target = PreparedNativeEnvironment.model_validate_json(raw)
-        except (FileNotFoundError, ValidationError):
-            continue
-        if not _candidate_matches_header(
-            target,
-            declaration=inputs.declaration,
-            selected_platform=selected_platform,
-            selected_manifest_sha256=inputs.selected_manifest_sha256,
-            selected_lock_sha256=inputs.selected_lock_sha256,
-            expected_package_roots=expected_package_roots,
-        ):
-            continue
-        if target.pixi_version != current_pixi:
-            continue
-        if not source_matches(
-            inputs, target.source, _fingerprint_cache=fingerprint_cache
-        ):
-            continue
+    if not (cache_root / TARGET_ENTRIES).is_dir():
+        return None
+    packages = lookup_package_sources(
+        inputs, platform=selected_platform, cache_root=cache_root
+    )
+    if packages is None:
+        return None
+    source = capture_environment_source(inputs, packages).source
+    code = _target_entry(cache_root, source, selected_platform)
+    binding_path = code / BINDING_FILENAME
+    try:
+        target = PreparedNativeEnvironment.model_validate_json(
+            binding_path.read_bytes()
+        )
+    except (FileNotFoundError, OSError, ValidationError):
+        return None
+    if (
+        target.pixi_version != current_pixi
+        or target.source != source
+        or target.platform != selected_platform
+    ):
+        return None
+    if not (target.workspace / NATIVE_DEPENDENCIES_FILENAME).is_file():
+        return None
+    with preparation_lock(code):
+        use_entry(code)
+        if not binding_path.is_file():
+            return None
         if not (target.workspace / NATIVE_DEPENDENCIES_FILENAME).is_file():
-            continue
-        with preparation_lock(path.parent):
-            use_entry(path.parent)
-            if not (target.workspace / NATIVE_DEPENDENCIES_FILENAME).is_file():
-                continue
-            use_entry(target.workspace)
-            verified = _verify_binding(path.parent, target.source, selected_platform)
-        with preparation_lock(verified.workspace):
-            _ensure_native_activation(
-                verified.dependencies, pixi=pixi, system_env=system_env
-            )
-        return verified
-    return None
+            return None
+        use_entry(target.workspace)
+        verified = _verify_binding(code, source, selected_platform)
+    with preparation_lock(verified.workspace):
+        _ensure_native_activation(
+            verified.dependencies, pixi=pixi, system_env=system_env
+        )
+    return verified
 
 
 def _prepare_dependencies(
@@ -267,12 +282,13 @@ def _prepare_dependencies(
         if package.root != "." and not is_overlay_root(package.root)
     }
     for package in source.packages:
-        if package.ignored_readme is None or is_overlay_root(package.root):
+        if is_overlay_root(package.root):
+            continue
+        readme_rel = declared_readme_path(package_root(inputs, package.root))
+        if readme_rel is None:
             continue
         readme_path = (
-            package.ignored_readme
-            if package.root == "."
-            else f"{package.root}/{package.ignored_readme}"
+            readme_rel if package.root == "." else f"{package.root}/{readme_rel}"
         )
         if readme_path not in selected.paths:
             omitted.add(readme_path)
@@ -342,75 +358,27 @@ def _ensure_native_activation(
 def lookup_native_environment(
     declaration: Environment, *, cache_root: Path
 ) -> PreparedNativeEnvironment:
-    """Find exact prepared software with no subprocess, build, solve or install.
+    """Find exact prepared software in O(1) with no subprocess, build, solve or install.
 
-    Lookup checks captured files and fast local source-tree fingerprints.
-    Unpackaged README edits match the recorded fingerprint; code or packaged
+    Lookup checks captured files and host-local scoped package stat records.
+    Unpackaged file and comment edits preserve the target key; code or packaged
     file edits fail fast instructing the user to re-run prepare explicitly.
     """
     selected_platform = native_platform()
     resolved_cache = cache_root.resolve()
     inputs = read_environment_inputs(declaration, platform=selected_platform)
-    expected_package_roots = frozenset(package.root for package in inputs.packages)
-    fingerprint_cache: FingerprintCache = {}
-    root = resolved_cache / TARGET_ENTRIES
-    for path in _iter_binding_paths(root):
-        try:
-            raw = path.read_bytes()
-            target = PreparedNativeEnvironment.model_validate_json(raw)
-        except (FileNotFoundError, ValidationError):
-            continue
-        if not _candidate_matches_header(
-            target,
-            declaration=declaration,
-            selected_platform=selected_platform,
-            selected_manifest_sha256=inputs.selected_manifest_sha256,
-            selected_lock_sha256=inputs.selected_lock_sha256,
-            expected_package_roots=expected_package_roots,
-        ):
-            continue
-        if source_matches(inputs, target.source, _fingerprint_cache=fingerprint_cache):
-            return _verify_binding(path.parent, target.source, selected_platform)
-    msg = "No compatible prepared native environment; call prepare explicitly"
-    raise ValueError(msg)
-
-
-def _iter_binding_paths(root: Path) -> list[Path]:
-    try:
-        with os.scandir(root) as scan:
-            dirs = sorted(
-                entry.path for entry in scan if entry.is_dir(follow_symlinks=False)
-            )
-    except FileNotFoundError:
-        return []
-    return [Path(directory) / BINDING_FILENAME for directory in dirs]
-
-
-def _candidate_matches_header(
-    target: PreparedNativeEnvironment,
-    *,
-    declaration: Environment,
-    selected_platform: str,
-    selected_manifest_sha256: str,
-    selected_lock_sha256: str,
-    expected_package_roots: frozenset[str],
-) -> bool:
-    if (
-        target.platform != selected_platform
-        or target.source.name != declaration.name
-        or target.source.manifest_name != declaration.manifest.name
-        or {package.root for package in target.source.packages}
-        != expected_package_roots
-    ):
-        return False
-    return not (
-        selected_manifest_sha256
-        and selected_lock_sha256
-        and (
-            target.source.selected_manifest_sha256 != selected_manifest_sha256
-            or target.source.selected_lock_sha256 != selected_lock_sha256
-        )
+    packages = lookup_package_sources(
+        inputs, platform=selected_platform, cache_root=resolved_cache
     )
+    if packages is None:
+        msg = "No compatible prepared native environment; call prepare explicitly"
+        raise ValueError(msg)
+    source = capture_environment_source(inputs, packages).source
+    code = _target_entry(resolved_cache, source, selected_platform)
+    if not (code / BINDING_FILENAME).is_file():
+        msg = "No compatible prepared native environment; call prepare explicitly"
+        raise ValueError(msg)
+    return _verify_binding(code, source, selected_platform)
 
 
 def _target_entry(

@@ -68,8 +68,16 @@ def test_curator_associations_include_metrics_of_equal_content_producers(
     expected = {
         item.artifact_id for case in (first, second) for item in case.artifacts.values()
     }
-    direct = current.provenance.get_direct_descendants({primary}, "metric")
+    direct = current.provenance.get_direct_descendants_map({primary}, "metric")
     assert set(direct[primary]) == expected
+    assert (
+        set(
+            current.provenance.get_direct_descendants(
+                primary, target_artifact_type="metric"
+            )
+        )
+        == expected
+    )
 
 
 def test_curator_direct_queries_exclude_collapsed_parent_shortcuts(
@@ -83,7 +91,11 @@ def test_curator_direct_queries_exclude_collapsed_parent_shortcuts(
     store = _store(committer)
     primary = next(iter(case.boundary.values())).artifact_id
     metric = next(iter(case.artifacts.values())).artifact_id
-    assert store.provenance.get_direct_descendants({primary}, "metric") == {}
+    assert store.provenance.get_direct_descendants_map({primary}, "metric") == {}
+    assert (
+        store.provenance.get_direct_descendants(primary, target_artifact_type="metric")
+        == []
+    )
     assert store.provenance.get_direct_ancestors(metric) == []
     assert store.provenance.get_descendant_ids(primary) == [metric]
 

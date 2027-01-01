@@ -14,14 +14,15 @@ class TestGroupByStrategy:
 
     def test_strategies_defined(self):
         """Verify all grouping strategies are present."""
-        assert GroupByStrategy.LINEAGE.value == "lineage"
+        assert GroupByStrategy.ANCESTOR_DESCENDANT.value == "ancestor_descendant"
+        assert GroupByStrategy.COMMON_ANCESTOR.value == "common_ancestor"
         assert GroupByStrategy.CROSS_PRODUCT.value == "cross_product"
         assert GroupByStrategy.ZIP.value == "zip"
         assert GroupByStrategy.NAME.value == "name"
 
     def test_enum_count(self):
-        """Ensure exactly 4 strategies."""
-        assert len(GroupByStrategy) == 4
+        """Ensure exactly 5 strategies."""
+        assert len(GroupByStrategy) == 5
 
 
 class TestTablePath:

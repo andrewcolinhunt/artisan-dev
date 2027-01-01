@@ -376,18 +376,26 @@ def test_lifetime_borrowed_and_recursive_entry_reject(
         executor.run(Transform)
 
 
+@pytest.mark.parametrize(
+    "strategy",
+    [
+        GroupByStrategy.NAME,
+        GroupByStrategy.ANCESTOR_DESCENDANT,
+        GroupByStrategy.COMMON_ANCESTOR,
+    ],
+)
 def test_empty_invalid_grouping_is_not_silently_accepted(
-    tmp_path: Path, native_adapter: list[tuple[str, ...]]
+    tmp_path: Path, native_adapter: list[tuple[str, ...]], strategy: GroupByStrategy
 ) -> None:
-    class Named(Transform):
-        name = "session_named"
-        group_by: GroupByStrategy = GroupByStrategy.NAME
+    class Grouped(Transform):
+        name = f"session_grouped_{strategy.value}"
+        group_by: GroupByStrategy = strategy
 
     with (
         Executor(working_root=tmp_path) as executor,
         pytest.raises(ValueError, match="Local input pairing"),
     ):
-        executor.run(Named, inputs={"structure": []})
+        executor.run(Grouped, inputs={"structure": []})
 
 
 @pytest.mark.parametrize("invoked", [False, True])

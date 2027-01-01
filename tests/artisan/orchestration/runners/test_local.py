@@ -77,7 +77,7 @@ def test_prepare_uses_the_same_resource_defaults_and_patch_as_submission(
 ) -> None:
     runner = LocalRunner(cache_root=tmp_path)
     resolve = Mock()
-    monkeypatch.setattr(LocalRunner, "resolve", resolve)
+    monkeypatch.setattr(LocalRunner, "_resolve_prepared", resolve)
     expected = freeze_submission(definition, runner_resources=override).resources
     runner.prepare(definition, runner_resources=override)
     selected = resolve.call_args.args[1]
@@ -140,7 +140,7 @@ def test_prepare_removes_unused_environments_after_everything_is_resolved(
     runner = LocalRunner(cache_root=tmp_path)
     events: list[object] = []
     monkeypatch.setattr(
-        LocalRunner, "resolve", lambda *_, **__: events.append("resolve")
+        LocalRunner, "_resolve_prepared", lambda *_, **__: events.append("resolve")
     )
     monkeypatch.setattr(f"{MODULE}.remove_unused_environments", events.append)
     runner.prepare(Transform)
@@ -164,10 +164,18 @@ def test_prepare_deduplicates_tool_sources_and_qualifies_worker_explicitly(
     )
     prepared = []
     worker = object()
+    qualified_worker = object()
+    tool_target = object()
+
+    def fake_prepare_native(declaration: Environment, **kwargs: object) -> object:
+        prepared.append(declaration)
+        return worker if declaration == runner.environment else tool_target
+
     monkeypatch.setattr(f"{MODULE}.select_tool_environments", lambda _: selections)
+    monkeypatch.setattr(f"{MODULE}.prepare_native_environment", fake_prepare_native)
     monkeypatch.setattr(
-        f"{MODULE}.prepare_native_environment",
-        lambda declaration, **kwargs: prepared.append(declaration) or worker,
+        f"{MODULE}.lookup_native_environment",
+        lambda *_a, **_kw: pytest.fail("prepare() should reuse prepared targets"),
     )
     monkeypatch.setattr(
         f"{MODULE}.controller_worker_sources", lambda *_, **kw: (("application",), {})
@@ -175,14 +183,19 @@ def test_prepare_deduplicates_tool_sources_and_qualifies_worker_explicitly(
     monkeypatch.setattr(
         f"{MODULE}.observed_controller_sources", lambda *_, **kw: (("application",), {})
     )
-    qualification = Mock(return_value=worker)
+    qualification = Mock(return_value=qualified_worker)
     monkeypatch.setattr(f"{MODULE}.prepare_worker_qualification", qualification)
     resolved = Mock()
-    monkeypatch.setattr(LocalRunner, "resolve", resolved)
+    monkeypatch.setattr(LocalRunner, "_resolve_prepared", resolved)
     runner.prepare(Transform, params={"add": 9})
     assert prepared == [runner.environment, tool]
     qualification.assert_called_once()
     resolved.assert_called_once()
+    assert resolved.call_args.kwargs["prepared_worker"] is qualified_worker
+    assert resolved.call_args.kwargs["prepared_tools"] == {
+        tool: tool_target,
+        runner.environment: worker,
+    }
     assert not runner.cache_root.exists()
 
 
@@ -433,7 +446,9 @@ def test_resolver_uses_trusted_provider_roots(
     monkeypatch.setattr(f"{MODULE}.bind_local_software", lambda *a, **kw: worker)
     plan = compile_definition(Transform)
     assert runner.resolve(plan, _resources()) is worker
-    selected.assert_called_once_with(plan, (Provider, SDK), application_modules=())
+    selected.assert_called_once_with(
+        plan, (Provider, SDK), application_modules=(), allow_unpackaged=True
+    )
     assert LocalRunner(cache_root=tmp_path).worker_code_roots() == (LocalRunner,)
 
 
@@ -466,7 +481,7 @@ def test_explicit_preparation_bootstraps_applications_before_definition_inspecti
         f"{MODULE}.compile_definition",
         inspect,
     )
-    monkeypatch.setattr(LocalRunner, "resolve", resolve)
+    monkeypatch.setattr(LocalRunner, "_resolve_prepared", resolve)
     try:
         runner.prepare(definition, application_modules=(name,))
         assert observed == ["definition", "resolved"]
@@ -558,7 +573,10 @@ def test_prepare_allows_non_composite_with_required_params_without_params(
         f"{MODULE}.prepare_native_environment",
         lambda declaration, **kwargs: prepared.append(declaration) or worker,
     )
-    monkeypatch.setattr(f"{MODULE}.lookup_native_environment", lambda *_, **__: worker)
+    monkeypatch.setattr(
+        f"{MODULE}.lookup_native_environment",
+        lambda *_, **__: pytest.fail("unparameterized prepare should not re-lookup"),
+    )
     monkeypatch.setattr(
         f"{MODULE}.observed_definition_sources", lambda *_, **kw: (("application",), {})
     )
@@ -568,14 +586,19 @@ def test_prepare_allows_non_composite_with_required_params_without_params(
     )
     qualification = Mock(return_value=worker)
     monkeypatch.setattr(f"{MODULE}.prepare_worker_qualification", qualification)
-    monkeypatch.setattr(f"{MODULE}.lookup_worker_qualification", qualification)
+    monkeypatch.setattr(
+        f"{MODULE}.lookup_worker_qualification",
+        lambda *_, **__: pytest.fail(
+            "unparameterized prepare should reuse qualification"
+        ),
+    )
     monkeypatch.setattr(f"{MODULE}.remove_unused_environments", lambda *_: None)
 
     try:
         # Non-composite operation with required Params prepares cleanly without dummy params.
         runner.prepare(RequiredParamsCommandOp)
         assert prepared == [runner.environment, tool_env]
-        assert qualification.call_count == 2
+        assert qualification.call_count == 1
 
         # Composites with required Params still fail validation when params are omitted.
         with pytest.raises(ValidationError):
@@ -618,7 +641,7 @@ def test_prepare_emits_info_progress_messages(
     monkeypatch.setattr(
         f"{MODULE}.prepare_worker_qualification", lambda *_, **__: worker
     )
-    monkeypatch.setattr(LocalRunner, "resolve", lambda *_, **__: None)
+    monkeypatch.setattr(LocalRunner, "_resolve_prepared", lambda *_, **__: None)
     monkeypatch.setattr(f"{MODULE}.remove_unused_environments", lambda *_: None)
 
     with caplog.at_level(logging.INFO, logger=MODULE):
@@ -627,3 +650,132 @@ def test_prepare_emits_info_progress_messages(
     assert "Preparing local software for" in caplog.text
     assert "Qualifying worker environment 'worker'" in caplog.text
     assert "Preparing tool environment 'tool'" in caplog.text
+
+
+def test_prepare_forwards_pre_resolved_targets_and_callees_without_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = _runner(tmp_path)
+    tool_env = Environment.from_pixi(tmp_path / "pixi.toml", name="tool")
+    base_worker = object()
+    qualified_worker = object()
+    qualified_callee = object()
+    tool_target = object()
+
+    captured_callee = SimpleNamespace(
+        contract=SimpleNamespace(key="isolated_callee"),
+        compiled_plan=None,
+    )
+    classified_item = SimpleNamespace(
+        route="isolated",
+        captured=captured_callee,
+        callee_resources=_resources(),
+        tool_environments=(tool_env,),
+    )
+    monkeypatch.setattr(
+        f"{MODULE}.classify_called_operations", lambda *_a, **_kw: (classified_item,)
+    )
+    monkeypatch.setattr(f"{MODULE}.callee_definitions", lambda _c: (Transform,))
+    monkeypatch.setattr(
+        f"{MODULE}.select_tool_environments",
+        lambda _p: (ToolEnvironmentSelection((), "command", tool_env),),
+    )
+    monkeypatch.setattr(
+        f"{MODULE}.prepare_native_environment",
+        lambda decl, **_kw: base_worker if decl == runner.environment else tool_target,
+    )
+    monkeypatch.setattr(
+        f"{MODULE}.lookup_native_environment",
+        lambda *_a, **_kw: pytest.fail(
+            "prepare() should never call lookup_native_environment"
+        ),
+    )
+    monkeypatch.setattr(
+        f"{MODULE}.lookup_worker_qualification",
+        lambda *_a, **_kw: pytest.fail(
+            "prepare() should never call lookup_worker_qualification"
+        ),
+    )
+    monkeypatch.setattr(
+        f"{MODULE}.observed_controller_sources",
+        lambda *_a, **_kw: (("application",), {}),
+    )
+    monkeypatch.setattr(
+        f"{MODULE}.observed_definition_sources",
+        lambda *_a, **_kw: (("application",), {}),
+    )
+    monkeypatch.setattr(
+        f"{MODULE}.controller_worker_sources", lambda *_a, **_kw: (("application",), {})
+    )
+    monkeypatch.setattr(
+        f"{MODULE}.controller_definition_sources", lambda *_a, **_kw: (("callee",), {})
+    )
+    monkeypatch.setattr(
+        f"{MODULE}.prepare_worker_qualification",
+        lambda _w, names, **_kw: qualified_callee
+        if names == ("callee",)
+        else qualified_worker,
+    )
+    bind = Mock()
+    monkeypatch.setattr(f"{MODULE}.bind_local_software", bind)
+    monkeypatch.setattr(f"{MODULE}.remove_unused_environments", lambda *_: None)
+
+    runner.prepare(Transform)
+    bind.assert_called_once()
+    assert bind.call_args.args[1] is qualified_worker
+    assert bind.call_args.kwargs["pre_resolved"] == {tool_env: tool_target}
+    assert bind.call_args.kwargs["pre_resolved_callees"] == {
+        "isolated_callee": qualified_callee
+    }
+
+
+def test_bare_local_runner_prepare_allows_unpackaged_op_with_prepared_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib
+    import sys
+
+    from artisan.operations.base import OperationDefinition
+
+    tool_env = Environment.from_pixi(tmp_path / "pixi.toml", name="tool")
+    loose_dir = tmp_path / "loose_tool_caller"
+    loose_dir.mkdir()
+    (loose_dir / "loose_tool_op.py").write_text(
+        "from artisan.operations.base import OperationDefinition\n"
+        "from artisan.schemas.operation_config.tool_spec import ToolSpec\n"
+        "class LooseToolCallerOp(OperationDefinition):\n"
+        "    name = 'loose_tool_caller_op'\n"
+        "    tool: ToolSpec | None = ToolSpec(executable='python')\n"
+        "    def execute_command(self, inputs):\n"
+        "        return ['python', '-V']\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(loose_dir))
+    mod = importlib.import_module("loose_tool_op")
+    try:
+        mod.LooseToolCallerOp.model_fields["environment"].default = tool_env
+        mod.LooseToolCallerOp.model_rebuild(force=True)
+
+        # Bare LocalRunner() allows unpackaged op and prepares only the tool environment.
+        prepared_decls: list[Environment] = []
+        tool_target = object()
+        monkeypatch.setattr(
+            f"{MODULE}.prepare_native_environment",
+            lambda decl, **_kw: prepared_decls.append(decl) or tool_target,
+        )
+        monkeypatch.setattr(f"{MODULE}.remove_unused_environments", lambda *_: None)
+        monkeypatch.setattr(LocalRunner, "_resolve_prepared", Mock())
+
+        bare = LocalRunner(cache_root=tmp_path / "cache")
+        bare.prepare(mod.LooseToolCallerOp)
+        assert prepared_decls == [tool_env]
+
+        # Prepared LocalRunner(environment=...) rejects the unpackaged op before provisioning.
+        prepared_decls.clear()
+        prepared = _runner(tmp_path)
+        with pytest.raises(ValueError, match="no unique qualified distribution owner"):
+            prepared.prepare(mod.LooseToolCallerOp)
+        assert prepared_decls == []
+    finally:
+        sys.modules.pop("loose_tool_op", None)
+        OperationDefinition._registry.pop("loose_tool_caller_op", None)

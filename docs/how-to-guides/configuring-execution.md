@@ -48,9 +48,14 @@ persistent paths when you want to keep the results after the example ends.
 
 ## Load application definitions in every process
 
-Put custom definitions in an installed application package. Pipeline workers
-require importable code covered by their installed software; classes defined in
-`__main__` or only in a notebook are not portable worker definitions.
+Put custom definitions in an installed application package for reproducible,
+cache-eligible runs. Prepared environments (`LocalRunner(environment=...)`,
+Modal, and Slurm) require importable code covered by their installed software;
+classes defined in `__main__` or only in a notebook are not portable worker
+definitions. For rapid local prototyping, bare `LocalRunner()` also forwards
+unpackaged modules imported from `sys.path` or `PYTHONPATH` to local workers
+(while rejecting `__main__`, nested classes, and modules that shadow installed
+distributions, and keeping step software unrecorded for cache reuse).
 
 If your package registers artifact types, pass its trusted registration module
 through `PipelineManager.create(..., application_modules=("my_application",))`.
@@ -88,6 +93,12 @@ installation. You can pass a configured runner instance to
 `PipelineManager.create(..., default_step_runner=runner)` or override placement
 with `pipeline.run(..., step_runner=runner)`. Only `"local"` is a built-in runner
 name; provider instances carry their own configuration.
+
+Within a `PipelineManager` run, `LocalRunner` reuses warm worker processes across
+steps that share the same isolated worker profile and shuts them down when the
+pipeline closes or finalizes. Call `pipeline.close_idle_workers()` to recycle
+idle warm workers mid-run (for example, after reloading a local module or
+between memory-heavy phases).
 
 A runner controls the whole worker lifecycle, including preprocess and
 postprocess. Modal and Slurm use the same submitted operation or composite

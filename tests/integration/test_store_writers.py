@@ -190,7 +190,8 @@ def test_controller_that_continues_after_take_over_cannot_change_its_step(
         assert process.returncode == 0
 
     assert abandoned.new_status is StepStatus.FAILED
-    assert list_runs(str(tmp_path / "delta"))["last_status"].to_list() == ["failed"]
+    assert list_runs(str(tmp_path / "delta"))["status"].to_list() == ["failed"]
+    assert list_runs(str(tmp_path / "delta"))["has_failures"].to_list() == [True]
     assert not _repair(tmp_path).blocking
     with open_pipeline(tmp_path, "next") as following:
         result = submit_source(following, source, tmp_path).result()

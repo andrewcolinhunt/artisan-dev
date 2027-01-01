@@ -18,7 +18,6 @@ from artisan.execution.environments.local_packages import (
     build_local_packages,
     package_root,
     source_matches,
-    verify_current_source,
 )
 from artisan.execution.environments.native import lookup_native_environment
 from artisan.execution.environments.observed_sources import observed_editable_sources
@@ -186,7 +185,7 @@ def test_reserved_overlay_directory_cannot_be_used_as_ordinary_input() -> None:
             name="my-exp",
             version="0.1.0",
             top_level_modules=("my_exp",),
-            source_fingerprint="a" * 64,
+            wheel_sha256="a" * 64,
         )
 
 
@@ -409,9 +408,13 @@ def test_real_hatchling_overlay_zero_host_paths_invalidation_and_modal_layer_sta
     #    worker-code changes, yet worker-deps.tar.xz remains byte-for-byte identical!
     (overlay_dir_1 / "my_exp/__init__.py").write_text("FACTOR = 99\n")
     refreshed_inputs = read_environment_inputs(decl_v1, platform=native_platform())
-    assert not source_matches(refreshed_inputs, v1_source)
-    with pytest.raises(ValueError, match="changed during preparation"):
-        verify_current_source(decl_v1, v1_source, native_platform())
+    assert not source_matches(
+        refreshed_inputs, v1_source, platform=native_platform(), cache_root=cache_root
+    )
+    with pytest.raises(ValueError, match="changed since preparation"):
+        container_source.verify_container_source(
+            decl_v1, v1_source, native_platform(), cache_root=cache_root
+        )
 
     ctx_v2 = tmp_path / "ctx_v2"
     ctx_v2.mkdir()
@@ -451,7 +454,12 @@ def test_native_lookup_tracks_overlay_edits_and_separates_declarations(
 
     # Populate synthetic completed native binding for the overlay environment.
     inputs = read_environment_inputs(decl_overlay, platform=platform_name)
-    built = build_local_packages(inputs, output_dir=tmp_path / "wheels")
+    built = build_local_packages(
+        inputs,
+        output_dir=tmp_path / "wheels",
+        cache_root=env_cache,
+        platform=platform_name,
+    )
     captured = capture_environment_source(inputs, built.sources)
     target = write_prepared_environment(
         env_cache,
@@ -602,7 +610,7 @@ def test_overlay_with_readme_preserves_digest_worker_deps_and_dependency_key(
         _select_dependency_inputs,
     )
 
-    cache_root = LocalRunner().cache_root
+    cache_root = tmp_path / "env_cache"
     platform_name = native_platform()
     base_dir = tmp_path / "base_project"
     base_manifest = _write_base_env(base_dir, with_local_pkg=True)
@@ -656,9 +664,9 @@ def test_overlay_with_readme_preserves_digest_worker_deps_and_dependency_key(
     )
     v1_source = v1_inputs.captured.source
     assert v1_source.placeholders == ()
-    assert {pkg.root: pkg.ignored_readme for pkg in v1_source.packages} == {
-        ".": "README.md",
-        ".artisan-overlays/exp-readme": "README.md",
+    assert {pkg.root for pkg in v1_source.packages} == {
+        ".",
+        ".artisan-overlays/exp-readme",
     }
     v1_deps_cmds = container_source.write_worker_deps_payload(
         v1_inputs, ctx_v1, workspace=Path("/opt/artisan/worker")
@@ -685,8 +693,12 @@ def test_overlay_with_readme_preserves_digest_worker_deps_and_dependency_key(
     (base_dir / "README.md").write_text("# Base README v2\n\nExtra docs.\n")
     (overlay_dir / "README.md").write_text("# Overlay README v2\n\nMore prose.\n")
     v2_env_inputs = read_environment_inputs(decl_overlay, platform=platform_name)
-    assert source_matches(v2_env_inputs, v1_source)
-    verify_current_source(decl_overlay, v1_source, platform_name)
+    assert source_matches(
+        v2_env_inputs, v1_source, platform=platform_name, cache_root=cache_root
+    )
+    container_source.verify_container_source(
+        decl_overlay, v1_source, platform_name, cache_root=cache_root
+    )
 
     ctx_v2 = tmp_path / "ctx_v2"
     ctx_v2.mkdir()

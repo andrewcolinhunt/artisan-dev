@@ -34,7 +34,8 @@ def test_saved_store_describes_the_current_format() -> None:
 
 def test_saved_store_is_readable(saved_store: Path) -> None:
     runs = list_runs(str(saved_store))
-    assert runs["last_status"].to_list() == ["succeeded", "succeeded"]
+    assert runs["status"].to_list() == ["succeeded", "succeeded"]
+    assert runs["has_failures"].to_list() == [False, False]
 
     store = ArtifactStore(str(saved_store))
     files, metrics = (

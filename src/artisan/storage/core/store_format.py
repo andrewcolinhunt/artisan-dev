@@ -18,10 +18,10 @@ from artisan.utils.path import uri_join
 
 STORE_MANIFEST_PATH = "_artisan/store.json"
 STORE_FORMAT = "artisan.store"
-STORE_VERSION = 8
+STORE_VERSION = 9
 # Digest of the stored models and table columns that this version describes. The
 # tests compute it again, so a change to the stored shape needs a new version.
-STORE_FORMAT_DIGEST = "28785abb53688cc50c67b97a0461ca38"
+STORE_FORMAT_DIGEST = "48d703a7af297d47de8f30efb3bfeedb"
 _MANIFEST = {"format": STORE_FORMAT, "version": STORE_VERSION}
 _MANIFEST_BYTES = canonical_json_bytes(_MANIFEST)
 _PUBLICATION_MARKER_PATH = "_artisan/publication.json"

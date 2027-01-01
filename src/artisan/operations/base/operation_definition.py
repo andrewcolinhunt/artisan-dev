@@ -200,8 +200,9 @@ class OperationDefinition(BaseModel):
     group_by: GroupByStrategy | None = None
     """Strategy for pairing multiple input streams before delivery to the operation.
 
-    Default ``None`` for single-input operations; subclasses set ``LINEAGE``,
-    ``ZIP``, or ``CROSS_PRODUCT`` for multi-input operations. Per-step callers
+    Default ``None`` for single-input operations; subclasses set
+    ``ANCESTOR_DESCENDANT``, ``COMMON_ANCESTOR``, ``ZIP``, ``NAME``, or
+    ``CROSS_PRODUCT`` for multi-input operations. Per-step callers
     override via ``pipeline.run(..., group_by=...)``; the override wins over
     any class-level default.
 

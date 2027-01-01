@@ -333,7 +333,7 @@ class TestOutputNameLookup:
 
 
 class TestStepFutureProperties:
-    """Integration tests for StepFuture.output, .status, .done."""
+    """Integration tests for StepFuture.output, .status, .done()."""
 
     def test_step_future_output_before_completion(self, pipeline_env: dict[str, str]):
         pipeline = PipelineManager.create(
@@ -372,7 +372,7 @@ class TestStepFutureProperties:
         )
 
         result = future.result(timeout=30)
-        assert future.done is True
+        assert future.done() is True
         assert future.status is StepStatus.SUCCEEDED
         assert result.status is StepStatus.SUCCEEDED
 
@@ -502,4 +502,4 @@ class TestCustomStepName:
         assert result.step_name == "my_generation_step"
 
         summary = pipeline.finalize()
-        assert summary["steps"][0]["name"] == "my_generation_step"
+        assert summary["steps"][0]["step_name"] == "my_generation_step"

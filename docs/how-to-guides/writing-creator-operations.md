@@ -974,7 +974,7 @@ from artisan.schemas import GroupByStrategy
 
 class AlignOp(OperationDefinition):
     name = "align"
-    group_by: GroupByStrategy | None = GroupByStrategy.LINEAGE
+    group_by: GroupByStrategy | None = GroupByStrategy.ANCESTOR_DESCENDANT
     ...
 
     def preprocess(self, inputs: PreprocessInput) -> dict[str, Any]:
@@ -995,12 +995,13 @@ class AlignOp(OperationDefinition):
 
 | Strategy | Behavior | Use when |
 |----------|----------|----------|
-| `LINEAGE` | Follows accepted provenance from each candidate to its nearest target ancestor | Pair two upstream output streams by ancestry |
+| `ANCESTOR_DESCENDANT` | Follows accepted provenance from each candidate to its nearest target ancestor | Pair a derived stream with its upstream ancestor stream |
+| `COMMON_ANCESTOR` | Pairs `k >= 2` parallel branches by mutual maximal shared ancestors (`1:1` / `1:N`) | Reconverge parallel diamond branches without relying on position or filenames |
 | `ZIP` | Pairs by position (index-aligned), and fails if recorded ancestry shows a wrong pair | Inputs in a known, consistent order |
 | `CROSS_PRODUCT` | Every combination across roles | Every input combined with every other |
 | `NAME` | Pairs artifacts whose `original_name` stems match | Independently-ingested streams that share filename conventions but no ancestry |
 
-`LINEAGE` and `NAME` fail when nonempty inputs have no matches. See
+`ANCESTOR_DESCENDANT`, `COMMON_ANCESTOR`, and `NAME` fail when nonempty inputs have no matches. See
 [Pairing strategies](../concepts/operations-model.md#pairing-strategies) for the
 matching rules.
 
@@ -1013,7 +1014,8 @@ that resolves to exactly one occurrence. Two occurrences of the same artifact
 are still two selections and fail validation, including when the other inputs
 are empty. An empty selection of paired inputs creates no work.
 
-Shared roles are excluded from pairing. A creator with LINEAGE-paired `data`
+Shared roles are excluded from pairing. A creator with
+`ANCESTOR_DESCENDANT`-paired `data`
 and `config` can therefore add a shared `reference` without making that artifact
 part of ancestry matching. Pair ordering and batch bounds still apply to `data`
 and `config`; each invocation receives one reference at index zero.
@@ -1147,7 +1149,8 @@ assert result.artifacts["metrics"][0].values == {"score": 7}
 
 For operations with inputs, pass finalized artifacts in `inputs={"role": [artifact]}`
 and settings in `params`. Direct calls support implicit alignment, ZIP, and
-CROSS_PRODUCT. Submit operations that use NAME or LINEAGE pairing to a pipeline.
+CROSS_PRODUCT. Submit operations that use NAME, ANCESTOR_DESCENDANT, or
+COMMON_ANCESTOR pairing to a pipeline.
 To stay fileless, input specs must use `materialize=False`
 and every phase must work without paths. The phase directory fields are then
 `None`. A standalone native call using only memory creates no scratch directory

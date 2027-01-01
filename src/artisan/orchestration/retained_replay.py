@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from types import MappingProxyType
+from typing import Literal
 from uuid import uuid4
 
 from artisan.composites.base.called_operations import CalledOperation
@@ -14,6 +16,7 @@ from artisan.composites.base.compiler import compile_captured_definition
 from artisan.composites.base.composite_definition import CompositeDefinition
 from artisan.errors import ArtisanError, ErrorCode, StoreIntegrityError
 from artisan.execution.compute.prepared import freeze_runtime_injections
+from artisan.execution.recording.delivery_diagnostics import read_unit_diagnostics
 from artisan.execution.recording.retained_replay import read_replay_configuration
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.schemas.artifact.base import Artifact
@@ -44,6 +47,14 @@ from artisan.storage.io.admission import _validate_input_contract
 from artisan.storage.io.retained_commit import RetainedCommitter
 
 type Definition = type[OperationDefinition] | type[CompositeDefinition]
+
+_CODE_CHANGED_HINT = (
+    "Pass --allow-code-change to replay with a different software environment "
+    "or code version."
+)
+_SAFE_COMMAND_ENV_KEYS: tuple[
+    Literal["pixi_environment", "manifest_path", "image"], ...
+] = ("pixi_environment", "manifest_path", "image")
 
 
 @dataclass(frozen=True)
@@ -81,7 +92,9 @@ class RetainedReplayPreparation:
             and software_digest != self.source.software_digest
         ):
             raise _error(
-                ErrorCode.REPLAY_CODE_CHANGED, "Selected replay software changed"
+                ErrorCode.REPLAY_CODE_CHANGED,
+                "Selected replay software changed",
+                hint=_CODE_CHANGED_HINT,
             )
         return RetainedReplayDiagnostic(
             source_unit_id=self.source.unit_id,
@@ -114,11 +127,14 @@ def prepare_retained_replay(
         fs=committer.fs,
     )
     runtime = _runtime_replacements(configuration, runtime_replacements)
-    plan = _registered_plan(source.recipe, registered_definitions)
+    plan = _registered_plan(
+        source.recipe, registered_definitions, committer=committer, source=source
+    )
     if not allow_code_change and plan.recipe != source.recipe:
         raise _error(
             ErrorCode.REPLAY_CODE_CHANGED,
             "Replay recipe changed; explicit changed-code replay is required",
+            hint=_CODE_CHANGED_HINT,
         )
 
     orig_boundary = reconstruct_unit_input_boundary(committer, source)
@@ -174,12 +190,17 @@ def _runtime_replacements(
 def _registered_plan(
     recipe: ExecutionRecipe,
     registered: Mapping[tuple[str, str], Definition] = MappingProxyType({}),
+    *,
+    committer: RetainedCommitter | None = None,
+    source: UnitExecutionSource | None = None,
 ) -> CompiledPlan:
     definition = _resolve_replay_definition(
         recipe.definition.module,
         recipe.definition.qualname,
         registered,
         name=recipe.definition.name,
+        committer=committer,
+        source=source,
     )
     configured = {
         call.key: CalledOperation(
@@ -188,19 +209,24 @@ def _registered_plan(
                 call.definition.qualname,
                 registered,
                 name=call.definition.name,
+                committer=committer,
+                source=source,
             ),
             json.loads(call.fixed_params_json),
         )
         for call in recipe.called_operations
     }
     plan = compile_captured_definition(definition, recipe, called_operations=configured)
-    _verify_plan_definitions(plan, registered)
+    _verify_plan_definitions(plan, registered, committer=committer, source=source)
     return plan
 
 
 def _verify_plan_definitions(
     plan: CompiledPlan,
     registered: Mapping[tuple[str, str], Definition],
+    *,
+    committer: RetainedCommitter | None = None,
+    source: UnitExecutionSource | None = None,
 ) -> None:
     """Recursively resolve and match nested calls and configured operations."""
     pending = [plan]
@@ -213,6 +239,8 @@ def _verify_plan_definitions(
                 child.definition.__qualname__,
                 registered,
                 name=child.definition.name,
+                committer=committer,
+                source=source,
             )
             if resolved is not child.definition:
                 raise _error(
@@ -226,6 +254,8 @@ def _verify_plan_definitions(
                 called.definition.__qualname__,
                 registered,
                 name=called.definition.name,
+                committer=committer,
+                source=source,
             )
             if resolved is not called.definition:
                 raise _error(
@@ -242,6 +272,8 @@ def _resolve_replay_definition(
     registered: Mapping[tuple[str, str], Definition],
     *,
     name: str | None = None,
+    committer: RetainedCommitter | None = None,
+    source: UnitExecutionSource | None = None,
 ) -> Definition:
     """Resolve a definition from overrides, active registries, or dynamic import."""
     key = (module, qualname)
@@ -266,7 +298,96 @@ def _resolve_replay_definition(
         raise _error(
             ErrorCode.REPLAY_DEPENDENCY_UNAVAILABLE,
             f"Replay definition {module}:{qualname} could not be resolved: {exc}",
+            hint=_replay_import_hint(
+                module, qualname, committer=committer, source=source
+            ),
         ) from exc
+
+
+def _replay_import_hint(
+    module: str,
+    qualname: str,
+    *,
+    committer: RetainedCommitter | None = None,
+    source: UnitExecutionSource | None = None,
+) -> str:
+    """Build an actionable import-failure hint from safe recorded execution metadata."""
+    spec = f"{module}:{qualname}"
+    top_pkg = module.split(".", 1)[0]
+    context_items: list[str] = []
+    app_modules: list[str] = []
+    if source is not None:
+        context_items.append(f"backend={source.step_state.compute_backend}")
+        with suppress(Exception):
+            opts = json.loads(source.step_state.compute_options_json)
+            if isinstance(opts, dict):
+                raw_mods = opts.get("application_modules")
+                if isinstance(raw_mods, list):
+                    app_modules = [
+                        item.strip()
+                        for item in raw_mods
+                        if isinstance(item, str) and item.strip()
+                    ]
+        if app_modules:
+            context_items.append(f"application_modules={', '.join(app_modules)}")
+        if committer is not None:
+            _append_diagnostic_context(committer, source, context_items)
+
+    parts: list[str] = []
+    if context_items:
+        parts.append(f"Recorded context: {'; '.join(context_items)}.")
+    parts.append(
+        f"Run replay from an environment with package {top_pkg!r} installed "
+        f"(definition {spec})."
+    )
+    if app_modules:
+        flags = " ".join(f"--load-module {mod}" for mod in app_modules)
+        parts.append(f"Pass {flags} to register recorded application modules.")
+    parts.append(
+        "To target a worker Pixi environment, pass --worker-manifest <path> "
+        "[--worker-env <name>] [--extra-package <dir>] "
+        "(add --allow-code-change if software differs)."
+    )
+    return " ".join(parts)
+
+
+def _append_diagnostic_context(
+    committer: RetainedCommitter,
+    source: UnitExecutionSource,
+    context_items: list[str],
+) -> None:
+    """Extract safe environment and resource metadata from optional diagnostics."""
+    with suppress(Exception):
+        diag = read_unit_diagnostics(
+            source.unit_id,
+            source.assignment.assignment_id,
+            delta_root=committer.delta_root,
+            fs=committer.fs,
+        )
+        if diag is None:
+            return
+        env_entries: list[str] = []
+        seen_envs: set[tuple[tuple[str, str], ...]] = set()
+        for invocation in diag.invocations:
+            for command in invocation.command_recording.commands:
+                safe_pairs = tuple(
+                    (key, command.environment.identity[key])
+                    for key in _SAFE_COMMAND_ENV_KEYS
+                    if key in command.environment.identity
+                )
+                if safe_pairs and safe_pairs not in seen_envs:
+                    seen_envs.add(safe_pairs)
+                    env_entries.append(
+                        ", ".join(f"{key}={val}" for key, val in safe_pairs)
+                    )
+        if env_entries:
+            context_items.append(f"command_env=[{'; '.join(env_entries)}]")
+        if diag.execution_resources is not None:
+            res = diag.execution_resources
+            context_items.append(
+                f"execution_resources=(provider={res.provider}, "
+                f"gpu_type={res.gpu_type}, image_id={res.image_id})"
+            )
 
 
 def _lookup_active_registry(
@@ -373,5 +494,5 @@ def _rebind_inputs(
     )
 
 
-def _error(code: str, message: str) -> ArtisanError:
-    return ArtisanError(code, message, error_type="validation")
+def _error(code: str, message: str, *, hint: str | None = None) -> ArtisanError:
+    return ArtisanError(code, message, error_type="validation", hint=hint)

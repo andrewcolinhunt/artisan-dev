@@ -101,7 +101,7 @@ def test_sequence_named_outputs_and_resume_use_logical_step_positions(
     }
     assert set(summary["steps"][0]) == {
         "step_number",
-        "name",
+        "step_name",
         "status",
         "skip_reason",
         "total",
@@ -139,8 +139,8 @@ def test_pending_static_reference_and_dynamic_completion_are_distinct(
         )
         assert runner.entered.wait(5)
         dynamic = pipeline.submit(DynamicCurator, name="dynamic")
-        assert not static.done
-        assert not dynamic.done
+        assert not static.done()
+        assert not dynamic.done()
         assert pipeline.output("waiting", "structure") == static.output("structure")
         assert len(pipeline) == 0
         assert "waiting" not in pipeline

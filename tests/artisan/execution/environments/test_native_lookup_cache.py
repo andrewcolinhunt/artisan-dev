@@ -14,10 +14,13 @@ from zipfile import ZipFile
 import pytest
 from fixtures.prepared_layout import write_prepared_environment
 
-from artisan.execution.environments import local_packages, native
+from artisan.execution.environments import local_packages
 from artisan.execution.environments.local_packages import (
+    PackageStatRecord,
+    current_python_tag,
+    discover_package_inputs,
     source_matches,
-    source_tree_fingerprint,
+    write_package_stat_record,
 )
 from artisan.execution.environments.native import lookup_native_environment
 from artisan.execution.environments.source import (
@@ -73,18 +76,39 @@ def _create_package_source(
     )
     declaration = Environment.from_pixi(source_dir / "pyproject.toml")
     inputs = read_environment_inputs(declaration, platform="linux-64")
+    wheel_sha = hashlib.sha256(b"synthetic wheel").hexdigest()
     pkg = LocalPackageSource(
         root=".",
         name="probe",
         version="0.1.0",
         top_level_modules=("probe",),
-        source_fingerprint=source_tree_fingerprint(
-            source_dir, exclude_root_manifest=True
-        ),
+        wheel_sha256=wheel_sha,
     )
     captured = capture_environment_source(inputs, (pkg,))
+    cache_root = root / "cache"
+    discovered = discover_package_inputs(source_dir, compute_racy_hashes=True)
+    write_package_stat_record(
+        cache_root,
+        PackageStatRecord(
+            pkg_root=str(source_dir.resolve()),
+            platform="linux-64",
+            python_tag=current_python_tag(),
+            captured_ns=discovered.captured_ns,
+            packaging_manifest_sha256=discovered.packaging_manifest_sha256,
+            watched_roots=discovered.watched_roots,
+            used_fallback=discovered.used_fallback,
+            entries=discovered.entries,
+            name="probe",
+            version="0.1.0",
+            top_level_modules=("probe",),
+            wheel_sha256=wheel_sha,
+            wheel_filename="probe.whl",
+            requires_dist=(),
+            requires_python=">=3.12",
+        ),
+    )
     target = write_prepared_environment(
-        root / "cache",
+        cache_root,
         inputs,
         captured,
         wheels=(
@@ -93,14 +117,14 @@ def _create_package_source(
                 version="0.1.0",
                 source_root=".",
                 filename="probe.whl",
-                sha256=hashlib.sha256(b"synthetic wheel").hexdigest(),
+                sha256=wheel_sha,
             ),
         ),
     )
     return source_dir, declaration, target
 
 
-def test_lookup_prefilters_manifest_lock_and_deduplicates_membership(
+def test_lookup_resolves_target_in_o1_without_scanning_stale_targets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _source_dir, declaration, target = _create_package_source(tmp_path)
@@ -120,8 +144,7 @@ def test_lookup_prefilters_manifest_lock_and_deduplicates_membership(
             stale_target.model_dump_json()
         )
 
-    # Seed 2 extra candidates that share manifest & pixi.lock hashes (different source fingerprints)
-    # to test source_tree_fingerprint deduplication across matching candidates.
+    # Seed 2 extra candidates with different wheel_sha256.
     for tag in ("0" * 63 + "a", "0" * 63 + "b"):
         alt_code = cache_root / "targets" / tag
         alt_code.mkdir()
@@ -129,46 +152,30 @@ def test_lookup_prefilters_manifest_lock_and_deduplicates_membership(
             update={
                 "packages": (
                     target.source.packages[0].model_copy(
-                        update={"source_fingerprint": "f" * 64}
+                        update={"wheel_sha256": "f" * 64}
                     ),
                 )
             }
         )
-        alt_target = target.model_copy(update={"source": alt_source, "code": alt_code})
+        alt_wheels = (target.wheels[0].model_copy(update={"sha256": "f" * 64}),)
+        alt_target = target.model_copy(
+            update={"source": alt_source, "wheels": alt_wheels, "code": alt_code}
+        )
         (alt_code / NATIVE_BINDING_FILENAME).write_text(alt_target.model_dump_json())
 
-    match_calls = 0
-    fingerprint_calls = 0
-    original_matches = native.source_matches
-    original_fingerprint = local_packages.source_tree_fingerprint
+    discover_calls = 0
+    original_discover = local_packages.discover_package_inputs
 
-    def spy_matches(*args: object, **kwargs: object) -> bool:
-        nonlocal match_calls
-        match_calls += 1
-        return original_matches(*args, **kwargs)  # type: ignore[arg-type]
+    def spy_discover(*args: object, **kwargs: object) -> object:
+        nonlocal discover_calls
+        discover_calls += 1
+        return original_discover(*args, **kwargs)  # type: ignore[arg-type]
 
-    def spy_fingerprint(
-        root_arg: Path,
-        *,
-        ignored_readme: str | None = None,
-        exclude_root_manifest: bool = True,
-    ) -> str:
-        nonlocal fingerprint_calls
-        fingerprint_calls += 1
-        return original_fingerprint(
-            root_arg,
-            ignored_readme=ignored_readme,
-            exclude_root_manifest=exclude_root_manifest,
-        )
-
-    monkeypatch.setattr(native, "source_matches", spy_matches)
-    monkeypatch.setattr(local_packages, "source_tree_fingerprint", spy_fingerprint)
+    monkeypatch.setattr(local_packages, "discover_package_inputs", spy_discover)
 
     assert lookup_native_environment(declaration, cache_root=cache_root) == target
-    # Only the 2 hash-matched mismatches + 1 real target reached source_matches (0 of 10 stale).
-    assert match_calls <= 3
-    # source_tree_fingerprint ran at most once across all candidates in the lookup!
-    assert fingerprint_calls == 1
+    # O(1) lookup runs scoped stat discovery exactly once and jumps straight to target!
+    assert discover_calls == 1
 
 
 def test_lookup_invalidates_on_every_source_mutation_and_preserves_pycache(
@@ -191,17 +198,20 @@ def test_lookup_invalidates_on_every_source_mutation_and_preserves_pycache(
     (pycache / "b.pyc").write_bytes(b"pyc-b")
     assert lookup_native_environment(declaration, cache_root=cache_root) == target
 
-    # 2. Same-tick same-size edit to nested source file.
+    # 2. Same-tick same-size edit to nested source file (caught via racy_sha256).
     mod = source_dir / "src/probe/sub/mod.py"
     orig_mod = mod.read_bytes()
+    orig_mod_stat = mod.stat()
     mod.write_bytes(b"sub = 99\n")
+    os.utime(mod, ns=(orig_mod_stat.st_atime_ns, orig_mod_stat.st_mtime_ns))
     assert len(mod.read_bytes()) == len(orig_mod)
     with pytest.raises(ValueError, match="prepare explicitly"):
         lookup_native_environment(declaration, cache_root=cache_root)
     mod.write_bytes(orig_mod)
+    os.utime(mod, ns=(orig_mod_stat.st_atime_ns, orig_mod_stat.st_mtime_ns))
     assert lookup_native_environment(declaration, cache_root=cache_root) == target
 
-    # 3. Adding and deleting an excluded file in a nested subdirectory.
+    # 3. Adding and deleting a file in a nested subdirectory.
     added_ignored = source_dir / "src/probe/sub/ignored-added.txt"
     added_ignored.write_text("new excluded", encoding="utf-8")
     with pytest.raises(ValueError, match="prepare explicitly"):
@@ -209,15 +219,17 @@ def test_lookup_invalidates_on_every_source_mutation_and_preserves_pycache(
     added_ignored.unlink()
     assert lookup_native_environment(declaration, cache_root=cache_root) == target
 
-    # 4. Same-tick unlink + symlink replacement of excluded file in nested subdir.
+    # 4. Same-tick unlink + symlink replacement of file in nested subdir.
     ignored = source_dir / "src/probe/sub/ignored.txt"
     ignored_bytes = ignored.read_bytes()
+    ignored_stat = ignored.stat()
     ignored.unlink()
     ignored.symlink_to(mod)
     with pytest.raises(ValueError, match="prepare explicitly"):
         lookup_native_environment(declaration, cache_root=cache_root)
     ignored.unlink()
     ignored.write_bytes(ignored_bytes)
+    os.utime(ignored, ns=(ignored_stat.st_atime_ns, ignored_stat.st_mtime_ns))
     assert lookup_native_environment(declaration, cache_root=cache_root) == target
 
     # 5. Executable permission change (chmod) on activate.sh.
@@ -424,18 +436,37 @@ def test_lookup_matches_across_inplace_and_atomic_readme_edits(
     )
     declaration = Environment.from_pixi(source_dir / "pyproject.toml")
     inputs = read_environment_inputs(declaration, platform="linux-64")
+    wheel_sha = hashlib.sha256(b"synthetic wheel").hexdigest()
     pkg = LocalPackageSource(
         root=".",
         name="probe",
         version="0.1.0",
         top_level_modules=("probe",),
-        source_fingerprint=source_tree_fingerprint(
-            source_dir, ignored_readme="README.md", exclude_root_manifest=True
-        ),
-        ignored_readme="README.md",
+        wheel_sha256=wheel_sha,
     )
     captured = capture_environment_source(inputs, (pkg,))
     cache_root = tmp_path / "cache"
+    discovered = discover_package_inputs(source_dir, compute_racy_hashes=True)
+    write_package_stat_record(
+        cache_root,
+        PackageStatRecord(
+            pkg_root=str(source_dir.resolve()),
+            platform="linux-64",
+            python_tag=current_python_tag(),
+            captured_ns=discovered.captured_ns,
+            packaging_manifest_sha256=discovered.packaging_manifest_sha256,
+            watched_roots=discovered.watched_roots,
+            used_fallback=discovered.used_fallback,
+            entries=discovered.entries,
+            name="probe",
+            version="0.1.0",
+            top_level_modules=("probe",),
+            wheel_sha256=wheel_sha,
+            wheel_filename="probe.whl",
+            requires_dist=(),
+            requires_python=">=3.12",
+        ),
+    )
     target = write_prepared_environment(
         cache_root,
         inputs,
@@ -446,7 +477,7 @@ def test_lookup_matches_across_inplace_and_atomic_readme_edits(
                 version="0.1.0",
                 source_root=".",
                 filename="probe.whl",
-                sha256=hashlib.sha256(b"synthetic wheel").hexdigest(),
+                sha256=wheel_sha,
             ),
         ),
     )

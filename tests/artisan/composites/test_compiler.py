@@ -301,7 +301,14 @@ def test_compile_rejects_recursive_definitions() -> None:
         compile_definition(Recursive)
 
 
-@pytest.mark.parametrize("grouping", [GroupByStrategy.NAME, GroupByStrategy.LINEAGE])
+@pytest.mark.parametrize(
+    "grouping",
+    [
+        GroupByStrategy.NAME,
+        GroupByStrategy.ANCESTOR_DESCENDANT,
+        GroupByStrategy.COMMON_ANCESTOR,
+    ],
+)
 def test_compile_rejects_store_dependent_child_grouping(
     grouping: GroupByStrategy, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -313,7 +320,9 @@ def test_compile_rejects_store_dependent_child_grouping(
         root = compile_definition(DataTransformer)
         assert root.recipe.policy.group_by == grouping
         assert root.instantiate().group_by == grouping
-        with pytest.raises(ValueError, match="NAME or LINEAGE"):
+        with pytest.raises(
+            ValueError, match="NAME, ANCESTOR_DESCENDANT, or COMMON_ANCESTOR"
+        ):
             context.call(DataTransformer, inputs={"dataset": context.input("dataset")})
     finally:
         DataTransformer.model_fields["group_by"].default = original
@@ -623,11 +632,31 @@ def test_compile_freezes_adapter_and_class_invocation_defaults(
         plan.instantiate()
 
 
-def test_recipe_rejects_internal_store_dependent_grouping() -> None:
+@pytest.mark.parametrize("grouping", ["name", "ancestor_descendant", "common_ancestor"])
+def test_recipe_rejects_internal_store_dependent_grouping(grouping: str) -> None:
     payload = compile_definition(TransformScore).recipe.model_dump(mode="json")
-    payload["calls"][0]["recipe"]["policy"]["group_by"] = "name"
-    with pytest.raises(ValidationError, match="NAME or LINEAGE"):
+    payload["calls"][0]["recipe"]["policy"]["group_by"] = grouping
+    with pytest.raises(
+        ValidationError, match="NAME, ANCESTOR_DESCENDANT, or COMMON_ANCESTOR"
+    ):
         ExecutionRecipe.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    "grouping",
+    [
+        GroupByStrategy.NAME,
+        GroupByStrategy.ANCESTOR_DESCENDANT,
+        GroupByStrategy.COMMON_ANCESTOR,
+    ],
+)
+def test_root_composite_allows_store_dependent_grouping(
+    grouping: GroupByStrategy,
+) -> None:
+    plan = compile_definition(TransformScore, group_by=grouping)
+    assert plan.recipe.policy.group_by == grouping
+    validated = ExecutionRecipe.model_validate(plan.recipe.model_dump(mode="json"))
+    assert validated.policy.group_by == grouping
 
 
 @pytest.mark.parametrize("field", ["inputs", "outputs", "version"])

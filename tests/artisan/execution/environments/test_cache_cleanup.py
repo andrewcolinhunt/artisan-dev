@@ -102,7 +102,7 @@ def _python(program: str, *arguments: object) -> subprocess.Popen[str]:
     )
 
 
-@pytest.mark.parametrize("kind", ["targets", "deps", "sif-images"])
+@pytest.mark.parametrize("kind", ["targets", "deps", "sif-images", "wheels"])
 def test_prune_removes_expired_entries_and_keeps_their_lock_files(
     root: Path, kind: str
 ) -> None:
@@ -767,6 +767,100 @@ class TestImages:
         with pytest.raises(subprocess.CalledProcessError):
             prune_environments(root, docker=docker)
         assert entry.exists()
+
+    def test_prunes_legacy_oci_receipt_with_extra_package_fields(
+        self,
+        root: Path,
+        tmp_path: Path,
+        docker: DockerRuntime,
+        calls: Path,
+        oci: PreparedOCIEnvironment,
+    ) -> None:
+        receipt = self._receipt(root, oci)
+        legacy = json.loads(receipt.read_text())
+        legacy["native"]["source"]["packages"] = [
+            {
+                "root": ".",
+                "name": "legacy",
+                "version": "0.1.0",
+                "top_level_modules": ["legacy"],
+                "source_fingerprint": "a" * 64,
+                "ignored_readme": "README.md",
+            }
+        ]
+        receipt.write_text(json.dumps(legacy))
+        self._images(
+            tmp_path, (oci.image_id, f"artisan-environment:{oci.payload_digest}")
+        )
+
+        result = prune_environments(root, older_than=timedelta(0), docker=docker)
+
+        assert result.failures == ()
+        assert result.removed == (f"oci/{'c' * 64}",)
+        assert self._removals(calls) == [f"image rm {oci.image_id}"]
+        assert not receipt.parent.exists()
+
+
+def test_prune_package_stat_preserves_live_or_referenced_and_removes_orphans(
+    root: Path, tmp_path: Path
+) -> None:
+    stat_dir = root / "package-stat"
+    stat_dir.mkdir(parents=True)
+    live_dir = tmp_path / "live_pkg"
+    live_dir.mkdir()
+    deleted_dir_ref = tmp_path / "deleted_but_referenced"
+    deleted_dir_orphan = tmp_path / "deleted_orphan"
+
+    live_stat = stat_dir / ("1" * 64 + ".json")
+    live_stat.write_text(
+        json.dumps({"pkg_root": str(live_dir), "wheel_sha256": "a" * 64})
+    )
+    referenced_stat = stat_dir / ("2" * 64 + ".json")
+    referenced_stat.write_text(
+        json.dumps({"pkg_root": str(deleted_dir_ref), "wheel_sha256": "b" * 64})
+    )
+    orphan_stat = stat_dir / ("3" * 64 + ".json")
+    orphan_stat.write_text(
+        json.dumps({"pkg_root": str(deleted_dir_orphan), "wheel_sha256": "c" * 64})
+    )
+    corrupt_stat = stat_dir / ("4" * 64 + ".json")
+    corrupt_stat.write_text("{not-json")
+
+    # Keep a fresh target referencing wheel_sha256 = "b" * 64 (held in use so it survives older_than=0).
+    deps = _dependencies(root, "e", days_unused=0)
+    target_dir = _entry(root, "targets", "f", days_unused=0)
+    (target_dir / NATIVE_BINDING_FILENAME).write_text(
+        json.dumps(
+            {
+                "workspace": str(deps),
+                "wheels": [{"sha256": "b" * 64}],
+                "source": {"packages": [{"wheel_sha256": "b" * 64}]},
+            }
+        )
+    )
+    use_entry(target_dir)
+    use_entry(deps)
+
+    dry = prune_environments(root, older_than=timedelta(0), dry_run=True)
+    assert set(dry.removed) == {
+        f"package-stat/{orphan_stat.name}",
+        f"package-stat/{corrupt_stat.name}",
+    }
+    assert set(dry.kept) >= {
+        f"package-stat/{live_stat.name}",
+        f"package-stat/{referenced_stat.name}",
+    }
+    assert dry.unrecognized == ()
+    assert orphan_stat.exists()
+
+    applied = prune_environments(root, older_than=timedelta(0))
+    assert applied.removed == dry.removed
+    assert applied.freed_bytes == dry.freed_bytes
+    assert applied.unrecognized == ()
+    assert live_stat.exists()
+    assert referenced_stat.exists()
+    assert not orphan_stat.exists()
+    assert not corrupt_stat.exists()
 
 
 PREPARE_LOOP = """

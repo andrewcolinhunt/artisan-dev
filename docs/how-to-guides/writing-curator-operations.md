@@ -769,8 +769,9 @@ finalized artifact streams without creating new artifacts. The `children`
 stream passes through unchanged under the `"children"` output role, and later
 steps see the declared parent edges. `params={"pairing": ...}` is required
 (`GroupByStrategy.ZIP`, `GroupByStrategy.NAME`, or
-`GroupByStrategy.CROSS_PRODUCT`; `GroupByStrategy.LINEAGE` is rejected because
-`DeclareLineage` creates lineage rather than consuming it):
+`GroupByStrategy.CROSS_PRODUCT`; `GroupByStrategy.ANCESTOR_DESCENDANT` and
+`GroupByStrategy.COMMON_ANCESTOR` are rejected because `DeclareLineage` creates
+lineage rather than consuming it):
 
 ```python
 from artisan.operations.curator import DeclareLineage

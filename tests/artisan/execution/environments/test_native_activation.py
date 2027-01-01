@@ -21,7 +21,7 @@ from artisan.execution.compute.prepared import (
     PreparedCommandEnvironment,
     PreparedExecuteRouter,
 )
-from artisan.execution.environments.local_packages import source_tree_fingerprint
+from artisan.execution.environments.local_packages import discover_package_inputs
 from artisan.execution.environments.native import (
     lookup_native_environment,
     prepare_native_environment,
@@ -206,13 +206,13 @@ def test_live_static_capture_and_full_env_parity_with_pythonless_prefix(
     )
     assert record.env["LD_LIBRARY_PATH"] == str(target.prefix / "lib")
 
-    # Sidecar must be excluded from EnvironmentSource and source_tree_fingerprint.
+    # Sidecar must be excluded from EnvironmentSource and discover_package_inputs.
     inputs = read_environment_inputs(declaration, platform=target.platform)
     captured = capture_environment_source(inputs)
     assert NATIVE_ACTIVATION_FILENAME not in {f.path for f in captured.source.files}
-    before_fp = source_tree_fingerprint(tmp_path / "source")
+    before_entries = discover_package_inputs(tmp_path / "source").entries
     (tmp_path / "source" / NATIVE_ACTIVATION_FILENAME).write_text("{}")
-    assert source_tree_fingerprint(tmp_path / "source") == before_fp
+    assert discover_package_inputs(tmp_path / "source").entries == before_entries
     (tmp_path / "source" / NATIVE_ACTIVATION_FILENAME).unlink()
     assert lookup_native_environment(declaration, cache_root=cache_root) == target
 
@@ -768,14 +768,12 @@ def test_activation_pointing_at_omitted_readme_fails_fast_unless_in_assets(
     def _fake_build(
         inputs: EnvironmentInputs, output_dir: Path, **_kwargs: object
     ) -> BuiltLocalPackages:
-        root = Path(inputs.declaration.manifest).parent
         pkg = LocalPackageSource(
             root=".",
             name="demo",
             version="0.1.0",
             top_level_modules=("demo",),
-            source_fingerprint=source_tree_fingerprint(root, ignored_readme=readme_rel),
-            ignored_readme=readme_rel,
+            wheel_sha256="c" * 64,
         )
         wheel = DerivedWheel(
             name="demo",
@@ -819,7 +817,6 @@ def test_activation_pointing_at_omitted_readme_fails_fast_unless_in_assets(
         patch.object(native, "build_local_packages", side_effect=_fake_build),
         patch.object(native, "capture_environment_source", side_effect=_fake_capture),
         patch.object(native, "create_code_layer"),
-        patch.object(native, "verify_current_source"),
         patch.object(native, "publish_native_environment"),
         patch.object(native, "_verify_binding", return_value=SimpleNamespace()),
     ):

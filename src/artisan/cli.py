@@ -181,6 +181,27 @@ def _build_parser() -> argparse.ArgumentParser:
     replay.add_argument("--staging-root")
     replay.add_argument("--local-runner", action="store_true")
     replay.add_argument(
+        "--worker-manifest",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="Path to pixi.toml or pyproject.toml defining the worker Pixi environment",
+    )
+    replay.add_argument(
+        "--worker-env",
+        default=None,
+        metavar="NAME",
+        help="Pixi environment name inside --worker-manifest (defaults to 'default')",
+    )
+    replay.add_argument(
+        "--extra-package",
+        action="append",
+        default=[],
+        type=Path,
+        metavar="PATH",
+        help="PEP 517 package directory layered onto the worker environment (repeatable)",
+    )
+    replay.add_argument(
         "--runtime",
         action="append",
         default=[],
@@ -189,6 +210,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     replay.add_argument("--allow-code-change", action="store_true")
     replay.set_defaults(func=_execution_replay)
+
+    inspect_exec = execution_sub.add_parser(
+        "inspect",
+        help="Inspect metadata, invocations, commands, tool output, and callbacks for one execution",
+    )
+    inspect_exec.add_argument("execution_run_id", help="Committed execution run id")
+    _add_store_args(inspect_exec)
+    inspect_exec.set_defaults(func=_execution_inspect)
 
     store_parser = sub.add_parser("store", help="Persisted store commands")
     store_sub = store_parser.add_subparsers(dest="store_command", required=True)
@@ -688,6 +717,71 @@ def _runs(args: argparse.Namespace) -> int:
     return _emit(args, payload)
 
 
+def _format_status_human(status: Any) -> str:
+    """Render a compact human-readable table for ``artisan status``."""
+    from artisan.orchestration.run_status import format_step_progress
+
+    run_header = (
+        f"Run: {status.pipeline_run_id} ({status.run_name})"
+        if status.run_name is not None
+        else f"Run: {status.pipeline_run_id}"
+    )
+    status_label = status.status.value if status.status is not None else "unknown"
+    if status.has_failures:
+        status_label += " [has failures]"
+    started = status.started_at or "-"
+    ended = status.ended_at or ("running" if status.status is not None else "-")
+    summary_line = (
+        f"Status: {status_label}  Steps: {status.step_count}  "
+        f"Started: {started}  Ended: {ended}"
+    )
+    lines = [run_header, summary_line]
+    if not status.steps:
+        lines.append("(no steps recorded)")
+    else:
+        headers = ("step", "step_name", "status", "progress", "produced", "duration")
+        rows: list[tuple[str, str, str, str, str, str]] = []
+        for step in status.steps:
+            progress = format_step_progress(step)
+            status_cell = step.status.value
+            if step.skip_reason:
+                status_cell += f" ({step.skip_reason})"
+            if step.cancellation_status is not None:
+                cancel_note = f"cancel:{step.cancellation_status.value}"
+                if step.ownership_resolved and progress == "-":
+                    cancel_note += ", resolved"
+                status_cell += f" [{cancel_note}]"
+            rows.append(
+                (
+                    str(step.step_number),
+                    step.step_name,
+                    status_cell,
+                    progress,
+                    step.produced,
+                    step.duration,
+                )
+            )
+        widths = [
+            max(len(headers[i]), *(len(row[i]) for row in rows))
+            for i in range(len(headers))
+        ]
+        lines.append("")
+        lines.append(
+            "  ".join(headers[i].ljust(widths[i]) for i in range(len(headers))).rstrip()
+        )
+        lines.append("  ".join("-" * widths[i] for i in range(len(headers))))
+        for row in rows:
+            lines.append(
+                "  ".join(row[i].ljust(widths[i]) for i in range(len(headers))).rstrip()
+            )
+    lines.append("")
+    lines.append(
+        "Use --json or Python run_status() for full per-step diagnostics "
+        "(step_run_id, cache_reuse, active_progress)."
+    )
+    return "\n".join(lines)
+
+
 def _status(args: argparse.Namespace) -> int:
     """Show run rollup, Layer A unit progress, and bounded Layer B heartbeats."""
 
@@ -715,7 +809,7 @@ def _status(args: argparse.Namespace) -> int:
             storage=storage,
         )
 
-    return _emit(args, payload)
+    return _emit(args, payload, format_human=_format_status_human)
 
 
 def _format_failures_table(frame: Any) -> str:
@@ -750,17 +844,18 @@ def _provenance(args: argparse.Namespace) -> int:
     def payload() -> Any:
         from artisan.errors import ArtisanError, ErrorCode
         from artisan.provenance import provenance_edges
-        from artisan.storage.core.provenance_store import ProvenanceStore
 
         delta_root = _require_delta_root(args)
         storage = _storage_config(args)
-        store = ProvenanceStore(
+        result = provenance_edges(
             delta_root,
-            fs=storage.filesystem(),
-            storage_options=storage.delta_storage_options(),
+            args.artifact_id,
+            direction=args.direction,
+            depth=args.depth,
             files_root=args.files_root,
+            storage=storage,
         )
-        if args.artifact_id not in store.load_type_map([args.artifact_id]):
+        if result.artifact_type is None:
             raise ArtisanError(
                 ErrorCode.OUTCOME_SELECTION_INVALID,
                 f"Artifact {args.artifact_id!r} was not found in committed store outputs",
@@ -771,14 +866,7 @@ def _provenance(args: argparse.Namespace) -> int:
                     "truncated IDs."
                 ),
             )
-        return provenance_edges(
-            delta_root,
-            args.artifact_id,
-            direction=args.direction,
-            depth=args.depth,
-            files_root=args.files_root,
-            storage=storage,
-        )
+        return result
 
     return _emit(args, payload)
 
@@ -849,44 +937,138 @@ def _suppress_replay_display() -> Iterator[None]:
         artisan_logger.removeHandler(null_handler)
 
 
+def _resolve_cli_replay_definition(spec: str) -> Any:
+    """Resolve one explicit CLI ``module:qualname`` replay definition with an actionable hint."""
+    from artisan.errors import ArtisanError, ErrorCode
+    from artisan.registry.resolve import resolve_definition
+
+    try:
+        return resolve_definition(spec)
+    except (ImportError, AttributeError, TypeError, ValueError) as exc:
+        module_part = spec.partition(":")[0].strip()
+        top_pkg = module_part.split(".", 1)[0] if module_part else ""
+        hint_parts = [f"Could not import {spec!r}."]
+        if top_pkg:
+            hint_parts.append(
+                f"Run replay from an environment with package {top_pkg!r} installed "
+                f"(and pass --load-module {top_pkg} if it registers application types)."
+            )
+        raise ArtisanError(
+            ErrorCode.REPLAY_DEPENDENCY_UNAVAILABLE,
+            f"Explicit replay definition {spec!r} could not be loaded: {exc}",
+            error_type="config",
+            hint=" ".join(hint_parts),
+        ) from None
+
+
+def _build_replay_runner(
+    args: argparse.Namespace,
+    *,
+    delta_root: str,
+    storage: StorageConfig,
+    operation: Any,
+    definitions: tuple[Any, ...],
+) -> Any:
+    """Validate worker-environment flags and build the requested replay runner."""
+    from artisan.errors import ArtisanError, ErrorCode
+    from artisan.orchestration.replay import prepare_local_replay_runner
+    from artisan.orchestration.runners import LocalRunner
+    from artisan.schemas.operation_config.environment import Environment
+
+    if args.worker_manifest is None:
+        if args.worker_env is not None or args.extra_package:
+            raise ArtisanError(
+                ErrorCode.REPLAY_CONFIGURATION_INVALID,
+                "--worker-env and --extra-package require --worker-manifest",
+                error_type="config",
+                hint=(
+                    "Pass --worker-manifest <path/to/pixi.toml> alongside "
+                    "--worker-env or --extra-package."
+                ),
+            )
+        return LocalRunner() if args.local_runner else None
+
+    manifest = args.worker_manifest.resolve()
+    if not manifest.is_file():
+        raise ArtisanError(
+            ErrorCode.REPLAY_CONFIGURATION_INVALID,
+            f"--worker-manifest file does not exist: {manifest}",
+            error_type="config",
+            hint="Pass an existing pixi.toml or pyproject.toml file to --worker-manifest.",
+        )
+    extra_packages: list[Path] = []
+    for pkg in args.extra_package:
+        resolved_pkg = pkg.resolve()
+        if not resolved_pkg.is_dir():
+            raise ArtisanError(
+                ErrorCode.REPLAY_CONFIGURATION_INVALID,
+                f"--extra-package directory does not exist: {resolved_pkg}",
+                error_type="config",
+                hint="Pass an existing PEP 517 package directory to --extra-package.",
+            )
+        extra_packages.append(resolved_pkg)
+    try:
+        env = Environment.from_pixi(
+            manifest,
+            name=args.worker_env or "default",
+            extra_packages=extra_packages,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        raise ArtisanError(
+            ErrorCode.REPLAY_CONFIGURATION_INVALID,
+            str(exc),
+            error_type="config",
+        ) from exc
+    return prepare_local_replay_runner(
+        args.execution_run_id,
+        delta_root=delta_root,
+        runner=LocalRunner(environment=env),
+        operation=operation,
+        definitions=definitions,
+        application_modules=args.application_modules,
+        files_root=args.files_root,
+        storage=storage,
+    )
+
+
 def _execution_replay(args: argparse.Namespace) -> int:
     """Emit one diagnostic boundary result using explicit trusted definitions."""
-    from artisan.errors import ArtisanError, ErrorCode
     from artisan.orchestration import replay_execution
-    from artisan.orchestration.runners import LocalRunner
-    from artisan.registry.resolve import resolve_definition
     from artisan.schemas.orchestration.step_lifecycle import StepStatus
 
     outcome = None
 
     def payload() -> Any:
         nonlocal outcome
+        delta_root = _require_delta_root(args)
         storage = _storage_config(args)
         runtime = _runtime_replacements(args.runtime)
-        try:
-            operation = (
-                resolve_definition(args.operation)
-                if args.operation is not None
-                else None
-            )
-            definitions = tuple(resolve_definition(item) for item in args.definition)
-        except (ImportError, AttributeError, TypeError, ValueError):
-            raise ArtisanError(
-                ErrorCode.REPLAY_DEPENDENCY_UNAVAILABLE,
-                "Explicit replay definitions could not be loaded",
-                error_type="config",
-            ) from None
+        operation = (
+            _resolve_cli_replay_definition(args.operation)
+            if args.operation is not None
+            else None
+        )
+        definitions = tuple(
+            _resolve_cli_replay_definition(item) for item in args.definition
+        )
+        step_runner = _build_replay_runner(
+            args,
+            delta_root=delta_root,
+            storage=storage,
+            operation=operation,
+            definitions=definitions,
+        )
         display_guard = _suppress_replay_display() if args.json else nullcontext()
         with display_guard:
             outcome = replay_execution(
                 args.execution_run_id,
-                delta_root=_require_delta_root(args),
+                delta_root=delta_root,
                 files_root=args.files_root,
                 storage=storage,
                 operation=operation,
                 definitions=definitions,
                 application_modules=args.application_modules,
-                step_runner=LocalRunner() if args.local_runner else None,
+                step_runner=step_runner,
                 runtime_replacements=runtime,
                 allow_code_change=args.allow_code_change,
                 working_root=Path(args.debug_root).resolve(),
@@ -901,6 +1083,171 @@ def _execution_replay(args: argparse.Namespace) -> int:
             or outcome.diagnostic_status != "complete"
         )
     return code
+
+
+def _tail_tool_output(
+    text: str, *, max_lines: int = 40, max_bytes: int = 4096
+) -> tuple[str, int, int]:
+    """Return ``(shown, omitted_lines, omitted_bytes)`` tail-bounded for human output."""
+    encoded = text.encode("utf-8")
+    all_lines = text.splitlines()
+    if len(all_lines) <= max_lines and len(encoded) <= max_bytes:
+        return text, 0, 0
+    kept: list[str] = []
+    byte_total = 0
+    for line in reversed(all_lines[-max_lines:]):
+        line_bytes = len(line.encode("utf-8")) + (1 if kept else 0)
+        if kept and byte_total + line_bytes > max_bytes:
+            break
+        if not kept and line_bytes > max_bytes:
+            tail = line.encode("utf-8")[-max_bytes:].decode("utf-8", errors="ignore")
+            kept.append(tail)
+            byte_total = len(tail.encode("utf-8"))
+            break
+        kept.append(line)
+        byte_total += line_bytes
+    kept.reverse()
+    shown = "\n".join(kept)
+    omitted_lines = max(0, len(all_lines) - len(kept))
+    omitted_bytes = max(0, len(encoded) - len(shown.encode("utf-8")))
+    return shown, omitted_lines, omitted_bytes
+
+
+def _format_execution_inspect_human(inspection: Any) -> str:
+    """Render a compact human-readable report for ``artisan execution inspect``."""
+    duration = (
+        f"{inspection.duration_seconds:.3f}s"
+        if inspection.duration_seconds is not None
+        else "-"
+    )
+    status_line = inspection.status
+    if inspection.outcome is not None:
+        status_line += f"  outcome={inspection.outcome}"
+    if inspection.cleanup is not None:
+        status_line += f"  cleanup={inspection.cleanup}"
+    diag_line = inspection.diagnostics_status
+    if inspection.omitted_invocations:
+        diag_line += f" ({inspection.omitted_invocations} invocations omitted)"
+    lines = [
+        f"Execution:   {inspection.execution_run_id}",
+        f"Run:         {inspection.pipeline_run_id}",
+        f"Step:        {inspection.step_number} ({inspection.step_name})  "
+        f"attempt={inspection.step_run_id}  unit={inspection.unit_index}",
+        f"Operation:   {inspection.operation_name} ({inspection.operation_class})",
+        f"Status:      {status_line}",
+        f"Backend:     {inspection.compute_backend}",
+        f"Duration:    {duration}",
+        f"Diagnostics: {diag_line}",
+    ]
+    if inspection.error:
+        lines.append(f"Error:       {inspection.error}")
+    if inspection.gpu_host is not None:
+        gpu = inspection.gpu_host
+        models = ", ".join(gpu.device_models) if gpu.device_models else "GPU"
+        lines.append(
+            f"GPU:         {gpu.device_count}x {models} (driver {gpu.driver_version})"
+        )
+    if inspection.execution_resources is not None:
+        res = inspection.execution_resources
+        lines.append(
+            f"Resources:   provider={res.provider}, cpu={res.milli_cpu}m, "
+            f"mem={res.memory_mb}MB, gpu={res.gpu_count}x{res.gpu_type}, "
+            f"timeout={res.timeout_seconds}s, image={res.image_id}"
+        )
+
+    lines.append("")
+    if not inspection.invocations:
+        state = (
+            "unavailable" if inspection.diagnostics_status == "unavailable" else "none"
+        )
+        lines.append(f"Invocations: {state}")
+    else:
+        lines.append(f"Invocations ({len(inspection.invocations)}):")
+        for inv in inspection.invocations:
+            call_path = "/".join(inv.call_path) if inv.call_path else "<root>"
+            outcome = "succeeded" if inv.succeeded else "failed"
+            lines.append(
+                f"  {call_path} — {inv.operation_name} v{inv.operation_version} "
+                f"({outcome}, {inv.duration_seconds:.3f}s)"
+            )
+            if inv.phase or inv.error:
+                phase_part = f"phase={inv.phase}  " if inv.phase else ""
+                err_part = f"error={inv.error}" if inv.error else ""
+                lines.append(f"    {phase_part}{err_part}".rstrip())
+            recording = inv.commands
+            if recording.commands:
+                for cmd in recording.commands:
+                    env_id = ", ".join(
+                        f"{key}={val}"
+                        for key, val in sorted(cmd.environment.identity.items())
+                    )
+                    env_desc = (
+                        f"{cmd.environment.type} ({env_id})"
+                        if env_id
+                        else cmd.environment.type
+                    )
+                    argv = " ".join(cmd.requested_argv)
+                    lines.append(
+                        f"    Command [{cmd.invocation}.{cmd.sequence}] "
+                        f"({cmd.outcome}, rc={cmd.returncode}, env={env_desc}): {argv}"
+                    )
+            elif recording.status != "complete":
+                lines.append(f"    Commands: {recording.status}")
+            else:
+                lines.append("    Commands: none")
+            if recording.omitted_commands:
+                lines.append(f"    ({recording.omitted_commands} commands omitted)")
+            if inv.tool_output:
+                shown, omitted_lines, omitted_bytes = _tail_tool_output(inv.tool_output)
+                lines.append("    Tool output:")
+                if omitted_lines or omitted_bytes:
+                    lines.append(
+                        f"      ... ({omitted_lines} earlier lines / "
+                        f"{omitted_bytes} bytes omitted; use --json for full output)"
+                    )
+                for output_line in shown.splitlines():
+                    lines.append(f"      {output_line}")
+
+    lines.append("")
+    if not inspection.callbacks:
+        lines.append("Callbacks: none")
+    else:
+        lines.append(f"Callbacks ({len(inspection.callbacks)}):")
+        for cb in inspection.callbacks:
+            cb_outcome = "succeeded" if cb.succeeded else "failed"
+            cb_line = (
+                f"  [{cb.selection_key}] {cb.operation_name} v{cb.operation_version} "
+                f"({cb_outcome}, {cb.duration_seconds:.3f}s)"
+            )
+            if cb.error:
+                cb_line += f"  error={cb.error}"
+            lines.append(cb_line)
+
+    lines.append("")
+    lines.append(
+        "Use --json or Python inspect_delivery_diagnostics() / inspect_commands() "
+        "for full structured diagnostics."
+    )
+    return "\n".join(lines)
+
+
+def _execution_inspect(args: argparse.Namespace) -> int:
+    """Inspect metadata, commands, tool output, and callbacks for one execution."""
+
+    def payload() -> Any:
+        from artisan.storage.io.retained_store import open_configured_store
+        from artisan.visualization.retained_inspect import retained_execution_inspection
+
+        delta_root = _require_delta_root(args)
+        storage = _storage_config(args)
+        committer = open_configured_store(
+            delta_root,
+            files_root=args.files_root,
+            storage=storage,
+        )
+        return retained_execution_inspection(committer, args.execution_run_id)
+
+    return _emit(args, payload, format_human=_format_execution_inspect_human)
 
 
 def _runtime_replacements(values: Sequence[str]) -> dict[str, str]:

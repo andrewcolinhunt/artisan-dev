@@ -109,20 +109,21 @@ class TestOutput:
 
 
 class TestDone:
-    """Tests for StepFuture.done property."""
+    """Tests for StepFuture.done() method."""
 
     def test_done_before_completion(self):
         """False when future not completed."""
         cf = Future()
         future = _make_future(cf_future=cf)
-        assert future.done is False
+        assert callable(future.done)
+        assert future.done() is False
 
     def test_done_after_completion(self):
         """True after set_result."""
         cf = Future()
         cf.set_result(_make_result())
         future = _make_future(cf_future=cf)
-        assert future.done is True
+        assert future.done() is True
 
 
 class TestStatus:

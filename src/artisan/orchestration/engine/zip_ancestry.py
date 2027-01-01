@@ -8,6 +8,10 @@ from dataclasses import dataclass
 from graphlib import TopologicalSorter
 from itertools import permutations
 
+from artisan.execution.inputs.common_ancestor_matching import (
+    CommonAncestorMatch,
+    match_by_common_ancestor,
+)
 from artisan.orchestration.engine.pipeline_inputs import StoredInput
 from artisan.schemas.provenance.projection import AcceptedOccurrence
 from artisan.storage.core.artifact_store import ArtifactStore
@@ -44,7 +48,8 @@ def check_zip_ancestry(
         streams: Paired items by input role. Unequal lengths are not judged.
         committer: Store that recorded the items.
         setting: Name of the caller's pairing setting, for the error message.
-        lineage: Whether that setting accepts LINEAGE.
+        lineage: Whether that setting accepts ancestry strategies
+            (``ANCESTOR_DESCENDANT`` and ``COMMON_ANCESTOR``).
 
     Raises:
         ValueError: If any pair is wrong. The message names one and says how to
@@ -66,16 +71,39 @@ def check_zip_ancestry(
     parents.update(ancestry.parents.items())
     misplaced = misplaced_pairs(references, parents)
     if misplaced:
-        by_lineage = None
-        if lineage and len(streams) == 2:
-            left, right = (
-                [None if item is None else ancestry.selected[item] for item in items]
-                for items in references.values()
+        by_ancestor_descendant: bool | None = None
+        common_ancestor_pairs_once: bool | None = None
+        common_ancestor_match: CommonAncestorMatch | None = None
+        if lineage:
+            canonical_streams = {
+                role: [
+                    None if item is None else ancestry.selected[item] for item in items
+                ]
+                for role, items in references.items()
+            }
+            if len(streams) == 2:
+                left, right = canonical_streams.values()
+                by_ancestor_descendant = _ancestor_descendant_pairs_once(
+                    left, right, ancestry.parents
+                )
+            else:
+                by_ancestor_descendant = False
+            common_ancestor_pairs_once, common_ancestor_match = _common_ancestor_fit(
+                canonical_streams, ancestry.parents
             )
-            by_lineage = _lineage_pairs_once(left, right, ancestry.parents)
         ids = {role: list(map(_known_id, items)) for role, items in streams.items()}
         names = _names(ids, committer)
-        raise ValueError(_message(ids, names, misplaced, setting, by_lineage))
+        raise ValueError(
+            _message(
+                ids,
+                names,
+                misplaced,
+                setting,
+                by_ancestor_descendant=by_ancestor_descendant,
+                common_ancestor_pairs_once=common_ancestor_pairs_once,
+                common_ancestor_match=common_ancestor_match,
+            )
+        )
 
 
 def _reference(item: object) -> AcceptedOccurrence | None:
@@ -253,12 +281,12 @@ def _single_bits(bits: int) -> Iterator[int]:
         bits ^= lowest
 
 
-def _lineage_pairs_once[T](
+def _ancestor_descendant_pairs_once[T](
     left: Sequence[T | None],
     right: Sequence[T | None],
     parents: Mapping[T, Sequence[T]],
 ) -> bool:
-    """Return whether LINEAGE would give every item exactly one partner.
+    """Return whether ANCESTOR_DESCENDANT would give every item one partner.
 
     It pairs each item of the descending stream with its nearest ancestor in the
     other stream, and needs a recorded producer for every item.
@@ -273,6 +301,39 @@ def _lineage_pairs_once[T](
         above, below = below, above
     matches = [_nearest({item}, above, parents) for item in below]
     return all(len(found) == 1 for found in matches) and set().union(*matches) == above
+
+
+def _common_ancestor_fit[T](
+    streams: Mapping[str, Sequence[T | None]],
+    parents: Mapping[T, Sequence[T]],
+) -> tuple[bool, CommonAncestorMatch | None]:
+    """Check whether COMMON_ANCESTOR gives every item one partner, plus its fit."""
+    if len(streams) < 2 or any(
+        item is None for items in streams.values() for item in items
+    ):
+        return False, None
+    typed_streams: dict[str, list[T]] = {
+        role: [item for item in items if item is not None]
+        for role, items in streams.items()
+    }
+    try:
+        result = match_by_common_ancestor(typed_streams, parents)
+    except ValueError:
+        return False, None
+    expected = len(next(iter(typed_streams.values())))
+    pairs_once = len(result.tuples) == expected and not any(
+        result.unmatched_by_role.values()
+    )
+    return pairs_once, result
+
+
+def _common_ancestor_pairs_once[T](
+    streams: Mapping[str, Sequence[T | None]],
+    parents: Mapping[T, Sequence[T]],
+) -> bool:
+    """Return whether COMMON_ANCESTOR would give every item one partner."""
+    pairs_once, _ = _common_ancestor_fit(streams, parents)
+    return pairs_once
 
 
 def _descends[T](
@@ -298,9 +359,16 @@ def _message(
     names: Mapping[str, str],
     misplaced: Sequence[MisplacedPair],
     setting: str,
-    by_lineage: bool | None,
+    *,
+    by_ancestor_descendant: bool | None,
+    common_ancestor_pairs_once: bool | None,
+    common_ancestor_match: CommonAncestorMatch | None,
 ) -> str:
-    """Name one misplaced pair and a fix. ``by_lineage`` is None without LINEAGE."""
+    """Name one misplaced pair and a fix.
+
+    ``by_ancestor_descendant`` and ``common_ancestor_pairs_once`` are ``None``
+    when the caller's setting does not accept ancestry strategies.
+    """
     first = misplaced[0]
     item, partner, relative = (
         (role, streams[role][position] or "")
@@ -310,10 +378,15 @@ def _message(
             (first.partner_role, first.closer_position),
         )
     )
-    if by_lineage:
+    if by_ancestor_descendant:
         advice = (
             f"One of these streams descends from the other, so "
-            f"{setting}=GroupByStrategy.LINEAGE pairs them."
+            f"{setting}=GroupByStrategy.ANCESTOR_DESCENDANT pairs them."
+        )
+    elif common_ancestor_pairs_once:
+        advice = (
+            f"These streams descend from common ancestors, so "
+            f"{setting}=GroupByStrategy.COMMON_ANCESTOR pairs them."
         )
     elif _paired_by_name(streams, names, item[1], relative[1]):
         advice = (
@@ -325,8 +398,23 @@ def _message(
             "Pair the streams before items are dropped or reordered, rerun failed "
             "units, or run one operation on the other's output."
         )
-        if by_lineage is not None:
-            advice += " LINEAGE would not give every item exactly one partner here."
+        if by_ancestor_descendant is not None:
+            if (
+                common_ancestor_match is not None
+                and common_ancestor_match.tuples
+                and any(common_ancestor_match.unmatched_by_role.values())
+            ):
+                advice += (
+                    " Neither ANCESTOR_DESCENDANT nor COMMON_ANCESTOR would give "
+                    f"every item exactly one partner here (COMMON_ANCESTOR would "
+                    f"pair {len(common_ancestor_match.tuples)} tuple(s) and drop "
+                    "unmatched items)."
+                )
+            else:
+                advice += (
+                    " Neither ANCESTOR_DESCENDANT nor COMMON_ANCESTOR would give "
+                    "every item exactly one partner here."
+                )
     affected = len({pair.position for pair in misplaced})
     return (
         f"ZIP pairs items by position, and recorded ancestry shows that at least "

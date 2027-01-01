@@ -348,7 +348,12 @@ def test_oci_and_sif_lookup_hit_cache_across_readme_edits(
     docker: DockerRuntime,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from artisan.execution.environments.local_packages import source_tree_fingerprint
+    from artisan.execution.environments.local_packages import (
+        PackageStatRecord,
+        current_python_tag,
+        discover_package_inputs,
+        write_package_stat_record,
+    )
     from artisan.execution.environments.prepared_sif import (
         lookup_sif_source_environment,
     )
@@ -392,15 +397,13 @@ def test_oci_and_sif_lookup_hit_cache_across_readme_edits(
     )
     declaration = Environment.from_pixi(source_dir / "pyproject.toml")
     inputs = read_environment_inputs(declaration, platform="linux-64")
+    wheel_sha = "b" * 64
     pkg = LocalPackageSource(
         root=".",
         name="demo",
         version="0.1.0",
         top_level_modules=("demo",),
-        source_fingerprint=source_tree_fingerprint(
-            source_dir, ignored_readme="README.md", exclude_root_manifest=True
-        ),
-        ignored_readme="README.md",
+        wheel_sha256=wheel_sha,
     )
     captured = capture_environment_source(inputs, (pkg,))
     wheel = DerivedWheel(
@@ -408,7 +411,29 @@ def test_oci_and_sif_lookup_hit_cache_across_readme_edits(
         version="0.1.0",
         source_root=".",
         filename="demo-0.1.0-py3-none-any.whl",
-        sha256="b" * 64,
+        sha256=wheel_sha,
+    )
+    cache = tmp_path / "cache"
+    discovered = discover_package_inputs(source_dir, compute_racy_hashes=True)
+    write_package_stat_record(
+        cache,
+        PackageStatRecord(
+            pkg_root=str(source_dir.resolve()),
+            platform="linux-64",
+            python_tag=current_python_tag(),
+            captured_ns=discovered.captured_ns,
+            packaging_manifest_sha256=discovered.packaging_manifest_sha256,
+            watched_roots=discovered.watched_roots,
+            used_fallback=discovered.used_fallback,
+            entries=discovered.entries,
+            name="demo",
+            version="0.1.0",
+            top_level_modules=("demo",),
+            wheel_sha256=wheel_sha,
+            wheel_filename=wheel.filename,
+            requires_dist=(),
+            requires_python=">=3.12",
+        ),
     )
     oci_target = oci.model_copy(
         update={
@@ -423,7 +448,6 @@ def test_oci_and_sif_lookup_hit_cache_across_readme_edits(
             ),
         }
     )
-    cache = tmp_path / "cache"
     oci_binding = cache / "oci/demo/binding.json"
     oci_binding.parent.mkdir(parents=True)
     oci_binding.write_text(oci_target.model_dump_json())

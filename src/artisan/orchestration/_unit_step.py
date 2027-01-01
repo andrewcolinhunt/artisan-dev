@@ -70,6 +70,8 @@ from artisan.orchestration.runners.assignment import (
     AssignmentRunner,
     AssignmentSoftware,
     ConfiguredCallsSoftware,
+    RunnerSession,
+    runner_session_scope,
 )
 from artisan.schemas.enums import CachePolicy, FailurePolicy, TablePath
 from artisan.schemas.execution.admission import AdmissionReference
@@ -348,6 +350,7 @@ class UnitStep:
         dispatch: AssignmentDispatch,
         storage: StorageConfig | None = None,
         replay_resources: RunnerResources | None = None,
+        runner_session: RunnerSession | None = None,
     ) -> None:
         self.progress: StepProgress | None = None
         self._reuse: CacheReuse | None = None
@@ -357,6 +360,7 @@ class UnitStep:
         self.results = RetainedStepResults(tracker)
         self.reader = self.results.reader
         self.runner = runner
+        self._runner_session = runner_session
         self.dispatch = dispatch
         self.storage = StorageConfig() if storage is None else storage
         if isinstance(source, CapturedStepRequest):
@@ -1066,9 +1070,10 @@ class UnitStep:
             self.check_cancelled()
             self._launching = attempts
         try:
-            handles = self.runner.launch(
-                pack, software=software, dispatch=self._step_dispatch
-            )
+            with runner_session_scope(self._runner_session):
+                handles = self.runner.launch(
+                    pack, software=software, dispatch=self._step_dispatch
+                )
         except AssignmentLaunchError as error:
             with self.lock:
                 self._retain_owners(

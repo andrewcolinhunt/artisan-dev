@@ -517,3 +517,87 @@ def test_verified_bootstrap_rechecks_mutations_and_nested_scopes(
     completed = _run(source, site, tmp_path)
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert "mutation check passed" in completed.stdout
+
+
+def test_allow_unpackaged_bootstrap_accepts_loose_module_rejects_shadowing_and_strict_reuse(
+    tmp_path: Path, site: Path
+) -> None:
+    loose_dir = tmp_path / "loose"
+    loose_dir.mkdir()
+    (loose_dir / "loose_app.py").write_text("BOOTSTRAPPED = True\n")
+    (loose_dir / "pydantic.py").write_text("SHADOW = True\n")
+    ns_dir = loose_dir / "loose_ns" / "sub"
+    ns_dir.mkdir(parents=True)
+    (ns_dir / "app.py").write_text("NS_BOOTSTRAPPED = True\n")
+
+    source = f"""
+        import sys
+        from pathlib import Path
+        from artisan.execution.application_bootstrap import (
+            _bootstrap_worker_applications_with_proof,
+            bootstrap_worker_applications,
+            worker_application_scope,
+        )
+        from artisan.execution.runtime_compatibility import capture_runtime_compatibility
+        from artisan.schemas.execution.worker_transport import TRANSPORT_PACKAGES
+
+        loose = Path({str(loose_dir)!r})
+        sys.path.append(str(loose))
+        compat = capture_runtime_compatibility(TRANSPORT_PACKAGES)
+
+        # 1. Loose .py module succeeds under allow_unpackaged=True, fails under strict mode.
+        verified = _bootstrap_worker_applications_with_proof(
+            ("loose_app",),
+            qualified_modules=("loose_app",),
+            compatibility=compat,
+            allow_unpackaged=True,
+        )
+        assert verified is not None and verified.allow_unpackaged is True
+        assert sys.modules["loose_app"].BOOTSTRAPPED is True
+
+        # 2. Permissive proof MUST NOT satisfy a subsequent strict bootstrap check.
+        with worker_application_scope(("loose_app",), verified=verified):
+            try:
+                bootstrap_worker_applications(
+                    ("loose_app",),
+                    qualified_modules=("loose_app",),
+                    compatibility=compat,
+                    allow_unpackaged=False,
+                )
+            except ValueError as exc:
+                assert "outside qualified worker code" in str(exc)
+            else:
+                raise AssertionError("permissive proof satisfied strict bootstrap")
+
+        # 3. Namespace package succeeds under allow_unpackaged=True, fails under strict mode.
+        ns_verified = _bootstrap_worker_applications_with_proof(
+            ("loose_ns.sub.app",),
+            qualified_modules=("loose_ns.sub.app",),
+            compatibility=compat,
+            allow_unpackaged=True,
+        )
+        assert ns_verified is not None
+        assert sys.modules["loose_ns.sub.app"].NS_BOOTSTRAPPED is True
+
+        # 4. Shadowing an installed distribution NOT in compatibility.packages is still rejected!
+        compat_no_pydantic = compat.model_copy(
+            update={{"packages": tuple(p for p in compat.packages if p.name != "pydantic")}}
+        )
+        sys.path.insert(0, str(loose))
+        sys.modules.pop("pydantic", None)
+        try:
+            bootstrap_worker_applications(
+                ("pydantic",),
+                qualified_modules=("pydantic",),
+                compatibility=compat_no_pydantic,
+                allow_unpackaged=True,
+            )
+        except ValueError as exc:
+            assert "outside qualified worker code" in str(exc) or "differs from its import path" in str(exc)
+        else:
+            raise AssertionError("shadowing installed pydantic was not rejected")
+        print("unpackaged bootstrap checks passed")
+    """
+    completed = _run(source, site, tmp_path)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert "unpackaged bootstrap checks passed" in completed.stdout

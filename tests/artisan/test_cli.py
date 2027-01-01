@@ -412,7 +412,8 @@ class TestRuns:
         payload = json.loads(capsys.readouterr().out)
         by_id = {item["pipeline_run_id"]: item for item in payload["items"]}
         assert set(by_id) == {"run-a", "run-b"}
-        assert by_id["run-a"]["last_status"] == "skipped"
+        assert by_id["run-a"]["status"] == "skipped"
+        assert by_id["run-a"]["has_failures"] is False
         assert by_id["run-a"]["started_at"]
 
     def test_env_var_fallback(self, tmp_path, capsys, monkeypatch):
@@ -501,21 +502,26 @@ class TestProvenance:
     ):
         from artisan.provenance.reader import ProvenanceEdges
 
-        edges = [{"source_artifact_id": "a" * 32, "target_artifact_id": "b" * 32}]
+        edges = [
+            {
+                "source_artifact_id": "a" * 32,
+                "source_artifact_type": "csv",
+                "source_original_name": "input_a",
+                "target_artifact_id": "b" * 32,
+                "target_artifact_type": "metric",
+                "target_original_name": "score_b",
+            }
+        ]
         read = MagicMock(
             return_value=ProvenanceEdges(
                 artifact_id="b" * 32,
+                artifact_type="metric",
+                original_name="score_b",
                 direction=direction,
                 depth=depth,
                 edges=edges,
                 truncated=truncated,
             )
-        )
-        store = MagicMock()
-        store.load_type_map.return_value = {"b" * 32: "csv"}
-        monkeypatch.setattr(
-            "artisan.storage.core.provenance_store.ProvenanceStore",
-            MagicMock(return_value=store),
         )
         monkeypatch.setattr("artisan.provenance.provenance_edges", read)
         assert (
@@ -535,6 +541,8 @@ class TestProvenance:
             == 0
         )
         payload = json.loads(capsys.readouterr().out)
+        assert payload["artifact_type"] == "metric"
+        assert payload["original_name"] == "score_b"
         assert payload["edges"] == edges
         assert payload["truncated"] is truncated
         assert read.call_args.kwargs["direction"] == direction
@@ -594,6 +602,8 @@ class TestProvenance:
         )
         payload = json.loads(capsys.readouterr().out)
         assert payload["artifact_id"] == artifact_id
+        assert payload["artifact_type"] == "csv"
+        assert payload["original_name"] is not None
         assert payload["edges"] == []
 
         assert (
@@ -1122,3 +1132,373 @@ class TestReuse:
         assert rc == 1
         envelope = json.loads(capsys.readouterr().out)
         assert envelope["code"] == "outcome_selection_invalid"
+
+
+class TestStatus:
+    """artisan status compact human table and regularized JSON."""
+
+    def test_human_table_omits_false_ownership_and_formats_flags(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from artisan.orchestration.run_status import RunStatus, RunStepStatus
+        from artisan.schemas.orchestration.step_lifecycle import (
+            CancellationStatus,
+            StepStatus,
+        )
+
+        status_model = RunStatus(
+            pipeline_run_id="run-123",
+            run_name="my-pipeline",
+            status=StepStatus.SUCCEEDED,
+            has_failures=True,
+            step_count=4,
+            started_at="2027-01-01T00:00:00+00:00",
+            ended_at="2027-01-01T00:05:00+00:00",
+            steps=[
+                RunStepStatus(
+                    step_number=0,
+                    step_name="gen",
+                    status=StepStatus.SUCCEEDED,
+                    produced="3 csv",
+                    duration="1.2s",
+                    total_units=1,
+                    accepted_units=1,
+                    ownership_resolved=False,
+                ),
+                RunStepStatus(
+                    step_number=1,
+                    step_name="skip_me",
+                    status=StepStatus.SKIPPED,
+                    skip_reason="empty_inputs",
+                    produced="-",
+                    duration="0.0s",
+                ),
+                RunStepStatus(
+                    step_number=2,
+                    step_name="cancel_with_units",
+                    status=StepStatus.FAILED,
+                    cancellation_status=CancellationStatus.UNKNOWN,
+                    ownership_resolved=True,
+                    produced="-",
+                    duration="2.0s",
+                    total_units=2,
+                    accepted_units=0,
+                    failed_units=2,
+                ),
+                RunStepStatus(
+                    step_number=3,
+                    step_name="cancel_no_units",
+                    status=StepStatus.CANCELLED,
+                    cancellation_status=CancellationStatus.UNKNOWN,
+                    ownership_resolved=True,
+                    produced="-",
+                    duration="0.1s",
+                ),
+            ],
+        )
+        import importlib
+
+        run_status_mod = importlib.import_module("artisan.orchestration.run_status")
+        monkeypatch.setattr(
+            run_status_mod,
+            "run_status",
+            MagicMock(return_value=status_model),
+        )
+
+        rc = main(["status", "--delta-root", str(tmp_path), "--run", "run-123"])
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "Run: run-123 (my-pipeline)" in out
+        assert "Status: succeeded [has failures]" in out
+        assert "ownership_resolved" not in out
+        assert "skipped (empty_inputs)" in out
+        assert "Use --json or Python run_status()" in out
+
+        # cancel_with_units: progress has "(2 failed, resolved)", status must NOT duplicate "resolved"
+        line_with_units = next(
+            line for line in out.splitlines() if "cancel_with_units" in line
+        )
+        assert "[cancel:unknown]" in line_with_units
+        assert line_with_units.count("resolved") == 1
+
+        # cancel_no_units: progress is "-", status carries "[cancel:unknown, resolved]"
+        line_no_units = next(
+            line for line in out.splitlines() if "cancel_no_units" in line
+        )
+        assert "[cancel:unknown, resolved]" in line_no_units
+        assert line_no_units.count("resolved") == 1
+
+        # JSON output uses regularized fields
+        rc_json = main(
+            ["status", "--delta-root", str(tmp_path), "--run", "run-123", "--json"]
+        )
+        assert rc_json == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["run_name"] == "my-pipeline"
+        assert payload["status"] == "succeeded"
+        assert payload["has_failures"] is True
+        assert payload["steps"][0]["step_name"] == "gen"
+        assert "last_status" not in payload
+        assert "name" not in payload["steps"][0]
+
+    def test_human_table_omits_run_name_when_none(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from artisan.orchestration.run_status import RunStatus
+        from artisan.schemas.orchestration.step_lifecycle import StepStatus
+
+        status_model = RunStatus(
+            pipeline_run_id="replay-run",
+            run_name=None,
+            status=StepStatus.SUCCEEDED,
+            has_failures=False,
+            step_count=0,
+            started_at="2027-01-01T00:00:00+00:00",
+            ended_at=None,
+            steps=[],
+        )
+        import importlib
+
+        run_status_mod = importlib.import_module("artisan.orchestration.run_status")
+        monkeypatch.setattr(
+            run_status_mod,
+            "run_status",
+            MagicMock(return_value=status_model),
+        )
+        rc = main(["status", "--delta-root", str(tmp_path), "--run", "replay-run"])
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert out.splitlines()[0] == "Run: replay-run"
+        assert "[has failures]" not in out
+        assert "Ended: running" in out
+
+
+class TestExecutionInspect:
+    """artisan execution inspect <exec_id>."""
+
+    def test_inspect_with_diagnostics_commands_tool_output_and_callbacks(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from datetime import UTC, datetime
+
+        from artisan.execution.recording.delivery_diagnostics import (
+            publish_delivery_diagnostics,
+        )
+        from artisan.schemas.execution.assignment import (
+            AssignmentAttempt,
+            AssignmentIdentity,
+            DeliveryIdentity,
+        )
+        from artisan.schemas.execution.command_record import (
+            CommandEnvironment,
+            CommandRecord,
+            CommandRecording,
+        )
+        from artisan.schemas.execution.delivery_diagnostics import (
+            CallbackDiagnostic,
+            DeliveryDiagnostics,
+            ExecutionResourcesObservation,
+            InvocationDiagnostic,
+        )
+        from artisan.schemas.execution.gpu import ObservedGPUHost
+
+        delta_root = tmp_path / "delta"
+        step_run_id, exec_id = commit_inspection_attempt(delta_root)
+        assert exec_id is not None
+        from artisan.storage.io.retained_store import open_configured_store
+
+        long_output = "\n".join(f"tool-line-{i:03d} " + ("x" * 120) for i in range(60))
+        diag = DeliveryDiagnostics(
+            delivery=DeliveryIdentity(
+                attempt=AssignmentAttempt(
+                    assignment=AssignmentIdentity(
+                        step_run_id=step_run_id, unit_index=0
+                    ),
+                    attempt=0,
+                    generation=0,
+                    recipe_digest="a" * 32,
+                    input_context_digest="b" * 32,
+                    software_digest="c" * 64,
+                ),
+                delivery_id=exec_id,
+            ),
+            timestamp_start=datetime(2027, 1, 1, tzinfo=UTC),
+            outcome="success",
+            cleanup="closed",
+            duration_seconds=1.25,
+            invocations=(
+                InvocationDiagnostic(
+                    invocation_id="inv-1",
+                    call_path=(),
+                    operation_name="test_op",
+                    operation_version="1.0.0",
+                    succeeded=True,
+                    cleanup="closed",
+                    duration_seconds=1.2,
+                    timings={"execute": 1.2},
+                    command_recording=CommandRecording(
+                        status="complete",
+                        commands=[
+                            CommandRecord(
+                                invocation=0,
+                                sequence=0,
+                                location="local",
+                                requested_argv=["echo", "hello"],
+                                argv=["/bin/echo", "hello"],
+                                cwd="/work",
+                                tool=None,
+                                environment=CommandEnvironment(
+                                    type="pixi",
+                                    identity={
+                                        "pixi_environment": "tool-env",
+                                        "manifest_path": "/proj/pixi.toml",
+                                    },
+                                    variable_names=["PATH"],
+                                ),
+                                outcome="succeeded",
+                                returncode=0,
+                                redacted_fields=[],
+                                required_environment=[],
+                                launch_seconds=0.05,
+                            )
+                        ],
+                        missing_invocations=[],
+                        omitted_commands=0,
+                        omitted_missing_invocations=0,
+                        unavailable_reason=None,
+                    ),
+                    tool_output=long_output,
+                    phase=None,
+                    error=None,
+                ),
+            ),
+            omitted_invocations=0,
+            phase=None,
+            call_path=(),
+            error=None,
+            gpu_host=ObservedGPUHost(
+                device_count=1,
+                driver_version="550.54",
+                device_models=("L4",),
+            ),
+            execution_resources=ExecutionResourcesObservation(
+                provider="modal",
+                milli_cpu=2000,
+                memory_mb=4096,
+                gpu_count=1,
+                gpu_type="L4",
+                timeout_seconds=600,
+                image_id="im-abc123",
+            ),
+            callbacks=(
+                CallbackDiagnostic(
+                    call_id="cb-1",
+                    selection_key="scorer",
+                    operation_name="score_op",
+                    operation_version="0.1.0",
+                    succeeded=True,
+                    duration_seconds=0.3,
+                ),
+            ),
+        )
+        committer = open_configured_store(str(delta_root))
+        publish_delivery_diagnostics(
+            diag, delta_root=committer.delta_root, fs=committer.fs
+        )
+
+        # JSON mode emits complete untruncated payload
+        rc = main(
+            ["execution", "inspect", exec_id, "--delta-root", str(delta_root), "--json"]
+        )
+        assert rc == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["execution_run_id"] == exec_id
+        assert payload["diagnostics_status"] == "complete"
+        assert payload["outcome"] == "success"
+        assert payload["cleanup"] == "closed"
+        assert payload["gpu_host"]["device_models"] == ["L4"]
+        assert payload["execution_resources"]["image_id"] == "im-abc123"
+        assert len(payload["invocations"]) == 1
+        assert payload["invocations"][0]["tool_output"] == long_output
+        assert payload["invocations"][0]["commands"]["commands"][0][
+            "requested_argv"
+        ] == [
+            "echo",
+            "hello",
+        ]
+        assert len(payload["callbacks"]) == 1
+        assert payload["callbacks"][0]["selection_key"] == "scorer"
+
+        # Human mode tail-bounds tool_output and shows commands/callbacks/footer
+        rc_human = main(
+            ["execution", "inspect", exec_id, "--delta-root", str(delta_root)]
+        )
+        assert rc_human == 0
+        human = capsys.readouterr().out
+        assert f"Execution:   {exec_id}" in human
+        assert "echo hello" in human
+        assert "pixi_environment=tool-env" in human
+        assert "tool-line-059" in human
+        assert "tool-line-000" not in human
+        assert "omitted; use --json for full output" in human
+        assert "[scorer] score_op" in human
+        assert "inspect_delivery_diagnostics()" in human
+
+    def test_inspect_without_diagnostics_falls_back_cleanly(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        delta_root = tmp_path / "delta"
+        _, exec_id = commit_inspection_attempt(delta_root)
+        assert exec_id is not None
+
+        rc = main(
+            ["execution", "inspect", exec_id, "--delta-root", str(delta_root), "--json"]
+        )
+        assert rc == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["execution_run_id"] == exec_id
+        assert payload["status"] == "succeeded"
+        assert payload["diagnostics_status"] == "unavailable"
+        assert payload["outcome"] is None
+        assert payload["cleanup"] is None
+        assert payload["timestamp_start"] is None
+        assert payload["gpu_host"] is None
+        assert payload["execution_resources"] is None
+        assert payload["omitted_invocations"] is None
+        assert payload["invocations"] == []
+        assert payload["callbacks"] == []
+
+        rc_human = main(
+            ["execution", "inspect", exec_id, "--delta-root", str(delta_root)]
+        )
+        assert rc_human == 0
+        human = capsys.readouterr().out
+        assert "Diagnostics: unavailable" in human
+        assert "Invocations: unavailable" in human
+        assert "Callbacks: none" in human
+
+    @pytest.mark.parametrize("bad_id", ["", "   ", "0" * 32])
+    def test_inspect_empty_or_unknown_id_fails_fast(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], bad_id: str
+    ) -> None:
+        delta_root = tmp_path / "delta"
+        _seed_steps(delta_root, [])
+
+        rc = main(
+            ["execution", "inspect", bad_id, "--delta-root", str(delta_root), "--json"]
+        )
+        assert rc == 1
+        envelope = json.loads(capsys.readouterr().out)
+        assert envelope["code"] == "outcome_selection_invalid"
+        assert envelope["field"] == "execution_run_id"
+        if bad_id.strip():
+            assert "artisan failures" in envelope["hint"]
+            assert "inspect_executions()" in envelope["hint"]

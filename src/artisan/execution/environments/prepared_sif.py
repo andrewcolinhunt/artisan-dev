@@ -170,7 +170,12 @@ def lookup_sif_source_environment(
             or source.name != declaration.name
         ):
             continue
-        if source_matches(inputs, source):
+        if source_matches(
+            inputs,
+            source,
+            platform=native_platform(),
+            cache_root=cache_root.resolve(),
+        ):
             verify_sif_environment(target, apptainer=apptainer)
             matches.append(target)
     if len(matches) != 1:

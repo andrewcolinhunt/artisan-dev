@@ -93,7 +93,6 @@ class StepFuture:
             artifact_type=self._output_types.get(role) or ArtifactTypes.ANY,
         )
 
-    @property
     def done(self) -> bool:
         """Return whether the underlying future is done."""
         return self._future.done()

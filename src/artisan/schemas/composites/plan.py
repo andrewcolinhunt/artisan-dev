@@ -287,11 +287,15 @@ class ExecutionRecipe(DefinitionContract):
             if call.name in available:
                 msg = f"Duplicate recipe call {call.name!r}"
                 raise ValueError(msg)
-            if call.recipe.policy.group_by in (
-                GroupByStrategy.NAME,
-                GroupByStrategy.LINEAGE,
+            if call.recipe.policy.group_by not in (
+                None,
+                GroupByStrategy.ZIP,
+                GroupByStrategy.CROSS_PRODUCT,
             ):
-                msg = "Internal calls do not support NAME or LINEAGE grouping"
+                msg = (
+                    "Internal calls only support implicit pairing, ZIP, or "
+                    "CROSS_PRODUCT (not NAME, ANCESTOR_DESCENDANT, or COMMON_ANCESTOR)"
+                )
                 raise ValueError(msg)
             expected_inputs = {spec.role: spec for spec in call.recipe.inputs}
             _validate_bindings(

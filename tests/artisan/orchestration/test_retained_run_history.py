@@ -79,7 +79,8 @@ def test_empty_history_preserves_existing_columns_and_dtypes(
         "pipeline_run_id": pl.String,
         "run_name": pl.String,
         "step_count": pl.UInt32,
-        "last_status": pl.String,
+        "status": pl.String,
+        "has_failures": pl.Boolean,
         "started_at": pl.Datetime("us", "UTC"),
         "ended_at": pl.Datetime("us", "UTC"),
     }
@@ -136,7 +137,8 @@ def test_history_keeps_latest_positions_start_times_and_unknown_ownership(
     history = list_retained_runs(committer)
     assert history["pipeline_run_id"].to_list() == ["second", "first"]
     assert history["step_count"].to_list() == [1, 1]
-    assert history["last_status"].to_list() == ["skipped", "running"]
+    assert history["status"].to_list() == ["skipped", "running"]
+    assert history["has_failures"].to_list() == [False, False]
     assert history["started_at"][1] == started
     assert history["ended_at"][1] is None
     assert history["ended_at"][0] == second.current_state(later.step_run_id).timestamp
@@ -161,7 +163,7 @@ def test_equal_timestamps_preserve_distinct_logical_positions(
     assert history["step_count"].to_list() == [2]
     assert history["started_at"][0] == timestamp
     assert history["ended_at"][0] is None
-    assert [step.name for step in retained_run_status(committer, "run").steps] == [
+    assert [step.step_name for step in retained_run_status(committer, "run").steps] == [
         "step-b",
         "step-a",
     ]
@@ -180,7 +182,8 @@ def test_completed_history_ignores_missing_carriers(
 
     expected = list_runs(committer.delta_root)
     assert expected["step_count"].to_list() == [3]
-    assert expected["last_status"].to_list() == ["succeeded"]
+    assert expected["status"].to_list() == ["succeeded"]
+    assert expected["has_failures"].to_list() == [False]
     assert expected["ended_at"][0] is not None
     carrier = committer.scan_table(TablePath.ARTIFACT_LOCATIONS).collect()["uri"][0]
     committer.fs.rm(carrier)
@@ -235,9 +238,9 @@ def test_captured_lifecycle_does_not_splice_a_new_attempt(
     old = list_retained_runs(committer)
     current = list_retained_runs(committer)
     assert inserted
-    assert old["last_status"].to_list() == ["skipped"]
+    assert old["status"].to_list() == ["skipped"]
     assert old["ended_at"][0] is not None
-    assert current["last_status"].to_list() == ["pending"]
+    assert current["status"].to_list() == ["pending"]
     assert current["ended_at"][0] is None
     assert resolve_retained_step_number(committer, "run", "step-b") == 1
     assert resolve_retained_step_number(committer, "run", "step-a") is None
@@ -257,7 +260,7 @@ def test_public_inspection_refreshes_retry_membership_and_keeps_protected_origin
     root = committer.delta_root
     run_id = "synthetic-pipeline"
     assert list_runs(root)["pipeline_run_id"].to_list() == [run_id]
-    assert run_status(root, run_id).last_status == StepStatus.SUCCEEDED
+    assert run_status(root, run_id).status == StepStatus.SUCCEEDED
     name = results.tracker.current_state(prepared.step_run_id).step_name
     assert resolve_step_number(root, run_id, name) == 7
     selected = query_artifacts(root, pipeline_run_id=run_id)
@@ -282,7 +285,7 @@ def test_public_inspection_refreshes_retry_membership_and_keeps_protected_origin
         output_types_json='{"data": "csv"}',
     )
     results.tracker.create_attempt(retry)
-    assert run_status(root, run_id).last_status == StepStatus.PENDING
+    assert run_status(root, run_id).status == StepStatus.PENDING
     assert list_runs(root)["step_count"].to_list() == [1]
     assert query_artifacts(root, pipeline_run_id=run_id) == []
     assert query_artifacts(root) == global_before

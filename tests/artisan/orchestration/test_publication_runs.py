@@ -284,7 +284,7 @@ def test_latest_failure_masks_exports_and_preserves_prior_attempts_and_runs(
     assert (
         inspection.publication_run_status(publication, "synthetic-pipeline")
         .steps[0]
-        .name
+        .step_name
         == "latest"
     )
 

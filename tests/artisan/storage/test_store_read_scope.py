@@ -133,7 +133,13 @@ def test_queries_refresh_while_curator_keeps_admitted_view(
         for artifact in case.artifacts.values()
     )
     assert (
-        sorted(provenance.get_direct_descendants({primary}, "metric")[primary])
+        sorted(
+            provenance.get_direct_descendants(primary, target_artifact_type="metric")
+        )
+        == expected
+    )
+    assert (
+        sorted(provenance.get_direct_descendants_map({primary}, "metric")[primary])
         == expected
     )
     assert (
@@ -189,7 +195,7 @@ def test_acceptance_during_nested_read_is_visible_only_to_next_query(
     store = _store(committer)
     primary = next(iter(first.boundary.values())).artifact_id
     assert primary is not None
-    original = store.provenance.get_direct_descendants
+    original = store.provenance.get_direct_descendants_map
     changed = False
 
     def accept_after_edges(
@@ -202,7 +208,9 @@ def test_acceptance_during_nested_read_is_visible_only_to_next_query(
             changed = True
         return result
 
-    monkeypatch.setattr(store.provenance, "get_direct_descendants", accept_after_edges)
+    monkeypatch.setattr(
+        store.provenance, "get_direct_descendants_map", accept_after_edges
+    )
     assert len(store.get_associated({primary}, "metric")[primary]) == 1
     assert len(store.get_associated({primary}, "metric")[primary]) == 2
 

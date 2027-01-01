@@ -73,7 +73,9 @@ def test_empty_or_unknown_run_uses_existing_empty_response(
 ) -> None:
     empty = RunStatus(
         pipeline_run_id="unknown",
-        last_status=None,
+        run_name=None,
+        status=None,
+        has_failures=False,
         step_count=0,
         started_at=None,
         ended_at=None,
@@ -104,7 +106,8 @@ def test_live_unknown_and_rollup_follow_authoritative_timestamps(
         )
     pending = _pending(tracker, owner="b", number=1, name="pending")
     result = retained_run_status(committer, "run")
-    assert result.last_status == StepStatus.PENDING
+    assert result.status == StepStatus.PENDING
+    assert result.has_failures is False
     assert result.step_count == 2
     assert result.started_at == first_time
     assert result.ended_at is None
@@ -138,7 +141,8 @@ def test_live_unknown_and_rollup_follow_authoritative_timestamps(
         ),
     )
     terminal = retained_run_status(committer, "run")
-    assert terminal.last_status == StepStatus.FAILED
+    assert terminal.status == StepStatus.FAILED
+    assert terminal.has_failures is True
     assert (
         terminal.ended_at
         == tracker.current_state(running.step_run_id).timestamp.isoformat()
@@ -160,7 +164,7 @@ def test_names_follow_highest_current_position_within_the_run(
     _pending(other, owner="e", number=9, name="other-name")
     assert resolve_retained_step_number(committer, "run", "same") == 1
     assert resolve_retained_step_number(committer, "run", "other-name") is None
-    assert [step.name for step in retained_run_status(committer, "run").steps] == [
+    assert [step.step_name for step in retained_run_status(committer, "run").steps] == [
         "same",
         "renamed",
     ]
@@ -220,9 +224,8 @@ def test_scientific_reuse_counts_unique_current_exports_and_formats_duration(
             reuse_prepared_step(current, selected, hit, duration_seconds=2.34)
     status = retained_run_status(committer, "synthetic-pipeline")
     assert status.step_count == 1
-    assert status.last_status == (
-        StepStatus.PARTIAL if count == 2 else StepStatus.SUCCEEDED
-    )
+    assert status.status == (StepStatus.PARTIAL if count == 2 else StepStatus.SUCCEEDED)
+    assert status.has_failures is (count == 2)
     assert status.steps[0].produced == "1 csv"
     assert status.steps[0].duration == ("1.3s" if mode == "direct" else "2.3s")
     assert status.ended_at is not None
@@ -248,7 +251,7 @@ def test_curator_reuse_counts_current_steps_without_payload_hydration(
     assert [step.produced for step in result.steps] == (
         ["-", "-"] if empty else ["1 csv", "1 csv"]
     )
-    assert result.last_status == StepStatus.SUCCEEDED
+    assert result.status == StepStatus.SUCCEEDED
     assert result.ended_at is not None
 
 
@@ -272,7 +275,7 @@ def test_selected_running_step_remains_running_without_recovery(
     )
     commit_receipt(committer, receipts[0])
     result = retained_run_status(committer, "synthetic-pipeline")
-    assert result.last_status == result.steps[0].status == StepStatus.RUNNING
+    assert result.status == result.steps[0].status == StepStatus.RUNNING
     assert result.ended_at is None
     assert result.steps[0].produced == "-"
     assert (
@@ -322,13 +325,13 @@ def test_pending_insertion_does_not_splice_lifecycle_counts_and_rollup(
     monkeypatch.setattr(committer, "capture_snapshot", insert_after_capture)
     captured = retained_run_status(committer, "synthetic-pipeline")
     assert inserted
-    assert captured.last_status == captured.steps[0].status == StepStatus.SUCCEEDED
-    assert captured.steps[0].name == "produce"
+    assert captured.status == captured.steps[0].status == StepStatus.SUCCEEDED
+    assert captured.steps[0].step_name == "produce"
     assert captured.steps[0].produced == "1 csv"
     assert captured.ended_at is not None
     current = retained_run_status(committer, "synthetic-pipeline")
-    assert current.last_status == current.steps[0].status == StepStatus.PENDING
-    assert current.steps[0].name == "queued_retry"
+    assert current.status == current.steps[0].status == StepStatus.PENDING
+    assert current.steps[0].step_name == "queued_retry"
     assert current.steps[0].produced == "-"
     assert current.ended_at is None
 

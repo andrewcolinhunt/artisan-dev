@@ -66,7 +66,8 @@ class TestListRuns:
             "pipeline_run_id",
             "run_name",
             "step_count",
-            "last_status",
+            "status",
+            "has_failures",
             "started_at",
             "ended_at",
         }

@@ -2,8 +2,8 @@
 
 Composes durable lifecycle and unit counts with optional diagnostic progress
 and dispatch receipts. Pending and running attempts remain visible to polling
-readers. The core reader, ``inspect_pipeline``, CLI ``artisan status``, and MCP
-``artisan_get_run_status`` share these shapes as one contract.
+readers. The core reader, ``inspect_pipeline``, and CLI ``artisan status``
+share these shapes as one contract.
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ class RunStepStatus(BaseModel):
 
     Attributes:
         step_number: The step's number within the run.
-        name: The step name.
+        step_name: The step name.
         status: Authoritative lifecycle status.
         skip_reason: Reason the step was skipped, if recorded.
         produced: Human summary of what the step produced.
@@ -69,7 +69,7 @@ class RunStepStatus(BaseModel):
     """
 
     step_number: int
-    name: str
+    step_name: str
     status: StepStatus
     produced: str
     duration: str
@@ -95,8 +95,12 @@ class RunStatus(BaseModel):
 
     Attributes:
         pipeline_run_id: The run this status describes.
-        last_status: Status of the latest authoritative attempt, or None when
+        run_name: Pipeline name recorded for the run, or None for diagnostic
+            replays and unknown runs.
+        status: Status of the latest authoritative attempt, or None when
             the run is not found.
+        has_failures: True when any current step in the run ended in
+            ``failed`` or ``partial``.
         step_count: Distinct steps recorded for the run.
         started_at: ISO timestamp of the first pending snapshot, or None.
         ended_at: ISO timestamp of the last terminal snapshot, or None while
@@ -105,7 +109,9 @@ class RunStatus(BaseModel):
     """
 
     pipeline_run_id: str
-    last_status: StepStatus | None
+    run_name: str | None = None
+    status: StepStatus | None
+    has_failures: bool = False
     step_count: int
     started_at: str | None
     ended_at: str | None
@@ -146,7 +152,7 @@ def _step_status(
     duration = f"{elapsed_seconds:.1f}s" if elapsed_seconds is not None else "-"
     return RunStepStatus(
         step_number=state.step_number,
-        name=state.step_name,
+        step_name=state.step_name,
         status=state.status,
         produced=produced,
         duration=duration,

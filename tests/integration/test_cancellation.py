@@ -276,7 +276,7 @@ def test_finalize_terminalizes_running_and_queued_cancellations(
     working_root = Path(pipeline_env["working_root"])
     deadline = time.monotonic() + 30
     while not any(working_root.rglob("execute")):
-        assert not running.done, running.result() if running.done else None
+        assert not running.done(), running.result() if running.done() else None
         if time.monotonic() >= deadline:
             pipeline.cancel()
             pipeline.close()
@@ -294,7 +294,7 @@ def test_finalize_terminalizes_running_and_queued_cancellations(
     summary = pipeline.finalize()
 
     assert summary["total_steps"] == 2
-    assert [step["name"] for step in summary["steps"]] == ["running", "queued"]
+    assert [step["step_name"] for step in summary["steps"]] == ["running", "queued"]
     assert all(result.status is StepStatus.CANCELLED for result in pipeline)
     assert queued.status is StepStatus.CANCELLED
     assert queued.result().status is StepStatus.CANCELLED
@@ -328,7 +328,7 @@ def test_cancel_one_unit_through_pipeline_manager_keeps_its_packed_sibling(
         )
         deadline = time.monotonic() + 30
         while not (attempts := pending.dispatched_attempts()):
-            if pending.done or time.monotonic() >= deadline:
+            if pending.done() or time.monotonic() >= deadline:
                 pytest.fail("No live packed unit was registered")
             time.sleep(0.01)
         selected, sibling = sorted(

@@ -37,10 +37,10 @@ def list_runs(
 
     Returns:
         DataFrame with columns ``pipeline_run_id``, ``run_name``,
-        ``step_count``, ``last_status``, ``started_at``, ``ended_at`` — one row
-        per run, ordered by ``started_at`` descending (nulls last) then
-        ``pipeline_run_id`` ascending. ``run_name`` is null for a diagnostic
-        replay.
+        ``step_count``, ``status``, ``has_failures``, ``started_at``,
+        ``ended_at`` — one row per run, ordered by ``started_at`` descending
+        (nulls last) then ``pipeline_run_id`` ascending. ``run_name`` is null
+        for a diagnostic replay.
 
     Raises:
         StoreIntegrityError: Required evidence is missing or inconsistent.

@@ -156,6 +156,7 @@ class TestMatchByAncestry:
             edges=edges,
         )
 
+        assert "ANCESTOR_DESCENDANT matching:" in caplog.text
         assert "no directed path" in caplog.text.lower()
 
     def test_multiple_candidates_same_target_accumulates(self):
@@ -270,7 +271,10 @@ class TestMatchByAncestry:
         c = "c1" + "0" * 30
         edges = _provenance_map_to_edges({c: [t1, t2]})
 
-        with pytest.raises(RuntimeError, match="multiple targets at hop depth 1"):
+        with pytest.raises(
+            RuntimeError,
+            match="ANCESTOR_DESCENDANT matching:.*multiple targets at hop depth 1",
+        ):
             match_by_ancestry(
                 target_ids={t1, t2},
                 candidate_ids_by_role={"items": [c]},
@@ -333,6 +337,7 @@ class TestMatchByAncestry:
             candidate_ids_by_role={"metrics": [candidate.model_dump_json()]},
             edges=edges,
         )
+        assert "ANCESTOR_DESCENDANT matching:" in caplog.text
         assert "no directed path" in caplog.text.lower()
         assert "unit b1234567 (metrics[2])" in caplog.text
         assert '{"unit_i' not in caplog.text

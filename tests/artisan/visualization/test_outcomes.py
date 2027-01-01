@@ -83,11 +83,7 @@ def test_observations_use_raw_precision_and_complete_population(tmp_path) -> Non
     [
         ({"score": 9007199254740993}, ["score"], "valid", None),
         ({"nested": {"": 3}}, ["nested", ""], "valid", None),
-        ({"score": True}, ["score"], "unassessed", "non_numeric_value"),
-        ({"score": "1"}, ["score"], "unassessed", "non_numeric_value"),
         ({"score": None}, ["score"], "unassessed", "null_value"),
-        ({"score": []}, ["score"], "unassessed", "non_scalar_value"),
-        ({"score": {}}, ["score"], "unassessed", "non_scalar_value"),
         ({"score": 1}, ["score", "x"], "unassessed", "non_object_path"),
         ({"other": 1}, ["score"], "unassessed", "missing_key"),
         (b'{"score":NaN}', ["score"], "unassessed", "nonfinite_value"),
@@ -116,6 +112,65 @@ def test_measurements_preserve_numeric_and_invalid_evidence(
     if isinstance(content, dict) and content.get("score") == 9007199254740993:
         assert type(result.value) is int
         assert result.value == 9007199254740993
+
+
+@pytest.mark.parametrize(
+    ("content", "expected_type", "expected_reason"),
+    [
+        ({"score": True}, "boolean", "non_numeric_value"),
+        ({"score": "1"}, "string", "non_numeric_value"),
+        ({"score": []}, "array", "non_scalar_value"),
+        ({"score": {}}, "object", "non_scalar_value"),
+    ],
+)
+def test_read_metric_observations_rejects_all_non_numeric_metric_paths(
+    tmp_path: Path,
+    content: dict[str, object],
+    expected_type: str,
+    expected_reason: str,
+) -> None:
+    from artisan.visualization.outcomes import _measurement
+
+    row_measurement = _measurement(content, ["score"], None)
+    assert (row_measurement.status, row_measurement.reason) == (
+        "unassessed",
+        expected_reason,
+    )
+
+    selection = append_metric_attempt(tmp_path / "store", [_metric(content)])
+    with pytest.raises(OutcomeSelectionError) as exc_info:
+        read_metric_observations(str(tmp_path / "store"), selection, [["score"]])
+    exc = exc_info.value
+    assert exc.envelope.field == "metric_paths"
+    assert "'score'" in str(exc)
+    assert expected_type in str(exc)
+    assert exc.envelope.hint is not None
+    assert "inspect_metrics()" in exc.envelope.hint
+    assert "metadata_keys=[...]" in exc.envelope.hint
+
+
+def test_read_metric_observations_rejects_string_plus_null_and_lists_all_bad_paths(
+    tmp_path: Path,
+) -> None:
+    selection = append_metric_attempt(
+        tmp_path / "store",
+        [
+            _metric({"chain_id": "A", "tags": ["x"], "score": 1.5}, "one"),
+            _metric({"chain_id": None, "tags": {"k": 1}, "score": None}, "two"),
+        ],
+    )
+    with pytest.raises(OutcomeSelectionError) as exc_info:
+        read_metric_observations(
+            str(tmp_path / "store"),
+            selection,
+            [["score"], ["chain_id"], ["tags"]],
+        )
+    exc = exc_info.value
+    assert exc.envelope.field == "metric_paths"
+    message = str(exc)
+    assert "'chain_id' (observed types: string)" in message
+    assert "'tags' (observed types: array, object)" in message
+    assert "'score'" not in message
 
 
 @pytest.mark.parametrize(
