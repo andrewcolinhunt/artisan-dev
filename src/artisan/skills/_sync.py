@@ -307,6 +307,9 @@ def sync_skills(
 
     Args:
         target_dir: Canonical directory for managed copies (default ``.agents/skills``).
+            Enabled projections (``.claude/skills``, ``.windsurf/skills``) are
+            anchored relative to the workspace root containing ``target_dir``,
+            not the current working directory.
         claude: ``True`` to enable ``.claude/skills`` projection, ``False`` to disable,
             ``None`` to preserve existing manifest setting (disabled by default).
         windsurf: ``True`` to enable ``.windsurf/skills`` projection, ``False`` to
@@ -346,12 +349,16 @@ def sync_skills(
     local_override: list[str] = []
     new_managed: dict[str, ManagedSkillEntry] = {}
 
+    disabled_removed: set[str] = set()
     if not check:
         target.mkdir(parents=True, exist_ok=True)
         for disabled in sorted(previous_projections - set(effective_projections)):
             proj_root = _projection_dir(target, disabled)
             for old_name in sorted(existing_skills):
-                _remove_path(proj_root / old_name)
+                disabled_entry = proj_root / old_name
+                if disabled_entry.exists() or disabled_entry.is_symlink():
+                    _remove_path(disabled_entry)
+                    disabled_removed.add(old_name)
 
     for name, skill in loaded.items():
         skill_dir = target / name
@@ -438,17 +445,30 @@ def sync_skills(
             _write_skill_files(skill_dir, skill.files)
 
         proj_conflict = False
+        projection_changed = name in disabled_removed
         for projection in effective_projections:
+            proj_root = _projection_dir(target, projection)
+            was_managed_projection = was_managed and projection in previous_projections
+            already_matches = _projection_matches(
+                canonical_skill_dir=skill_dir,
+                proj_root=proj_root,
+                skill_name=name,
+                expected_digest=skill.record.content_digest,
+                mode=effective_mode,
+            )
+            if was_managed_projection and already_matches:
+                continue
             if not _apply_projection(
                 canonical_skill_dir=skill_dir,
-                proj_root=_projection_dir(target, projection),
+                proj_root=proj_root,
                 skill=skill,
                 mode=effective_mode,
-                was_managed_projection=was_managed
-                and projection in previous_projections,
+                was_managed_projection=was_managed_projection,
                 force=force,
             ):
                 proj_conflict = True
+            elif not already_matches:
+                projection_changed = True
 
         new_managed[name] = ManagedSkillEntry(
             distribution=skill.record.distribution,
@@ -476,7 +496,7 @@ def sync_skills(
                         "created"
                         if not was_managed
                         else "updated"
-                        if needs_write
+                        if needs_write or projection_changed
                         else "synced"
                     ),
                 )

@@ -201,3 +201,55 @@ def test_replay_allows_omitting_operation_and_passes_none(
     assert code == 0
     assert run.call_args.kwargs["operation"] is None
     assert json.loads(capsys.readouterr().out)["execution_run_id"] == "new-execution"
+
+
+def test_replay_json_keeps_stdout_pure_json_and_suppresses_progress(
+    tmp_path,
+):
+    import subprocess
+    import sys
+
+    from artisan.operations.examples.data_generator import DataGenerator
+    from artisan.orchestration import PipelineManager
+    from artisan.visualization.inspect import inspect_executions
+
+    delta_root = tmp_path / "delta"
+    staging_root = tmp_path / "staging"
+    with PipelineManager.create(
+        name="replay_json_source",
+        delta_root=str(delta_root),
+        staging_root=str(staging_root),
+        display=False,
+    ) as pipeline:
+        pipeline.run(DataGenerator, params={"count": 1})
+
+    executions = inspect_executions(str(delta_root))
+    exec_id = str(executions["execution_run_id"][0])
+
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "artisan.cli",
+            "execution",
+            "replay",
+            exec_id,
+            "--delta-root",
+            str(delta_root),
+            "--debug-root",
+            str(tmp_path / "debug"),
+            "--allow-code-change",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.count("\n") == 1
+    payload = json.loads(completed.stdout)
+    assert payload["source_execution_run_id"] == exec_id
+    assert payload["execution_run_id"]
+    assert "Pipeline " not in completed.stdout
+    assert "Pipeline " not in completed.stderr

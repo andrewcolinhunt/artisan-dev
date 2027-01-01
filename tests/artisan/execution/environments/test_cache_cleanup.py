@@ -222,6 +222,62 @@ def test_prune_keeps_dependencies_until_their_last_target_is_gone(root: Path) ->
     assert result.removed == (f"targets/{last.name}", f"deps/{dependencies.name}")
 
 
+def test_prune_labels_targets_deps_and_sif_entries_in_text_output(
+    root: Path, oci: PreparedOCIEnvironment
+) -> None:
+    from artisan.schemas.execution.container_environment import (
+        ContainerLauncherIdentity,
+        OCIDerivation,
+        PreparedSIFEnvironment,
+    )
+    from artisan.schemas.execution.prepared_environment import PreparedDependencies
+
+    dependencies = _dependencies(root, "a", days_unused=20)
+    (dependencies / NATIVE_DEPENDENCIES_FILENAME).write_text(
+        PreparedDependencies(
+            name="default",
+            manifest_name="pyproject.toml",
+            platform="linux-64",
+            workspace=dependencies,
+            prefix=dependencies / ".pixi/envs/default",
+        ).model_dump_json()
+    )
+    target = _target(root, "b", dependencies, days_unused=20)
+    sif_entry = _entry(root, "sif-images", "c", days_unused=20)
+    sif_file = sif_entry / "environment.sif"
+    sif_file.write_bytes(b"sif")
+    (sif_entry / "binding.json").write_text(
+        PreparedSIFEnvironment(
+            oci=oci,
+            derivation=OCIDerivation(
+                source_image_id=oci.image_id,
+                source_config_sha256="1" * 64,
+                rootfs_sha256="2" * 64,
+                flattened_image_id="sha256:" + "3" * 64,
+                archive_sha256="4" * 64,
+            ),
+            sif=sif_file,
+            sha256="5" * 64,
+            build_runtime=ContainerLauncherIdentity(kind="apptainer", version="1.3"),
+        ).model_dump_json()
+    )
+    unlabelled = _entry(root, "targets", "d", days_unused=20)
+
+    dry = prune_environments(root, dry_run=True)
+    text = dry.format_text()
+    assert f"  targets/{target.name} (pixi.toml:default)" in text
+    assert f"  deps/{dependencies.name} (pyproject.toml:default)" in text
+    assert (
+        f"  sif-images/{sif_entry.name} "
+        f"({oci.native.source.manifest_name}:{oci.native.source.name})" in text
+    )
+    assert f"  targets/{unlabelled.name}\n" in text
+
+    applied = prune_environments(root)
+    assert applied.entry_labels == dry.entry_labels
+    assert applied.format_text().splitlines()[1:] == text.splitlines()[1:]
+
+
 @pytest.mark.parametrize("record", ["", "{", "[]", "{}", '{"workspace": 3}'])
 def test_prune_keeps_dependencies_when_a_target_record_is_unreadable(
     root: Path, record: str

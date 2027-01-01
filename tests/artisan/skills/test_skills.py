@@ -352,6 +352,46 @@ def test_sync_sticky_projections_copy_mode_and_opt_out(tmp_path: Path) -> None:
     assert (windsurf_dir / "pipeline-write" / "SKILL.md").is_file()
 
 
+def test_sync_reports_updated_when_projections_change_and_synced_when_unchanged(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target_dir = tmp_path / ".agents" / "skills"
+
+    initial = sync_skills(target_dir=target_dir)
+    assert all(entry.status == "created" for entry in initial.entries)
+
+    repeat = sync_skills(target_dir=target_dir)
+    assert all(entry.status == "synced" for entry in repeat.entries)
+
+    # Materializing a new projection while canonical files are unchanged reports updated.
+    added_proj = sync_skills(target_dir=target_dir, claude=True, copy=True)
+    assert added_proj.in_sync is True
+    assert all(entry.status == "updated" for entry in added_proj.entries)
+
+    # Repeating with the same projection reports synced.
+    steady = sync_skills(target_dir=target_dir, claude=True, copy=True)
+    assert all(entry.status == "synced" for entry in steady.entries)
+
+    # Switching projection mode from copy to symlink reports updated.
+    switched = sync_skills(target_dir=target_dir, claude=True, copy=False)
+    assert all(entry.status == "updated" for entry in switched.entries)
+
+    # Disabling a projection reports updated, then synced on repeat.
+    disabled = sync_skills(target_dir=target_dir, claude=False)
+    assert all(entry.status == "updated" for entry in disabled.entries)
+    after_disable = sync_skills(target_dir=target_dir)
+    assert all(entry.status == "synced" for entry in after_disable.entries)
+
+    # --target-dir help text clarifies workspace-root anchoring for projections.
+    with pytest.raises(SystemExit) as caught:
+        main(["skills", "sync", "--help"])
+    assert caught.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "workspace root" in help_text
+    assert "--target-dir" in help_text
+    assert "not cwd" in help_text
+
+
 def test_sync_preserves_unmanaged_local_skills_prunes_stale_and_detects_drift(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

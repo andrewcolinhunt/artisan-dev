@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
@@ -123,6 +124,7 @@ def _analyze_composite_recipe(recipe: ExecutionRecipe) -> _RecipeAnalysis:
                     kind=call.recipe.definition.kind,
                     inputs=input_labels,
                     output_roles=[out.role for out in call.recipe.outputs],
+                    params=json.loads(call.recipe.params_json),
                 )
             )
             if call.recipe.definition.kind == "creator":
