@@ -27,7 +27,6 @@ from artisan.orchestration.runner_api import (
     ContainerBuildInputs,
     Environment,
     capture_container_inputs,
-    verify_container_source,
     write_container_payload,
     write_worker_code_payload,
     write_worker_deps_payload,
@@ -349,12 +348,9 @@ def prepare_image(
             if measured.layout != layout:
                 message = "Modal startup differs from the requested canonical image"
                 raise ValueError(message)
-            result = PreparedModalImage(
+            return PreparedModalImage(
                 image_id=image.object_id,
                 base_image=base_image,
                 recipe_sha256=staged.recipe_digest,
                 startup=measured,
             )
-        for declaration, inputs, _ in captures:
-            verify_container_source(declaration, inputs.captured.source)
-        return result

@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 from collections.abc import Mapping
+from dataclasses import dataclass
 from email.parser import BytesParser
 from pathlib import Path, PurePosixPath
 from zipfile import ZipFile
@@ -118,6 +119,72 @@ def wheel_contents(wheel: Path) -> dict[str, bytes]:
     return contents
 
 
+@dataclass(frozen=True)
+class WheelMetadata:
+    """Distribution metadata parsed from a built wheel's ``METADATA`` file."""
+
+    name: str
+    version: str
+    requires_dist: tuple[str, ...]
+    requires_python: str | None
+
+
+def read_wheel_metadata(
+    wheel: Path,
+    *,
+    contents: Mapping[str, bytes] | None = None,
+) -> WheelMetadata:
+    """Read name, version, and dependency requirements from a built wheel."""
+    entries = wheel_contents(wheel) if contents is None else contents
+    metadata_names = [name for name in entries if _is_dist_info_file(name, "METADATA")]
+    if len(metadata_names) != 1:
+        msg = "Derived wheel must contain exactly one distribution metadata file"
+        raise ValueError(msg)
+    metadata = BytesParser().parsebytes(entries[metadata_names[0]])
+    requires_dist = tuple(str(item) for item in metadata.get_all("Requires-Dist", []))
+    raw_requires_python = metadata.get("Requires-Python")
+    requires_python = (
+        str(raw_requires_python) if raw_requires_python is not None else None
+    )
+    return WheelMetadata(
+        name=str(metadata["Name"]),
+        version=str(metadata["Version"]),
+        requires_dist=requires_dist,
+        requires_python=requires_python,
+    )
+
+
+def verify_package_metadata(
+    *,
+    name: str,
+    version: str,
+    requires_dist: tuple[str, ...],
+    requires_python: str | None,
+    locked: LocalPackageInput,
+) -> str:
+    """Require wheel metadata fields to match canonical locked runtime requirements.
+
+    Returns:
+        The verified version string.
+    """
+    if canonicalize_name(name) != locked.name:
+        msg = "Derived wheel name differs from the canonical lock"
+        raise ValueError(msg)
+    parsed_version = Version(version)
+    if locked.version is not None and parsed_version != Version(locked.version):
+        msg = "Derived wheel version differs from the canonical lock"
+        raise ValueError(msg)
+    if _requirements(requires_dist) != _requirements(locked.requirements):
+        msg = "Derived wheel dependencies differ from the canonical lock"
+        raise ValueError(msg)
+    if SpecifierSet(requires_python or "") != SpecifierSet(
+        locked.requires_python or ""
+    ):
+        msg = "Derived wheel Python requirement differs from the canonical lock"
+        raise ValueError(msg)
+    return str(version)
+
+
 def verify_wheel_metadata(
     wheel: Path,
     locked: LocalPackageInput,
@@ -129,31 +196,14 @@ def verify_wheel_metadata(
     Returns:
         The verified version string from the wheel's ``METADATA``.
     """
-    entries = wheel_contents(wheel) if contents is None else contents
-    metadata_names = [name for name in entries if _is_dist_info_file(name, "METADATA")]
-    if len(metadata_names) != 1:
-        msg = "Derived wheel must contain exactly one distribution metadata file"
-        raise ValueError(msg)
-    metadata = BytesParser().parsebytes(entries[metadata_names[0]])
-    if canonicalize_name(metadata["Name"]) != locked.name:
-        msg = "Derived wheel name differs from the canonical lock"
-        raise ValueError(msg)
-    raw_version = metadata["Version"]
-    version = Version(raw_version)
-    if locked.version is not None and version != Version(locked.version):
-        msg = "Derived wheel version differs from the canonical lock"
-        raise ValueError(msg)
-    if _requirements(metadata.get_all("Requires-Dist", [])) != _requirements(
-        locked.requirements
-    ):
-        msg = "Derived wheel dependencies differ from the canonical lock"
-        raise ValueError(msg)
-    if SpecifierSet(metadata.get("Requires-Python", "")) != SpecifierSet(
-        locked.requires_python or ""
-    ):
-        msg = "Derived wheel Python requirement differs from the canonical lock"
-        raise ValueError(msg)
-    return str(raw_version)
+    metadata = read_wheel_metadata(wheel, contents=contents)
+    return verify_package_metadata(
+        name=metadata.name,
+        version=metadata.version,
+        requires_dist=metadata.requires_dist,
+        requires_python=metadata.requires_python,
+        locked=locked,
+    )
 
 
 def semantic_wheel_digest(
@@ -228,24 +278,6 @@ def wheel_top_levels(contents: Mapping[str, bytes]) -> tuple[str, ...]:
                 if stem.isidentifier():
                     names.add(stem)
     return tuple(sorted(names))
-
-
-def is_readme_packaged_in_wheel(
-    readme_rel: str, readme_bytes: bytes, contents: Mapping[str, bytes]
-) -> bool:
-    """Return whether a package README was explicitly included as wheel payload or license."""
-    readme_name = PurePosixPath(readme_rel).name
-    for arcname, data in contents.items():
-        parts = PurePosixPath(arcname).parts
-        if len(parts) == 2 and parts[0].endswith(".dist-info"):
-            continue
-        if data == readme_bytes and (
-            readme_bytes != b""
-            or arcname == readme_rel
-            or PurePosixPath(arcname).name == readme_name
-        ):
-            return True
-    return False
 
 
 def _wheel_member_path(value: str) -> str:

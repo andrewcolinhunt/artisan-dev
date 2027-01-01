@@ -151,7 +151,7 @@ def test_payload_installs_built_wheels_with_uv_at_custom_workspace(
         name="fixture",
         version="1",
         top_level_modules=("fixture",),
-        source_fingerprint="e" * 64,
+        wheel_sha256="d" * 64,
     )
     captured = CapturedEnvironment(
         inputs.captured.source.model_copy(update={"packages": (package,)}),
@@ -212,7 +212,7 @@ def test_oci_recipe_copies_uv_only_when_wheels_are_present(tmp_path: Path) -> No
         name="fixture",
         version="1",
         top_level_modules=("fixture",),
-        source_fingerprint="e" * 64,
+        wheel_sha256="d" * 64,
     )
     captured = CapturedEnvironment(
         inputs.captured.source.model_copy(update={"packages": (package,)}),
@@ -337,20 +337,21 @@ def test_worker_deps_excludes_local_code_and_keeps_deps_identical_across_code_ed
         contents = {
             "sub/pyproject.toml": b"[project]\nname='sub'\n",
         }
+        wheel_digest = hashlib.sha256(wheel_body).hexdigest()
         packages = (
             LocalPackageSource(
                 root=".",
                 name="pkg",
                 version="1.0",
                 top_level_modules=("pkg",),
-                source_fingerprint=hashlib.sha256(py_body).hexdigest(),
+                wheel_sha256=wheel_digest,
             ),
             LocalPackageSource(
                 root="sub",
                 name="sub",
                 version="1.0",
                 top_level_modules=("sub",),
-                source_fingerprint=hashlib.sha256(py_body).hexdigest(),
+                wheel_sha256=wheel_digest,
             ),
         )
         source = EnvironmentSource(
@@ -449,7 +450,7 @@ def test_worker_deps_excludes_local_code_and_keeps_deps_identical_across_code_ed
     assert (ctx_fast / NATIVE_BINDING_FILENAME).is_file()
 
 
-def test_payload_tracks_ignored_readme_without_archiving_readme_in_worker_deps(
+def test_payload_binds_wheel_sha256_without_archiving_readme_in_worker_deps(
     tmp_path: Path,
 ) -> None:
     from artisan.schemas.execution.prepared_environment import (
@@ -461,13 +462,14 @@ def test_payload_tracks_ignored_readme_without_archiving_readme_in_worker_deps(
         ("pixi.lock", b"locked packages"),
         ("pyproject.toml", b"[project]\nname='demo'\nreadme='docs/README.md'\n"),
     )
+    wheel_bytes = b"deterministic wheel bytes"
+    wheel_digest = hashlib.sha256(wheel_bytes).hexdigest()
     package = LocalPackageSource(
         root=".",
         name="demo",
         version="1.0",
         top_level_modules=("demo",),
-        source_fingerprint="a" * 64,
-        ignored_readme="docs/README.md",
+        wheel_sha256=wheel_digest,
     )
     source = EnvironmentSource(
         manifest_name="pyproject.toml",
@@ -481,13 +483,13 @@ def test_payload_tracks_ignored_readme_without_archiving_readme_in_worker_deps(
     wheel_dir = tmp_path / "workspace" / ".artisan-wheels"
     wheel_dir.mkdir()
     wheel_path = wheel_dir / "demo-1.0-py3-none-any.whl"
-    wheel_path.write_bytes(b"deterministic wheel bytes")
+    wheel_path.write_bytes(wheel_bytes)
     wheel = DerivedWheel(
         name="demo",
         version="1.0",
         source_root=".",
         filename=wheel_path.name,
-        sha256=hashlib.sha256(wheel_path.read_bytes()).hexdigest(),
+        sha256=wheel_digest,
     )
     inputs = ContainerBuildInputs(
         captured,
@@ -507,7 +509,7 @@ def test_payload_tracks_ignored_readme_without_archiving_readme_in_worker_deps(
         assert pending_stream is not None
         completion = json.loads(pending_stream.read())
         assert completion["source"]["placeholders"] == []
-        assert completion["source"]["packages"][0]["ignored_readme"] == "docs/README.md"
+        assert completion["source"]["packages"][0]["wheel_sha256"] == wheel_digest
 
     write_worker_deps_payload(inputs, tmp_path, workspace=Path("/opt/artisan/worker"))
     with tarfile.open(tmp_path / "worker-deps.tar.xz") as archive:
@@ -530,14 +532,11 @@ def test_payload_tracks_ignored_readme_without_archiving_readme_in_worker_deps(
             code_members["opt/artisan/worker/.artisan-wheels/demo-1.0-py3-none-any.whl"]
         )
         assert wheel_stream is not None
-        assert wheel_stream.read() == b"deterministic wheel bytes"
+        assert wheel_stream.read() == wheel_bytes
         code_pending = archive.extractfile(
             code_members["opt/artisan/worker/" + NATIVE_PENDING_FILENAME]
         )
         assert code_pending is not None
         code_completion = json.loads(code_pending.read())
         assert code_completion["source"]["placeholders"] == []
-        assert (
-            code_completion["source"]["packages"][0]["ignored_readme"]
-            == "docs/README.md"
-        )
+        assert code_completion["source"]["packages"][0]["wheel_sha256"] == wheel_digest

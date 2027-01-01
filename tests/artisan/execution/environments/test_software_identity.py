@@ -43,7 +43,7 @@ def native() -> PreparedNativeEnvironment:
                 version="1.0",
                 root=".",
                 top_level_modules=("example",),
-                source_fingerprint="9" * 64,
+                wheel_sha256="6" * 64,
             ),
         ),
     )
@@ -79,7 +79,7 @@ def oci(native: PreparedNativeEnvironment) -> PreparedOCIEnvironment:
 
 def test_native_digest_is_fixed(native: PreparedNativeEnvironment) -> None:
     assert native.digest == (
-        "53dfa6b7a8c7f79ab22bbe299bd1f795cd271f721ae92ffb74d162755c8db902"
+        "0a05e85b9277b5704f1246700dffd606997eb2264c3e8ae41b75e06c5be95048"
     )
 
 
@@ -106,13 +106,13 @@ def test_container_digests_are_fixed(oci: PreparedOCIEnvironment) -> None:
         build_runtime=ContainerLauncherIdentity(kind="apptainer", version="1"),
     )
     assert oci.digest == (
-        "c24f971123ff860d820fa91c5327d1607d0be8e5ba6ed599e89201918529f7dd"
+        "26d3a237c1046d69640ec4b6617957477e6dcf66091db4e562655289fcbca43f"
     )
     assert oci.payload_digest == (
-        "e6a099398e71c856d5437feb0df61cbf16a35d99f665bd744b47d9d06ede20be"
+        "2623f942158f600ef675457da9521e704e414cde6694dcdfedb802916e6ace73"
     )
     assert sif.digest == (
-        "def3cfce2f3ddc017893200c58a71068ac20e8002686de10db35c3f82c37dd01"
+        "dc00eb75654c2aa0fdc1b6585534a2c0ae6dabf3f57a262a786e982d101b1dca"
     )
 
 
@@ -134,23 +134,35 @@ def test_unset_code_location_is_not_serialized(
     assert restored.code == code
 
 
-def test_unset_ignored_readme_is_not_serialized_and_set_value_binds_digests(
+def test_wheel_sha256_binds_digests_and_must_match_derived_wheel(
     native: PreparedNativeEnvironment,
 ) -> None:
     package = native.source.packages[0]
-    assert "ignored_readme" not in package.model_dump()
-    assert "ignored_readme" not in package.model_dump(mode="json")
-    assert "ignored_readme" not in native.model_dump_json()
-
-    with_readme_pkg = package.model_copy(update={"ignored_readme": "README.md"})
-    with_readme_source = native.source.model_copy(
-        update={"packages": (with_readme_pkg,)}
+    changed_digest = "7" * 64
+    updated_pkg = package.model_copy(update={"wheel_sha256": changed_digest})
+    updated_source = native.source.model_copy(update={"packages": (updated_pkg,)})
+    with pytest.raises(ValueError, match="Derived wheel identity differs"):
+        PreparedNativeEnvironment(
+            source=updated_source,
+            platform=native.platform,
+            pixi_version=native.pixi_version,
+            wheels=native.wheels,
+            workspace=native.workspace,
+            prefix=native.prefix,
+        )
+    updated_wheel = native.wheels[0].model_copy(update={"sha256": changed_digest})
+    updated_native = PreparedNativeEnvironment(
+        source=updated_source,
+        platform=native.platform,
+        pixi_version=native.pixi_version,
+        wheels=(updated_wheel,),
+        workspace=native.workspace,
+        prefix=native.prefix,
     )
-    with_readme_native = native.model_copy(update={"source": with_readme_source})
     restored = PreparedNativeEnvironment.model_validate_json(
-        with_readme_native.model_dump_json()
+        updated_native.model_dump_json()
     )
-    assert restored == with_readme_native
-    assert restored.source.packages[0].ignored_readme == "README.md"
-    assert with_readme_source.digest != native.source.digest
-    assert with_readme_native.digest != native.digest
+    assert restored == updated_native
+    assert restored.source.packages[0].wheel_sha256 == changed_digest
+    assert updated_source.digest != native.source.digest
+    assert updated_native.digest != native.digest

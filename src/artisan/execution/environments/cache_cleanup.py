@@ -25,9 +25,11 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from artisan.execution.environments.cache_entries import (
     DEPENDENCY_ENTRIES,
+    PACKAGE_STAT_ENTRIES,
     SIF_ENTRIES,
     TARGET_ENTRIES,
     TRASH,
+    WHEEL_ENTRIES,
     delete_from_trash,
     move_to_trash,
     read_last_use,
@@ -35,7 +37,6 @@ from artisan.execution.environments.cache_entries import (
     use_file,
 )
 from artisan.execution.environments.container_runtime import DockerRuntime
-from artisan.schemas.execution.container_environment import PreparedOCIEnvironment
 from artisan.schemas.execution.prepared_environment import (
     NATIVE_BINDING_FILENAME,
     NATIVE_DEPENDENCIES_FILENAME,
@@ -48,7 +49,7 @@ UNUSED_AFTER = timedelta(days=14)
 _IMAGE_RECEIPTS = "oci"
 _IMAGE_REPOSITORY = "artisan-environment"
 # Dependencies follow targets, because a remaining target keeps its dependencies.
-_EXPIRING = (TARGET_ENTRIES, DEPENDENCY_ENTRIES, SIF_ENTRIES)
+_EXPIRING = (TARGET_ENTRIES, DEPENDENCY_ENTRIES, SIF_ENTRIES, WHEEL_ENTRIES)
 _PERMANENT = ("modal", _IMAGE_RECEIPTS)
 _RETIRED = (
     "builders",
@@ -65,8 +66,9 @@ _RETIRED = (
     "worker-qualification-v2",
     "worker-qualification-v3",
 )
-_KNOWN = frozenset((*_EXPIRING, *_PERMANENT, *_RETIRED, TRASH))
+_KNOWN = frozenset((*_EXPIRING, *_PERMANENT, PACKAGE_STAT_ENTRIES, *_RETIRED, TRASH))
 _KEY = re.compile(r"[0-9a-f]{64}")
+_STAT_FILENAME = re.compile(r"[0-9a-f]{64}\.json")
 _TRASHED = re.compile(r"[0-9a-f]{64}-[0-9a-f]{32}")
 
 
@@ -204,6 +206,7 @@ def prune_environments(
     for name in _EXPIRING:
         for entry in _entries(root / name):
             cleanup.expire(entry)
+    cleanup.prune_package_stats()
     if retired:
         for name in _RETIRED:
             cleanup.retire(root / name)
@@ -322,20 +325,31 @@ class _Cleanup:
             if not receipt.is_file():
                 continue
             with self._attempt(entry):
-                target = PreparedOCIEnvironment.model_validate_json(
-                    receipt.read_bytes()
-                )
-                if target.build_runtime.engine_id != engine:
+                parsed = json.loads(receipt.read_bytes())
+                if not isinstance(parsed, dict):
+                    msg = "Invalid OCI environment receipt"
+                    raise ValueError(msg)
+                build_runtime = parsed.get("build_runtime")
+                image_id = parsed.get("image_id")
+                if (
+                    not isinstance(build_runtime, dict)
+                    or not isinstance(build_runtime.get("engine_id"), str)
+                    or not isinstance(image_id, str)
+                    or not image_id
+                ):
+                    msg = "Invalid OCI environment receipt"
+                    raise ValueError(msg)
+                if build_runtime["engine_id"] != engine:
                     continue
                 # Preparation tags the built image with the receipt's key, then
                 # commits a labelled image from it and records that one's ID.
                 built = f"{_IMAGE_REPOSITORY}:{entry.name}"
-                labelled = {i for i in images if i.image_id == target.image_id}
+                labelled = {i for i in images if i.image_id == image_id}
                 unlabelled = {i for i in images if i.name == built} - labelled
                 traced |= labelled | unlabelled
                 # Nothing can set this time back, unlike the modified time.
                 if receipt.stat().st_ctime < self.cutoff:
-                    references = [target.image_id] if labelled else []
+                    references = [image_id] if labelled else []
                     references += [built] if unlabelled else []
                     self._remove_images(docker, references)
                     self._take(entry)
@@ -345,11 +359,80 @@ class _Cleanup:
             if image.name.startswith(f"{_IMAGE_REPOSITORY}:") and image not in traced
         )
 
+    def prune_package_stats(self) -> None:
+        """Remove orphaned or corrupt host-local package stat records.
+
+        A valid stat record is retained whenever its source directory still
+        exists on disk or any remaining target, OCI, SIF, or Modal binding
+        references its semantic wheel digest.
+        """
+        stat_dir = self.root / PACKAGE_STAT_ENTRIES
+        if not _is_own_folder(stat_dir):
+            return
+        referenced = self._referenced_wheel_digests()
+        for child in _children(stat_dir):
+            if (
+                child.is_symlink()
+                or not child.is_file()
+                or not _STAT_FILENAME.fullmatch(child.name)
+            ):
+                continue
+            with self._attempt(child):
+                try:
+                    data = json.loads(child.read_bytes())
+                except ValueError:
+                    self.doomed.append(child)
+                    self.removed.append(child)
+                    continue
+                if (
+                    not isinstance(data, dict)
+                    or not isinstance(data.get("pkg_root"), str)
+                    or not isinstance(data.get("wheel_sha256"), str)
+                ):
+                    self.doomed.append(child)
+                    self.removed.append(child)
+                    continue
+                root_exists = Path(data["pkg_root"]).is_dir()
+                is_referenced = referenced is None or data["wheel_sha256"] in referenced
+                if root_exists or is_referenced:
+                    self.kept.append(child)
+                else:
+                    self.doomed.append(child)
+                    self.removed.append(child)
+
+    def _referenced_wheel_digests(self) -> set[str] | None:
+        digests: set[str] = set()
+        binding_locations = (
+            (self.root / TARGET_ENTRIES, NATIVE_BINDING_FILENAME),
+            (self.root / _IMAGE_RECEIPTS, "binding.json"),
+            (self.root / SIF_ENTRIES, "binding.json"),
+            (self.root / "modal" / "images", "binding.json"),
+        )
+        removed_set = set(self.removed)
+        for folder, filename in binding_locations:
+            for entry in _children(folder):
+                if entry in removed_set or not _is_own_folder(entry):
+                    continue
+                record_path = entry / filename
+                if record_path.is_symlink() or not record_path.is_file():
+                    continue
+                try:
+                    data = json.loads(record_path.read_bytes())
+                except (OSError, ValueError):
+                    return None
+                if not isinstance(data, dict):
+                    return None
+                _collect_wheel_digests(data, digests)
+        return digests
+
     def delete_doomed(self) -> None:
-        """Delete everything that was moved to the trash."""
+        """Delete everything that was moved to the trash or marked for removal."""
         for path in self.doomed:
             with self._attempt(path):
-                delete_from_trash(path)
+                if path.is_symlink() or path.is_file():
+                    path.unlink(missing_ok=True)
+                else:
+                    delete_from_trash(path)
 
     def _take(self, entry: Path) -> None:
         label = _entry_label(entry)
@@ -504,7 +587,10 @@ def _statuses(folders: Iterable[Path]) -> Iterator[os.stat_result]:
     while pending:
         folder = pending.pop()
         with suppress(OSError):
-            yield os.lstat(folder)
+            status = os.lstat(folder)
+            yield status
+            if not stat.S_ISDIR(status.st_mode):
+                continue
             with os.scandir(folder) as children:
                 for child in children:
                     if child.is_dir(follow_symlinks=False):
@@ -556,6 +642,38 @@ def _label_from_metadata(data: dict[str, object]) -> str | None:
     ):
         return f"{Path(manifest).name}:{env_name}"
     return None
+
+
+def _collect_wheel_digests(data: dict[str, object], digests: set[str]) -> None:
+    """Extract wheel_sha256 / DerivedWheel.sha256 from native, OCI, SIF, or Modal JSON."""
+    targets: list[dict[str, object]] = [data]
+    oci_node = data.get("oci")
+    if isinstance(oci_node, dict):
+        targets.append(oci_node)
+    startup_node = data.get("startup")
+    if isinstance(startup_node, dict):
+        raw_targets = startup_node.get("targets")
+        if isinstance(raw_targets, list):
+            targets.extend(item for item in raw_targets if isinstance(item, dict))
+    for item in list(targets):
+        native_node = item.get("native")
+        if isinstance(native_node, dict):
+            targets.append(native_node)
+    for target in targets:
+        wheels = target.get("wheels")
+        if isinstance(wheels, list):
+            for wheel in wheels:
+                if isinstance(wheel, dict) and isinstance(wheel.get("sha256"), str):
+                    digests.add(wheel["sha256"])
+        source = target.get("source")
+        if isinstance(source, dict):
+            packages = source.get("packages")
+            if isinstance(packages, list):
+                for pkg in packages:
+                    if isinstance(pkg, dict) and isinstance(
+                        pkg.get("wheel_sha256"), str
+                    ):
+                        digests.add(pkg["wheel_sha256"])
 
 
 def _format_size(size_bytes: int | None) -> str:

@@ -17,10 +17,7 @@ from artisan.execution.environments.container_source import (
     container_recipe_digest,
     write_container_recipe,
 )
-from artisan.execution.environments.local_packages import (
-    source_matches,
-    verify_current_source,
-)
+from artisan.execution.environments.local_packages import source_matches
 from artisan.execution.environments.pixi import native_platform, pixi_version
 from artisan.execution.environments.source import read_environment_inputs
 from artisan.schemas.execution.container_environment import (
@@ -126,7 +123,6 @@ def prepare_oci_environment(
             workspace=CONTAINER_WORKSPACE,
             prefix=CONTAINER_WORKSPACE / ".pixi/envs" / inputs.captured.source.name,
         )
-        verify_current_source(declaration, inputs.captured.source, native_platform())
         target = PreparedOCIEnvironment(
             native=payload,
             image_id=image,
@@ -164,7 +160,12 @@ def lookup_oci_environment(
             or target.native.source.name != declaration.name
         ):
             continue
-        if source_matches(inputs, target.native.source):
+        if source_matches(
+            inputs,
+            target.native.source,
+            platform=native_platform(),
+            cache_root=cache_root.resolve(),
+        ):
             verify_oci_environment(target, docker=docker)
             matches.append(target)
     if len(matches) != 1:
@@ -201,7 +202,12 @@ def _reuse_oci_environment(
             or target.build_runtime != runtime
         ):
             continue
-        if not source_matches(inputs, target.native.source):
+        if not source_matches(
+            inputs,
+            target.native.source,
+            platform=native_platform(),
+            cache_root=cache_root.resolve(),
+        ):
             continue
         recipe = container_recipe_digest(
             target.native.source,

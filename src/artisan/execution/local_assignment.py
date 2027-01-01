@@ -667,6 +667,12 @@ def _bind_isolated_local_callee(
     application_modules: tuple[str, ...],
     external_files: Mapping[str, PreparedExternalFiles],
     worker_code_roots: tuple[type, ...],
+    pre_resolved: Mapping[
+        Environment,
+        PreparedNativeEnvironment | PreparedOCIEnvironment | PreparedSIFEnvironment,
+    ]
+    | None = None,
+    pre_resolved_callees: Mapping[str, PreparedNativeEnvironment] | None = None,
 ) -> IsolatedLocalCalledOperation:
     from artisan.execution.environments.worker_qualification import (
         controller_definition_sources,
@@ -683,9 +689,19 @@ def _bind_isolated_local_callee(
             application_modules=application_modules,
         )
         callee_worker = qualify_observed_worker(callee_names)
+    elif (
+        pre_resolved_callees is not None
+        and captured.contract.key in pre_resolved_callees
+    ):
+        callee_worker = pre_resolved_callees[captured.contract.key]
     else:
-        base_worker = lookup_native_environment(
-            worker_environment, cache_root=cache_root
+        pre_base = (
+            pre_resolved.get(worker_environment) if pre_resolved is not None else None
+        )
+        base_worker = (
+            pre_base
+            if isinstance(pre_base, PreparedNativeEnvironment)
+            else lookup_native_environment(worker_environment, cache_root=cache_root)
         )
         callee_names, _ = controller_definition_sources(
             definitions,
@@ -705,6 +721,9 @@ def _bind_isolated_local_callee(
     ] = {}
     if tool_backend == "pixi" and worker_environment is not None:
         callee_resolved[worker_environment] = callee_worker
+    if pre_resolved is not None:
+        for decl, target in pre_resolved.items():
+            callee_resolved.setdefault(decl, target)
 
     if captured.compiled_plan is not None:
         callee_selections = sorted(
@@ -823,6 +842,12 @@ def bind_local_software(
     external_files: Mapping[str, PreparedExternalFiles] | None = None,
     parent_resources: RunnerResources | None = None,
     worker_code_roots: tuple[type, ...] = (OperationDefinition,),
+    pre_resolved: Mapping[
+        Environment,
+        PreparedNativeEnvironment | PreparedOCIEnvironment | PreparedSIFEnvironment,
+    ]
+    | None = None,
+    pre_resolved_callees: Mapping[str, PreparedNativeEnvironment] | None = None,
 ) -> PreparedLocalBindings:
     """Resolve the complete selected command software before cache or dispatch."""
     resolved: dict[
@@ -834,6 +859,9 @@ def bind_local_software(
     ] = {}
     if tool_backend == "pixi" and worker_environment is not None:
         resolved[worker_environment] = worker
+    if pre_resolved is not None:
+        for decl, target in pre_resolved.items():
+            resolved.setdefault(decl, target)
     selections = sorted(select_tool_environments(plan), key=lambda item: item.call_path)
     if (
         plan.called_operations
@@ -878,6 +906,8 @@ def bind_local_software(
                     application_modules=application_modules,
                     external_files=frozen_external,
                     worker_code_roots=worker_code_roots,
+                    pre_resolved=pre_resolved,
+                    pre_resolved_callees=pre_resolved_callees,
                 )
             )
     called = tuple(called_items)

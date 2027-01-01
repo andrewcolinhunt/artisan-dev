@@ -12,7 +12,7 @@ from pathlib import Path
 
 from artisan.execution.environments.local_packages import (
     build_local_packages,
-    verify_current_source,
+    source_matches,
 )
 from artisan.execution.environments.pixi import (
     native_platform,
@@ -57,12 +57,17 @@ def capture_container_inputs(
     declaration: Environment, context: Path, *, cache_root: Path
 ) -> ContainerBuildInputs:
     """Build local wheels and capture canonical dependency inputs in the context."""
-    del cache_root
     current_pixi = pixi_version()
     selected_platform = native_platform()
+    resolved_cache = cache_root.resolve()
     inputs = read_environment_inputs(declaration, platform=selected_platform)
     wheel_staging = context / "_wheels"
-    built = build_local_packages(inputs, output_dir=wheel_staging)
+    built = build_local_packages(
+        inputs,
+        output_dir=wheel_staging,
+        cache_root=resolved_cache,
+        platform=selected_platform,
+    )
     captured = capture_environment_source(inputs, built.sources)
     workspace = context / "workspace"
     captured.write(workspace)
@@ -81,7 +86,6 @@ def capture_container_inputs(
     uv = uv_executable()
     shutil.copyfile(uv, context / "uv")
     (context / "uv").chmod(0o755)
-    verify_current_source(declaration, captured.source, selected_platform)
     base_paths = base_dependency_paths(inputs.paths, captured.source)
     return ContainerBuildInputs(
         captured, built.wheels, tuple(final_paths), current_pixi, base_paths
@@ -89,10 +93,29 @@ def capture_container_inputs(
 
 
 def verify_container_source(
-    declaration: Environment, expected: EnvironmentSource, platform: str | None = None
+    declaration: Environment,
+    expected: EnvironmentSource,
+    platform: str | None = None,
+    *,
+    cache_root: Path | None = None,
 ) -> None:
-    """Check canonical source bytes and local fingerprints without building."""
-    verify_current_source(declaration, expected, platform or native_platform())
+    """Check canonical source bytes and local package stat records without building."""
+    selected_platform = platform or native_platform()
+    if expected.packages and cache_root is None:
+        msg = "Verifying container source with local packages requires cache_root"
+        raise ValueError(msg)
+    inputs = read_environment_inputs(declaration, platform=selected_platform)
+    if inputs.packages and cache_root is None:
+        msg = "Verifying container source with local packages requires cache_root"
+        raise ValueError(msg)
+    if not source_matches(
+        inputs,
+        expected,
+        platform=selected_platform,
+        cache_root=cache_root.resolve() if cache_root is not None else None,
+    ):
+        msg = "Environment source changed since preparation"
+        raise ValueError(msg)
 
 
 def _validate_workspace(workspace: Path) -> None:

@@ -14,8 +14,9 @@ from fixtures.wheels import write_wheel
 
 from artisan.execution.environments.source import LocalPackageInput
 from artisan.execution.environments.wheels import (
-    is_readme_packaged_in_wheel,
+    read_wheel_metadata,
     semantic_wheel_digest,
+    verify_package_metadata,
     verify_wheel_metadata,
     wheel_contents,
     wheel_top_levels,
@@ -278,33 +279,39 @@ def test_wheel_top_levels_prefers_top_level_txt_and_falls_back_to_archive_roots(
     )
 
 
-def test_is_readme_packaged_in_wheel_detects_matching_payload_or_license(
+def test_read_and_verify_package_metadata_matches_wheel_metadata(
     tmp_path: Path,
 ) -> None:
-    readme_bytes = b"# Unique packaged README content\n"
-
-    unpackaged = _rewrite_wheel(
-        tmp_path / "unpackaged.whl",
+    wheel = _rewrite_wheel(
+        tmp_path / "meta.whl",
         metadata_bytes=(
-            b"Metadata-Version: 2.1\nName: probe\nVersion: 0.1.0\n\n" + readme_bytes
+            b"Metadata-Version: 2.1\n"
+            b"Name: probe\n"
+            b"Version: 0.2.0\n"
+            b"Requires-Python: >=3.12\n"
+            b"Requires-Dist: pydantic>=2.0\n\n"
+            b"# README body\n"
         ),
     )
-    assert not is_readme_packaged_in_wheel(
-        "README.md", readme_bytes, wheel_contents(unpackaged)
+    meta = read_wheel_metadata(wheel)
+    assert meta.name == "probe"
+    assert meta.version == "0.2.0"
+    assert meta.requires_dist == ("pydantic>=2.0",)
+    assert meta.requires_python == ">=3.12"
+    locked = LocalPackageInput(
+        root=".",
+        name="probe",
+        version="0.2.0",
+        requirements=("pydantic>=2.0",),
+        requires_python=">=3.12",
     )
-
-    packaged_data = _rewrite_wheel(
-        tmp_path / "packaged_data.whl",
-        extra_files={"probe/README.md": readme_bytes},
-    )
-    assert is_readme_packaged_in_wheel(
-        "README.md", readme_bytes, wheel_contents(packaged_data)
-    )
-
-    packaged_license = _rewrite_wheel(
-        tmp_path / "packaged_license.whl",
-        extra_files={"probe-0.1.0.dist-info/licenses/README.md": readme_bytes},
-    )
-    assert is_readme_packaged_in_wheel(
-        "README.md", readme_bytes, wheel_contents(packaged_license)
+    assert (
+        verify_package_metadata(
+            name=meta.name,
+            version=meta.version,
+            requires_dist=meta.requires_dist,
+            requires_python=meta.requires_python,
+            locked=locked,
+        )
+        == "0.2.0"
     )

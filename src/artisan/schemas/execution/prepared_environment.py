@@ -66,18 +66,13 @@ class EnvironmentFile(PayloadFile):
 
 
 class LocalPackageSource(_PreparedModel):
-    """Captured PEP 517 local package metadata and source-tree fingerprint."""
+    """Captured PEP 517 local package metadata bound by its semantic wheel digest."""
 
     root: str
     name: str = Field(min_length=1, strict=True)
     version: str = Field(min_length=1, strict=True)
     top_level_modules: tuple[str, ...] = ()
-    source_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$", strict=True)
-    # Exclude unset ignored_readme so packages without an unpackaged README keep
-    # minimal serialization.
-    ignored_readme: str | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
+    wheel_sha256: str = Field(pattern=r"^[0-9a-f]{64}$", strict=True)
 
     @model_validator(mode="after")
     def _validate_package(self) -> LocalPackageSource:
@@ -104,14 +99,6 @@ class LocalPackageSource(_PreparedModel):
             not module.isidentifier() for module in self.top_level_modules
         ):
             msg = "Local package top-level modules must be sorted unique identifiers"
-            raise ValueError(msg)
-        if self.ignored_readme is not None and not _is_canonical_relative_input_path(
-            self.ignored_readme
-        ):
-            msg = (
-                "Local package ignored README must be an exact canonical "
-                "relative path inside the package root"
-            )
             raise ValueError(msg)
         return self
 
@@ -274,7 +261,11 @@ class PreparedNativeEnvironment(_PreparedModel):
             raise ValueError(msg)
         for wheel in self.wheels:
             package = packages[wheel.source_root]
-            if wheel.name != package.name or wheel.version != package.version:
+            if (
+                wheel.name != package.name
+                or wheel.version != package.version
+                or wheel.sha256 != package.wheel_sha256
+            ):
                 msg = "Derived wheel identity differs from captured package metadata"
                 raise ValueError(msg)
         return self

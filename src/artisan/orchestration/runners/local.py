@@ -87,6 +87,10 @@ from artisan.orchestration.runners.assignment import (
 )
 from artisan.registry import bootstrap_applications
 from artisan.schemas.artifact.external_descriptor import PreparedExternalFiles
+from artisan.schemas.execution.container_environment import (
+    PreparedOCIEnvironment,
+    PreparedSIFEnvironment,
+)
 from artisan.schemas.execution.prepared_environment import PreparedNativeEnvironment
 from artisan.schemas.operation_config.environment import Environment
 from artisan.schemas.operation_config.runner_resources import (
@@ -234,8 +238,11 @@ class LocalRunner:
                 application_modules=application_modules,
             )
         logger.info("Preparing local software for %s", definition.name)
+        base_worker: PreparedNativeEnvironment | None = None
+        prepared_worker: PreparedNativeEnvironment | None = None
+        prepared_callees: dict[str, PreparedNativeEnvironment] = {}
         if self.environment is not None:
-            worker = prepare_native_environment(
+            base_worker = prepare_native_environment(
                 self.environment,
                 cache_root=self.cache_root,
                 pixi=self.pixi,
@@ -246,7 +253,7 @@ class LocalRunner:
                     plan,
                     self._trusted_code_roots(),
                     self.environment,
-                    worker,
+                    base_worker,
                     application_modules=application_modules,
                 )
             else:
@@ -254,7 +261,7 @@ class LocalRunner:
                     _unparameterized_worker_definitions(definition, classified),
                     self._trusted_code_roots(),
                     self.environment,
-                    worker,
+                    base_worker,
                     application_modules=application_modules,
                 )
             logger.info(
@@ -262,8 +269,8 @@ class LocalRunner:
                 self.environment.name,
                 definition.name,
             )
-            prepare_worker_qualification(
-                worker,
+            prepared_worker = prepare_worker_qualification(
+                base_worker,
                 names,
                 pixi=self.pixi,
                 system_env=self.system_env,
@@ -275,7 +282,7 @@ class LocalRunner:
                     callee_definitions(item.captured),
                     self._trusted_code_roots(),
                     self.environment,
-                    worker,
+                    base_worker,
                     application_modules=application_modules,
                 )
                 logger.info(
@@ -283,22 +290,39 @@ class LocalRunner:
                     item.captured.contract.key,
                     self.environment.name,
                 )
-                prepare_worker_qualification(
-                    worker,
-                    callee_names,
-                    pixi=self.pixi,
-                    system_env=self.system_env,
+                prepared_callees[item.captured.contract.key] = (
+                    prepare_worker_qualification(
+                        base_worker,
+                        callee_names,
+                        pixi=self.pixi,
+                        system_env=self.system_env,
+                    )
                 )
+        prepared_tools: dict[
+            Environment,
+            PreparedNativeEnvironment | PreparedOCIEnvironment | PreparedSIFEnvironment,
+        ] = {}
         for declaration in declarations:
-            self._prepare_tool(declaration)
+            prepared_tools[declaration] = self._prepare_tool(
+                declaration, prepared_worker=base_worker
+            )
         if plan is not None:
-            self.resolve(plan, resources, application_modules=application_modules)
+            self._resolve_prepared(
+                plan,
+                resources,
+                application_modules=application_modules,
+                prepared_worker=prepared_worker,
+                prepared_tools=prepared_tools,
+                prepared_callees=prepared_callees,
+            )
         else:
             self._verify_unparameterized(
                 definition,
                 classified,
                 declarations,
                 application_modules=application_modules,
+                prepared_worker=prepared_worker,
+                prepared_tools=prepared_tools,
             )
         remove_unused_environments(self.cache_root)
 
@@ -343,6 +367,12 @@ class LocalRunner:
         declarations: Sequence[Environment],
         *,
         application_modules: tuple[str, ...],
+        prepared_worker: PreparedNativeEnvironment | None = None,
+        prepared_tools: Mapping[
+            Environment,
+            PreparedNativeEnvironment | PreparedOCIEnvironment | PreparedSIFEnvironment,
+        ]
+        | None = None,
     ) -> None:
         definitions = _unparameterized_worker_definitions(definition, classified)
         if self.environment is None:
@@ -352,7 +382,7 @@ class LocalRunner:
                 application_modules=application_modules,
             )
             qualify_observed_worker(names)
-        else:
+        elif prepared_worker is None:
             worker = lookup_native_environment(
                 self.environment, cache_root=self.cache_root
             )
@@ -365,7 +395,9 @@ class LocalRunner:
             )
             lookup_worker_qualification(worker, names)
         for declaration in declarations:
-            if self.tool_backend == "pixi":
+            if self.tool_backend == "pixi" and (
+                prepared_tools is None or declaration not in prepared_tools
+            ):
                 lookup_native_environment(declaration, cache_root=self.cache_root)
 
     def _validate_container_preparation(self) -> None:
@@ -376,17 +408,22 @@ class LocalRunner:
             msg = "SIF preparation requires an explicit Apptainer launcher"
             raise ValueError(msg)
 
-    def _prepare_tool(self, declaration: Environment) -> None:
+    def _prepare_tool(
+        self,
+        declaration: Environment,
+        *,
+        prepared_worker: PreparedNativeEnvironment | None = None,
+    ) -> PreparedNativeEnvironment | PreparedOCIEnvironment | PreparedSIFEnvironment:
         if self.tool_backend == "pixi":
-            if declaration != self.environment:
-                logger.info("Preparing tool environment %r (pixi)", declaration.name)
-                prepare_native_environment(
-                    declaration,
-                    cache_root=self.cache_root,
-                    pixi=self.pixi,
-                    system_env=self.system_env,
-                )
-            return
+            if declaration == self.environment and prepared_worker is not None:
+                return prepared_worker
+            logger.info("Preparing tool environment %r (pixi)", declaration.name)
+            return prepare_native_environment(
+                declaration,
+                cache_root=self.cache_root,
+                pixi=self.pixi,
+                system_env=self.system_env,
+            )
         logger.info(
             "Preparing tool environment %r (%s)", declaration.name, self.tool_backend
         )
@@ -400,12 +437,13 @@ class LocalRunner:
         )
         if self.tool_backend == "apptainer":
             assert self.apptainer is not None
-            prepare_sif_environment(
+            return prepare_sif_environment(
                 oci,
                 cache_root=self.cache_root,
                 docker=self.docker,
                 apptainer=self.apptainer,
             )
+        return oci
 
     def resolve(
         self,
@@ -415,6 +453,26 @@ class LocalRunner:
         application_modules: tuple[str, ...] = (),
     ) -> AssignmentSoftware:
         """Resolve prepared targets and compatibility without provisioning software."""
+        return self._resolve_prepared(
+            plan,
+            runner_resources,
+            application_modules=application_modules,
+        )
+
+    def _resolve_prepared(
+        self,
+        plan: CompiledPlan,
+        runner_resources: RunnerResources,
+        *,
+        application_modules: tuple[str, ...] = (),
+        prepared_worker: PreparedNativeEnvironment | None = None,
+        prepared_tools: Mapping[
+            Environment,
+            PreparedNativeEnvironment | PreparedOCIEnvironment | PreparedSIFEnvironment,
+        ]
+        | None = None,
+        prepared_callees: Mapping[str, PreparedNativeEnvironment] | None = None,
+    ) -> AssignmentSoftware:
         _validate_resources(runner_resources)
         application_modules = validate_application_modules(application_modules)
         allocation = capture_native_gpu(runner_resources.gpus)
@@ -426,6 +484,8 @@ class LocalRunner:
                 application_modules=application_modules,
             )
             worker = qualify_observed_worker(names)
+        elif prepared_worker is not None:
+            worker = prepared_worker
         else:
             worker = lookup_native_environment(
                 self.environment, cache_root=self.cache_root
@@ -453,6 +513,8 @@ class LocalRunner:
             external_files=self.external_files,
             parent_resources=runner_resources,
             worker_code_roots=self._trusted_code_roots(),
+            pre_resolved=prepared_tools,
+            pre_resolved_callees=prepared_callees,
         )
 
     def launch(

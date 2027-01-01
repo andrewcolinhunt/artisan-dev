@@ -14,7 +14,6 @@ from unittest.mock import patch
 import pytest
 
 from artisan.composites.base.compiler import compile_definition
-from artisan.execution.environments.local_packages import source_tree_fingerprint
 from artisan.execution.environments.source import (
     capture_environment_source,
     read_environment_inputs,
@@ -434,7 +433,7 @@ def test_controller_editable_mapping_uses_already_resolved_source(
         name="coverage-editable",
         version="1.0",
         top_level_modules=("coverage_editable",),
-        source_fingerprint=source_tree_fingerprint(tmp_path),
+        wheel_sha256="d" * 64,
     )
     source = capture_environment_source(
         read_environment_inputs(declaration, platform="linux-64"), (package,)
