@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Protocol, runtime_checkable
 
 from artisan.composites.base.compiled import CompiledPlan
@@ -111,3 +113,41 @@ class AssignmentRunner(Protocol):
         software: AssignmentSoftware,
         dispatch: AssignmentDispatch,
     ) -> tuple[AssignmentHandle, ...]: ...
+
+
+@runtime_checkable
+class RunnerSession(Protocol):
+    """Pipeline-scoped handle for runner-owned warm workers."""
+
+    def ownership_state(self) -> OwnershipState: ...
+
+    def close_idle(self) -> OwnershipState: ...
+
+    def close(self) -> OwnershipState: ...
+
+
+@runtime_checkable
+class ManagedWorkerRunner(Protocol):
+    """Optional hook for runners that pool warm workers within a pipeline run."""
+
+    def create_pipeline_session(self) -> RunnerSession: ...
+
+
+_ACTIVE_RUNNER_SESSION: ContextVar[RunnerSession | None] = ContextVar(
+    "artisan_active_runner_session", default=None
+)
+
+
+@contextmanager
+def runner_session_scope(session: RunnerSession | None) -> Iterator[None]:
+    """Bind a pipeline-scoped runner session for the current launch call."""
+    token = _ACTIVE_RUNNER_SESSION.set(session)
+    try:
+        yield
+    finally:
+        _ACTIVE_RUNNER_SESSION.reset(token)
+
+
+def active_runner_session() -> RunnerSession | None:
+    """Return the active pipeline runner session, if any."""
+    return _ACTIVE_RUNNER_SESSION.get()

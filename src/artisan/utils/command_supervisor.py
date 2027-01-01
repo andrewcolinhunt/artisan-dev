@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import CancelledError
 from contextvars import ContextVar
@@ -38,6 +39,33 @@ __all__ = [
 
 _UNKNOWN = "Managed command cleanup could not be confirmed; workspace retained"
 _TERMINAL = frozenset({"closed", "unknown", "launch_failed"})
+
+
+def _append_bounded(
+    chunks: deque[str], total: int, value: str, limit: int | None
+) -> int:
+    """Append decoded text, optionally retaining only the trailing ``limit`` characters."""
+    if not value:
+        return total
+    if limit is None:
+        chunks.append(value)
+        return total + len(value)
+    if len(value) >= limit:
+        chunks.clear()
+        chunks.append(value[-limit:])
+        return limit
+    chunks.append(value)
+    total += len(value)
+    while total > limit and chunks:
+        excess = total - limit
+        head = chunks[0]
+        if len(head) <= excess:
+            chunks.popleft()
+            total -= len(head)
+        else:
+            chunks[0] = head[excess:]
+            total = limit
+    return total
 
 
 class CommandOwnershipError(ArtisanError):
@@ -563,11 +591,16 @@ class ManagedProcess:
         self,
         on_line: Callable[[str], None] | None = None,
         *,
+        on_stderr_line: Callable[[str], None] | None = None,
         decode_errors: Literal["strict", "replace"] = "strict",
+        max_capture_bytes: int | None = None,
     ) -> tuple[str, str]:
         """Drain stdout/stderr while monitoring the control socketpair to closure."""
         assert self._process is not None
         assert self._process.stdout is not None
+        if max_capture_bytes is not None and max_capture_bytes < 1:
+            msg = "max_capture_bytes must be a positive integer"
+            raise ValueError(msg)
         streams = [self._process.stdout]
         if self._process.stderr is not None:
             streams.append(self._process.stderr)
@@ -580,8 +613,16 @@ class ManagedProcess:
             )
             for _ in streams
         ]
-        chunks: list[list[str]] = [[] for _ in streams]
+        chunks: list[deque[str]] = [deque() for _ in streams]
+        chunk_sizes = [0 for _ in streams]
         pending_lines = ["" for _ in streams]
+
+        def _emit_line(stream_idx: int, line: str) -> None:
+            if on_line is not None:
+                on_line(line)
+            if on_stderr_line is not None and stream_idx == 1:
+                on_stderr_line(line)
+
         for index, stream in enumerate(streams):
             fd = stream.fileno()
             os.set_blocking(fd, False)
@@ -632,14 +673,30 @@ class ManagedProcess:
                     except BlockingIOError:
                         continue
                     value = decoders[idx].decode(data, final=not data)
-                    chunks[idx].append(value)
-                    if on_line is not None:
+                    chunk_sizes[idx] = _append_bounded(
+                        chunks[idx], chunk_sizes[idx], value, max_capture_bytes
+                    )
+                    if on_line is not None or (on_stderr_line is not None and idx == 1):
                         pending = pending_lines[idx] + value
                         while "\n" in pending:
                             line, pending = pending.split("\n", 1)
-                            on_line(line + "\n")
+                            full = line + "\n"
+                            if (
+                                max_capture_bytes is not None
+                                and len(full) > max_capture_bytes
+                            ):
+                                for offset in range(0, len(full), max_capture_bytes):
+                                    _emit_line(
+                                        idx, full[offset : offset + max_capture_bytes]
+                                    )
+                            else:
+                                _emit_line(idx, full)
+                        if max_capture_bytes is not None:
+                            while len(pending) > max_capture_bytes:
+                                _emit_line(idx, pending[:max_capture_bytes])
+                                pending = pending[max_capture_bytes:]
                         if not data and pending:
-                            on_line(pending)
+                            _emit_line(idx, pending)
                             pending = ""
                         pending_lines[idx] = pending
                     if not data:
@@ -653,10 +710,9 @@ class ManagedProcess:
                         self._mark_unknown()
                         raise CommandOwnershipError(_UNKNOWN)
 
-            if on_line is not None:
-                for pending in pending_lines:
-                    if pending:
-                        on_line(pending)
+            for idx, pending in enumerate(pending_lines):
+                if pending:
+                    _emit_line(idx, pending)
 
             self._finalize_helper(self.deadline or time.monotonic() + CLEANUP_SECONDS)
             if self._external_obligation and self.cancelled:

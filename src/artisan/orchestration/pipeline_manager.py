@@ -56,7 +56,11 @@ from artisan.orchestration.engine.stored_settings import (
     parameter_settings,
     refuse_credentials,
 )
-from artisan.orchestration.runners.assignment import AssignmentRunner
+from artisan.orchestration.runners.assignment import (
+    AssignmentRunner,
+    ManagedWorkerRunner,
+    RunnerSession,
+)
 from artisan.orchestration.runners.curator import CuratorRunner
 from artisan.orchestration.runners.local import LocalRunner
 from artisan.orchestration.step_future import StepFuture
@@ -150,6 +154,12 @@ def _wirable_state(rows: pl.DataFrame, state: StepState) -> StepState:
 def _close_run_log(session: RunLogSession) -> None:
     with suppress(Exception):
         session.close()
+
+
+def _close_runner_sessions_finalizer(sessions: dict[type, RunnerSession]) -> None:
+    for session in tuple(sessions.values()):
+        with suppress(Exception):
+            session.close()
 
 
 @dataclass(frozen=True)
@@ -335,8 +345,43 @@ class PipelineManager:
                 runner=runner,
                 dispatch=self._unit_dispatch(),
                 storage=self._dispatch.storage,
+                runner_session=self._session_for_runner(runner),
             )
             return self._queue_step(step)
+
+    def _session_for_runner(self, runner: AssignmentRunner) -> RunnerSession | None:
+        if not isinstance(runner, ManagedWorkerRunner):
+            return None
+        key = type(runner)
+        session = self._runner_sessions.get(key)
+        if session is None:
+            session = runner.create_pipeline_session()
+            self._runner_sessions[key] = session
+        return session
+
+    def close_idle_workers(self) -> None:
+        """Close idle warm workers retained by runner sessions without closing this run."""
+        with self._steps.lock:
+            sessions = tuple(self._runner_sessions.values())
+        for session in sessions:
+            session.close_idle()
+
+    def _close_runner_sessions(self) -> None:
+        with self._steps.lock:
+            sessions = tuple(self._runner_sessions.values())
+        errors: list[Exception] = []
+        for session in sessions:
+            try:
+                session.close()
+            except Exception as error:
+                errors.append(error)
+        if not errors and all(
+            session.ownership_state() == OwnershipState.CLOSED for session in sessions
+        ):
+            self._session_finalizer.detach()
+        if errors:
+            msg = "Failed to close runner worker sessions"
+            raise ExceptionGroup(msg, errors)
 
     def _unit_dispatch(self) -> AssignmentDispatch:
         return self._dispatch.for_assignments()
@@ -499,6 +544,10 @@ class PipelineManager:
         self._log_finalizer: (
             weakref.finalize[[RunLogSession], PipelineManager] | None
         ) = None
+        self._runner_sessions: dict[type, RunnerSession] = {}
+        self._session_finalizer = weakref.finalize(
+            self, _close_runner_sessions_finalizer, self._runner_sessions
+        )
         self._pool = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="artisan-pipeline"
         )
@@ -916,6 +965,7 @@ class PipelineManager:
         with self._steps.lock:
             self._steps.cancelled.set()
             executions = tuple(self._steps.attempts.values())
+            sessions = tuple(self._runner_sessions.values())
         acknowledgements = []
         errors = []
         with self._log_context():
@@ -928,6 +978,11 @@ class PipelineManager:
                     acknowledgements.append(execution.cancel())
                 except Exception as error:
                     errors.append(error)
+            for session in sessions:
+                try:
+                    session.close_idle()
+                except Exception as error:
+                    errors.append(error)
         if errors:
             msg = "Some pipeline cancellation requests failed"
             raise ExceptionGroup(msg, errors)
@@ -937,7 +992,10 @@ class PipelineManager:
         """Include retained workers after their result futures have completed."""
         with self._steps.lock:
             attempts = tuple(self._steps.attempts.values())
-        states = [step.ownership_state() for step in attempts]
+            sessions = tuple(self._runner_sessions.values())
+        states = [step.ownership_state() for step in attempts] + [
+            session.ownership_state() for session in sessions
+        ]
         if self._signals is not None and self._signals.unknown:
             return OwnershipState.UNKNOWN
         if OwnershipState.UNKNOWN in states:
@@ -972,8 +1030,11 @@ class PipelineManager:
                 self._signals.check_pending(waiting=True)
             time.sleep(0.02)
         self._pool.shutdown(wait=True, cancel_futures=False)
-        if self._signals is not None:
-            self._signals.drain_request()
+        try:
+            if self._signals is not None:
+                self._signals.drain_request()
+        finally:
+            self._close_runner_sessions()
         if self.ownership_state() != OwnershipState.CLOSED:
             msg = "Pipeline worker cleanup is unresolved; ownership remains retained"
             raise CommandOwnershipError(msg)

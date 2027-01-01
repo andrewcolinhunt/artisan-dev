@@ -70,6 +70,7 @@ from artisan.execution.local_packing import (
     LocalPackStartupError,
     launch_local_assignments,
 )
+from artisan.execution.local_pool import _LocalWorkerPool
 from artisan.execution.local_software import default_cache_root
 from artisan.execution.local_worker import LocalAssignmentHandle, LocalAssignmentRequest
 from artisan.execution.runtime_compatibility import (
@@ -87,6 +88,8 @@ from artisan.orchestration.runners.assignment import (
     AssignmentHandle,
     AssignmentLaunchError,
     AssignmentSoftware,
+    RunnerSession,
+    active_runner_session,
 )
 from artisan.registry import bootstrap_applications
 from artisan.schemas.artifact.external_descriptor import PreparedExternalFiles
@@ -95,6 +98,7 @@ from artisan.schemas.execution.container_environment import (
     PreparedSIFEnvironment,
 )
 from artisan.schemas.execution.prepared_environment import PreparedNativeEnvironment
+from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.operation_config.environment import Environment
 from artisan.schemas.operation_config.runner_resources import (
     RunnerResources,
@@ -108,6 +112,22 @@ from artisan.schemas.orchestration.step_lifecycle import (
 from artisan.utils.application_modules import validate_application_modules
 
 logger = logging.getLogger(__name__)
+
+
+class _LocalRunnerSession:
+    """Pipeline-scoped session owning a warm local worker pool."""
+
+    def __init__(self, pool: _LocalWorkerPool) -> None:
+        self.pool = pool
+
+    def ownership_state(self) -> OwnershipState:
+        return self.pool.ownership_state()
+
+    def close_idle(self) -> OwnershipState:
+        return self.pool.close_idle()
+
+    def close(self) -> OwnershipState:
+        return self.pool.close()
 
 
 @dataclass(frozen=True)
@@ -553,6 +573,10 @@ class LocalRunner:
             pre_resolved_callees=prepared_callees,
         )
 
+    def create_pipeline_session(self) -> RunnerSession:
+        """Create a pipeline-scoped warm local worker pool session."""
+        return _LocalRunnerSession(_LocalWorkerPool())
+
     def launch(
         self,
         assignments: Sequence[AdmittedAssignment],
@@ -615,6 +639,13 @@ class LocalRunner:
             for assignment in stripped_assignments
         )
         try:
+            session = active_runner_session()
+            if isinstance(session, _LocalRunnerSession):
+                return session.pool.launch_local_assignments(
+                    requests,
+                    working_root=dispatch.working_root,
+                    units_per_worker=len(requests),
+                )
             return launch_local_assignments(
                 requests,
                 working_root=dispatch.working_root,

@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
+import gc
 import json
 import os
+import queue
 import shutil
 import signal
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -784,21 +788,210 @@ def _launch_packs[ResultT](
     return tuple(handle for pack in packs for handle in pack.handles)
 
 
-def _reply_is_ownership_error(encoded: bytes) -> bool:
+def _reply_kind(encoded: bytes) -> str:
     try:
-        return AssignmentReply.model_validate_json(encoded).kind == "ownership"
+        return AssignmentReply.model_validate_json(encoded).kind
     except ValueError:
-        return False
+        return "error"
+
+
+def _reply_is_ownership_error(encoded: bytes) -> bool:
+    return _reply_kind(encoded) == "ownership"
+
+
+def _restore_worker_state(
+    base_cwd: str, base_environ: dict[str, str], base_sys_path: list[str]
+) -> None:
+    os.chdir(base_cwd)
+    for key in list(os.environ):
+        if key not in base_environ:
+            del os.environ[key]
+    for key, value in base_environ.items():
+        if os.environ.get(key) != value:
+            os.environ[key] = value
+    sys.path[:] = base_sys_path
+    tempfile.tempdir = None
+
+
+def _release_worker_memory() -> None:
+    gc.collect()
+    torch = sys.modules.get("torch")
+    if torch is None:
+        return
+    cuda = getattr(torch, "cuda", None)
+    if cuda is None:
+        return
+    with contextlib.suppress(Exception):
+        if cuda.is_available() and cuda.is_initialized():
+            cuda.empty_cache()
+
+
+def _run_pool_worker(control_fd: int, *, allow_unpackaged: bool) -> None:
+    """Serve sequential pooled calls over a JSON-lines socketpair until shutdown."""
+    sock = socket.socket(fileno=control_fd)
+    os.set_inheritable(sock.fileno(), False)
+
+    base_cwd = os.getcwd()
+    base_environ = dict(os.environ)
+    base_sys_path = list(sys.path)
+    base_context = contextvars.copy_context()
+
+    state_lock = threading.Lock()
+    send_lock = threading.Lock()
+    work_queue: queue.Queue[tuple[int, Path] | None] = queue.Queue()
+    active_scopes: dict[int, CommandScope] = {}
+    cancelled_seqs: set[int] = set()
+
+    def _make_external_hook(call_seq: int) -> Callable[[], None]:
+        def _notify() -> None:
+            _send_json_line(sock, send_lock, {"external": call_seq})
+
+        return _notify
+
+    def _read_control() -> None:
+        try:
+            for msg in _iter_json_lines(sock):
+                if "run" in msg and "directory" in msg:
+                    work_queue.put((int(msg["run"]), Path(str(msg["directory"]))))
+                elif "cancel" in msg:
+                    call_seq = int(msg["cancel"])
+                    timeout = float(msg.get("timeout", CLEANUP_SECONDS))
+                    with state_lock:
+                        cancelled_seqs.add(call_seq)
+                        scope = active_scopes.get(call_seq)
+                    if scope is not None:
+                        scope.request_close(time.monotonic() + timeout)
+                elif msg.get("shutdown"):
+                    work_queue.put(None)
+                    break
+        finally:
+            work_queue.put(None)
+            deadline = time.monotonic() + CLEANUP_SECONDS
+            with state_lock:
+                scopes = list(active_scopes.values())
+            for scope in scopes:
+                scope.request_close(deadline)
+
+    reader = threading.Thread(
+        target=_read_control, name="artisan-pool-worker-control", daemon=True
+    )
+    reader.start()
+    try:
+        if not _send_json_line(sock, send_lock, {"ready": True, "pid": os.getpid()}):
+            return
+        while True:
+            item = work_queue.get()
+            if item is None:
+                break
+            call_seq, directory = item
+            with state_lock:
+                if call_seq in cancelled_seqs:
+                    cancelled_seqs.discard(call_seq)
+                    _send_json_line(
+                        sock,
+                        send_lock,
+                        {
+                            "done": call_seq,
+                            "state": "closed",
+                            "cancelled": True,
+                            "kind": "cancelled",
+                        },
+                    )
+                    break
+                unit_scope = CommandScope()
+                unit_scope._on_external = _make_external_hook(call_seq)
+                active_scopes[call_seq] = unit_scope
+
+            if not _send_json_line(sock, send_lock, {"started": call_seq}):
+                with state_lock:
+                    active_scopes.pop(call_seq, None)
+                    cancelled_seqs.discard(call_seq)
+                unit_scope.finish(time.monotonic() + CLEANUP_SECONDS, cancelled=True)
+                break
+
+            encoded: bytes | None = None
+            unknown = False
+            restore_failed = False
+            reply_kind = "error"
+            try:
+                encoded = base_context.copy().run(
+                    execute_call_directory,
+                    directory,
+                    scope=unit_scope,
+                    allow_unpackaged_applications=allow_unpackaged,
+                )
+                reply_kind = _reply_kind(encoded)
+                if reply_kind == "ownership":
+                    unknown = True
+            except CancelledError:
+                reply_kind = "cancelled"
+            except CommandOwnershipError:
+                unknown = True
+                reply_kind = "ownership"
+            finally:
+                outcome = unit_scope.finish(
+                    unit_scope.deadline or time.monotonic() + CLEANUP_SECONDS,
+                    cancelled=unit_scope.cancelled,
+                )
+                if outcome.state != "closed":
+                    unknown = True
+                try:
+                    _restore_worker_state(base_cwd, base_environ, base_sys_path)
+                except OSError:
+                    restore_failed = True
+                with state_lock:
+                    active_scopes.pop(call_seq, None)
+                    cancelled_seqs.discard(call_seq)
+
+            if encoded is not None and not unit_scope.cancelled:
+                temporary = directory / "reply.pending"
+                _write_private(temporary, encoded)
+                temporary.replace(directory / "reply.json")
+
+            state = "unknown" if unknown else "closed"
+            stay_warm = (
+                state == "closed"
+                and not unit_scope.cancelled
+                and reply_kind == "success"
+                and not restore_failed
+            )
+            if stay_warm:
+                _release_worker_memory()
+            _send_json_line(
+                sock,
+                send_lock,
+                {
+                    "done": call_seq,
+                    "state": state,
+                    "cancelled": unit_scope.cancelled,
+                    "kind": reply_kind,
+                },
+            )
+            if not stay_warm:
+                break
+    finally:
+        with contextlib.suppress(OSError):
+            sock.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(OSError):
+            sock.close()
+        reader.join(timeout=1.0)
 
 
 def main() -> None:
     """Run sequential packed units coordinated over a bidirectional JSON-lines socketpair."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("index", type=Path)
+    parser.add_argument("index", type=Path, nargs="?", default=None)
+    parser.add_argument("--pool", action="store_true")
     parser.add_argument("--control-fd", type=int, required=True)
     parser.add_argument("--observed-config", type=Path, default=None)
     args = parser.parse_args()
     allow_unpackaged = apply_observed_worker_config(args.observed_config)
+
+    if args.pool:
+        _run_pool_worker(args.control_fd, allow_unpackaged=allow_unpackaged)
+        return
+    if args.index is None:
+        parser.error("index is required unless --pool is set")
 
     entries = [
         _UnitEntry.model_validate(value)

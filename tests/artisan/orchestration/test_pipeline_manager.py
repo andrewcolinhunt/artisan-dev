@@ -311,3 +311,120 @@ def test_exit_after_finalize_with_exception_does_not_cancel_or_warn(
         raise RuntimeError(msg)
     assert not cancelled
     assert "cancellation requested" not in caplog.text
+
+
+def test_pipeline_manager_runner_session_lifecycle_and_keyboard_interrupt_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gc
+
+    from artisan.orchestration.runners.assignment import (
+        ManagedWorkerRunner,
+        RunnerSession,
+        active_runner_session,
+    )
+
+    events: list[str] = []
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.closed = False
+            self.idle_closed = 0
+            self.close_calls = 0
+
+        def ownership_state(self) -> OwnershipState:
+            return OwnershipState.CLOSED if self.closed else OwnershipState.PENDING
+
+        def close_idle(self) -> OwnershipState:
+            self.idle_closed += 1
+            events.append("close_idle")
+            return self.ownership_state()
+
+        def close(self) -> OwnershipState:
+            self.close_calls += 1
+            self.closed = True
+            events.append("close")
+            return OwnershipState.CLOSED
+
+    class _PooledNativeRunner(NativePipelineRunner):
+        def __init__(self) -> None:
+            super().__init__()
+            self.sessions: list[_FakeSession] = []
+            self.seen_sessions: list[RunnerSession | None] = []
+
+        def create_pipeline_session(self) -> RunnerSession:
+            session = _FakeSession()
+            self.sessions.append(session)
+            return session
+
+        def launch(self, assignments, *, software, dispatch):
+            self.seen_sessions.append(active_runner_session())
+            return super().launch(assignments, software=software, dispatch=dispatch)
+
+    assert isinstance(_PooledNativeRunner(), ManagedWorkerRunner)
+
+    # 1. Normal lifecycle + close_idle_workers() + KeyboardInterrupt during drain_request().
+    runner = _PooledNativeRunner()
+    pipeline = PipelineManager.create(
+        "session-lifecycle",
+        str(tmp_path / "store1"),
+        str(tmp_path / "staging1"),
+        working_root=str(tmp_path / "work1"),
+        default_step_runner=runner,
+    )
+    assert pipeline.runner is runner
+    pipeline.run(Transform, inputs={"structure": [structure(0)]})
+    assert len(runner.sessions) == 1
+    session = runner.sessions[0]
+    assert runner.seen_sessions == [session]
+    assert pipeline.ownership_state() == OwnershipState.PENDING
+    pipeline.close_idle_workers()
+    assert session.idle_closed == 1
+
+    # Simulate drain_request() raising KeyboardInterrupt during _close_workers().
+    class _InterruptSignals:
+        unknown = False
+
+        def check_pending(self, *, waiting: bool = False) -> None:
+            return None
+
+        def drain_request(self) -> None:
+            raise KeyboardInterrupt
+
+        def release(self) -> None:
+            return None
+
+    pipeline._signals = _InterruptSignals()  # type: ignore[assignment]
+    with pytest.raises(KeyboardInterrupt):
+        pipeline.close()
+    assert session.closed is True
+    assert session.close_calls == 1
+    assert pipeline.ownership_state() == OwnershipState.CLOSED
+    # Second close (with signals cleared) is idempotent and releases store cleanly.
+    pipeline._signals = None
+    pipeline.close()
+    assert session.close_calls == 2
+
+    # 2. weakref.finalize closes session if caller omits close()/finalize().
+    runner_gc = _PooledNativeRunner()
+    pm_gc = PipelineManager.create(
+        "session-gc",
+        str(tmp_path / "store2"),
+        str(tmp_path / "staging2"),
+        working_root=str(tmp_path / "work2"),
+        default_step_runner=runner_gc,
+    )
+    pm_gc.run(Transform, inputs={"structure": [structure(0)]})
+    gc_session = runner_gc.sessions[0]
+    assert not gc_session.closed
+    del pm_gc
+    gc.collect()
+    assert gc_session.closed is True
+
+    # 3. Non-ManagedWorkerRunner stays untouched (no sessions created).
+    plain_pipeline, plain_runner = _pipeline(tmp_path / "plain")
+    assert not isinstance(plain_runner, ManagedWorkerRunner)
+    with plain_pipeline:
+        plain_pipeline.run(Transform, inputs={"structure": [structure(0)]})
+        assert plain_pipeline._runner_sessions == {}
+    assert plain_pipeline.ownership_state() == OwnershipState.CLOSED
