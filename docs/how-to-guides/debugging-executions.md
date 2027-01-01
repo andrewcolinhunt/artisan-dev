@@ -102,8 +102,11 @@ outside that filtering guarantee.
 Install the selected operation and dependencies before replay. For an external
 provider, pass its configured runner instance as `step_runner`; recorded provider
 names cannot reconstruct credentials or deployment configuration. The CLI's
-`--local-runner` explicitly selects local execution. Prepare any required tool
-environments beforehand.
+`--local-runner` explicitly selects bare local execution. To prepare and target
+a worker Pixi environment directly from the CLI, pass `--worker-manifest
+<path/to/pixi.toml>` (with optional `--worker-env <name>` and repeatable
+`--extra-package <dir>`). Prepare any other required tool environments
+beforehand.
 
 Replay checks operation identity and selected software. An observed local worker
 also captures its inherited environment, which can differ in a fresh process.
@@ -216,9 +219,12 @@ Use `inspect_delivery_diagnostics()` when you need captured command output:
 ## Monitor in-step progress
 
 Inspect durable unit-level progress and live elapsed time while a step is
-running:
+running (human output prints a compact per-step table; add `--json` for full
+per-step diagnostics including `step_run_id`, `cache_reuse`, and
+`active_progress`):
 
 ```bash
+artisan status --delta-root runs/delta --run "$RUN_ID"
 artisan status --delta-root runs/delta --run "$RUN_ID" --json
 ```
 
@@ -275,7 +281,16 @@ execution, never affect cache keys or artifact digests, and are excluded from
 
 ## Inspect commands from an execution
 
-After an execution commits, read the commands it attempted:
+From the command line, inspect execution metadata, recorded commands, captured
+`tool_output` (tail-bounded in human output, untruncated under `--json`), and
+in-process callbacks in one step:
+
+```bash
+artisan execution inspect EXECUTION_RUN_ID --delta-root runs/delta
+artisan execution inspect EXECUTION_RUN_ID --delta-root runs/delta --json
+```
+
+In Python, after an execution commits, read the commands it attempted:
 
 ```python
 from artisan.visualization import inspect_commands

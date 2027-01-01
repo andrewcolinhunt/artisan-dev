@@ -9,7 +9,7 @@ signature and docstring for arguments, defaults, return values, and exceptions.
 | --- | --- | --- |
 | Run a pipeline, inspect status, or list runs | `artisan.orchestration` | `PipelineManager`, `PipelineConfig`, `StepFuture`, `StepResult`, `StepStatus`, `StepDisposition`, `CancellationStatus`, `list_runs`, `run_status`, `RunStatus`, `RunStepStatus`, `ActiveUnitProgress` |
 | Abandon an interrupted step or resolve unknown ownership | `artisan.orchestration`, `artisan.storage.io.repair` | `abandon_unfinished_step`, `AbandonStepResult`, `repair_store`, `RepairReport` |
-| Reuse a saved step in the same store | `artisan.orchestration` | `PipelineManager.get_step`, `OutputReference`, `StepResult.output`, `StepFuture.output` |
+| Reuse a saved step or fetch its committed artifact IDs | `artisan.orchestration` | `PipelineManager.get_step`, `PipelineManager.artifact_ids`, `OutputReference`, `StepResult.output`, `StepFuture.output` |
 | Cancel a pipeline or a dispatched unit | `artisan.orchestration` | `StepFuture.dispatched_attempts`, `PipelineManager.cancel_unit`, `PipelineManager.cancel` |
 | Replay a single failed or completed execution | `artisan.orchestration` | `replay_execution`, `ReplayResult` |
 | Declare artifact parents and results | `artisan.schemas` | `ArtifactResult`, `ArtifactResult.add_artifact`, `ArtifactStreamResult`, `PassthroughResult`, `LineageMapping`, `OutputSpec` |

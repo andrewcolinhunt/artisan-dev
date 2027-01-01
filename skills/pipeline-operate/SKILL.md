@@ -43,12 +43,13 @@ store contains custom domain artifact types):
 | Need | Command |
 | --- | --- |
 | List runs (newest first) | `artisan runs --delta-root <root> [--json]` |
-| Run & step status / reuse counts | `artisan status --delta-root <root> [--run <run_id>] [--json]` |
+| Run & step status (compact table, or full JSON) | `artisan status --delta-root <root> [--run <run_id>] [--json]` |
 | Failure report (full text with `--json`) | `artisan failures --delta-root <root> [--run <run_id>] [--json]` |
+| Inspect one execution (commands, tool output, callbacks) | `artisan execution inspect <exec_id> --delta-root <root> [--json]` |
 | Explain why a step missed cache | `artisan reuse <run_id> --delta-root <root> [--step <name_or_num>] [--json]` |
-| Walk provenance edges | `artisan provenance <artifact_id> --delta-root <root> [--direction backward\|forward] [--depth 3] [--json]` |
+| Walk provenance edges (includes types & original names) | `artisan provenance <artifact_id> --delta-root <root> [--direction backward\|forward] [--depth 3] [--json]` |
 | Discover / inspect operations | `artisan op list [--kind ...] [--query ...] [--json]` / `artisan op describe <name> [--params '{...}'] [--json]` |
-| Replay one execution locally | `artisan execution replay <exec_id> --delta-root <root> --debug-root <dir> [--operation MODULE:CLASS] [--allow-code-change] [--json]` |
+| Replay one execution locally | `artisan execution replay <exec_id> --delta-root <root> --debug-root <dir> [--operation MODULE:CLASS] [--worker-manifest <pixi.toml> [--worker-env <name>] [--extra-package <dir>]] [--allow-code-change] [--json]` |
 | Modal remote call control | `artisan modal status --delta-root <root> [--run <run_id>]` / `artisan modal cancel --delta-root <root> --run <run_id>` |
 | Store recovery / repair / GC | `artisan store repair --delta-root <root> --staging-root <dir> [--apply]` / `artisan store abandon-step --delta-root <root> --staging-root <dir> --step-run-id <id> --confirm-terminated --reason <text>` / `artisan store gc --delta-root <root> [--dry-run] [--vacuum] [--json]` |
 
@@ -62,15 +63,16 @@ store contains custom domain artifact types):
 from artisan.orchestration import list_runs, run_status
 from artisan.visualization import inspect_pipeline, read_history
 
-# pipeline_run_id, run_name, step_count, last_status, started_at, ended_at
+# pipeline_run_id, run_name, step_count, status, has_failures, started_at, ended_at
 runs = list_runs(delta_root)
 
-# RunStatus: .last_status, .steps (list of RunStepStatus with
-# .name, .step_number, .status, .skip_reason, .step_run_id, .reused_units, .cache_reuse)
+# RunStatus: .run_name, .status, .has_failures, .steps (list of RunStepStatus with
+# .step_name, .step_number, .status, .skip_reason, .step_run_id, .reused_units, .cache_reuse)
 status = run_status(delta_root, run_id)
 overview = inspect_pipeline(delta_root, pipeline_run_id=run_id)
 
 # Compare recorded step settings between two runs
+# (also includes reused_from and reused_from_step_number for cross-run and same-run cache hits)
 hist = (
     read_history(delta_root, pipeline_run_id=run_id)
     .select(
@@ -87,7 +89,12 @@ hist = (
 ```
 
 Compare `operation`, `params`, `called_params`, and `other_settings` together
-before declaring two steps' recorded settings identical.
+before declaring two steps' recorded settings identical. When a `step_name`
+repeats in a resumed run, `inspect_membership`, `inspect_metrics`,
+`read_history`, `inspect_csv`, and `inspect_arrays` default to the highest
+`step_number` across all current steps (including failed retries, without
+falling back to an earlier step); pass `all_steps=True` to include every
+matching step position.
 
 ### 2. Explain Cache Hits and Misses
 
@@ -141,10 +148,14 @@ worker_log = inspect_worker_log(delta_root, exec_id)
 ```
 
 Rows with `scope="unit"` or `scope="step"` have `execution_run_id=None` and no
-log file; report their `units` and `error` directly. Use
-`inspect_delivery_diagnostics()` when you need captured command `stdout`/`stderr`
-(`diag.invocations[i].tool_output`); `inspect_commands()` omits `tool_output`,
-and `inspect_worker_log()` returns `None` for normal local runs.
+log file; report their `units` and `error` directly. From the CLI,
+`artisan execution inspect <exec_id> --delta-root <root> [--json]` renders
+metadata, per-invocation commands, captured `tool_output` (tail-bounded in
+human output, full under `--json`), and callbacks in one command. In Python,
+use `inspect_delivery_diagnostics()` when you need captured command
+`stdout`/`stderr` (`diag.invocations[i].tool_output`); `inspect_commands()`
+omits `tool_output`, and `inspect_worker_log()` returns `None` for normal local
+runs.
 
 ### 4. Accepted Cohort Filtering and Exact Unrounded Metrics
 
@@ -195,10 +206,12 @@ passing = obs.filter(
 pass_rate = passing.height / obs.height
 ```
 
-`read_metric_observations` expects numeric (`Float64`/`Int64`) values for
-`metric_paths` (string or non-numeric leaves are marked `unassessed` and become
-`null` in the DataFrame); use `metadata_keys` or `inspect_metrics()` when you
-need string fields.
+`read_metric_observations` requires numeric (`Float64`/`Int64`) values for
+`metric_paths` and fails fast with `OutcomeSelectionError` (listing observed
+types) when a requested path has zero valid numeric observations and only
+non-numeric/non-scalar values (strings, booleans, lists, or objects). Use
+`metadata_keys` or `inspect_metrics()` when you need string or structured
+fields.
 
 ### 5. Paired Run Comparison in Polars
 
@@ -290,7 +303,10 @@ Note two provenance subtleties:
   `IngestCSV` or another `IngestFiles` subclass) have no step output row, so
   targeting a step on `AncestorSpec` returns `null`; omit step selectors
   (`AncestorSpec(artifact_type="file_ref")`) or use
-  `store.provenance.get_direct_ancestors` / `artisan provenance`. When inspecting
+  `store.provenance.get_direct_ancestors` / `get_direct_descendants` (singular;
+  `get_direct_descendants_map` for batch mappings) / `artisan provenance`
+  (which includes `artifact_type` and `original_name` on the root and each
+  edge endpoint). When inspecting
   a `FileRefArtifact`, `fref.path` holds the managed `.bin` carrier path while
   the original filename is `f"{fref.original_name}{fref.extension or ''}"`.
 
@@ -377,7 +393,7 @@ res = replay_execution(
 # res.step_result.status, res.step_result.error, res.diagnostic_status
 ```
 
-CLI equivalent:
+CLI equivalent (add `--worker-manifest <pixi.toml> [--worker-env <name>] [--extra-package <dir>]` when replaying against a prepared worker Pixi environment):
 
 ```bash
 artisan execution replay <exec_id> --delta-root <root> --debug-root <dir> --allow-code-change --json

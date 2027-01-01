@@ -334,7 +334,8 @@ Key guarantees and emitted columns of `project_lineage`:
   an `IngestCSV` step have no step output row, so targeting a step on
   `AncestorSpec` returns `null`; omit step selectors
   (`AncestorSpec(artifact_type="file_ref")`) or use
-  `store.provenance.get_direct_ancestors` / `artisan provenance`.
+  `store.provenance.get_direct_ancestors` / `get_direct_descendants` (singular;
+  `get_direct_descendants_map` for batch mappings) / `artisan provenance`.
 - **Fail-fast cardinality:** Projections default to `multi="error"` and raise
   `LineageAmbiguityError` naming the alias, offending anchors, and conflicting
   `(step_number, step_name, role)` matches whenever an anchor resolves to more
@@ -377,8 +378,12 @@ all three, with `operation`, before calling two results' settings equal. These
 columns do not cover installed software: two runs that differ only in their
 environment look equal here. A
 nested `params` filter value must be complete, as recorded. `produced` is false
-when the step passed an input through, and `reused_from` names the run that
-first executed a reused result.
+when the step passed an input through, and `reused_from` (together with
+`reused_from_step_number`) identifies the run and step that first executed a
+reused result — including same-run cache hits. When a `step_name` repeats in a
+resumed run, `read_history`, `inspect_membership`, `inspect_metrics`,
+`inspect_csv`, and `inspect_arrays` default to the highest `step_number`; pass
+`all_steps=True` to include earlier matching steps.
 
 To set the settings of every ancestor beside a result, join lineage IDs to the
 rows that produced them:
@@ -408,11 +413,15 @@ artifact ID and set the maximum number of hops.
 from artisan.provenance import provenance_edges
 
 neighborhood = provenance_edges(delta_root, artifact_id, depth=2)
+print(neighborhood.artifact_type, neighborhood.original_name)
 print(neighborhood.edges)
 print(neighborhood.truncated)
 ```
 
-Use `direction="forward"` for descendants. `truncated=True` means the walk
+Each edge entry includes `source_artifact_type`, `source_original_name`,
+`target_artifact_type`, and `target_original_name` alongside the artifact IDs
+(unregistered custom artifact types still report `artifact_type` and set
+`original_name` to `None`). Use `direction="forward"` for descendants. `truncated=True` means the walk
 stopped at the depth limit with unvisited neighbors. The reader loads the full
 directional adjacency before walking, so reducing depth limits the walk and
 returned neighborhood.

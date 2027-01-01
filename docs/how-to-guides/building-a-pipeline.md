@@ -184,8 +184,8 @@ Call `finalize()` when you have finished submitting steps, including when every
 step used `run()`. It releases the pipeline's executor and runner resources, and
 lets [another process write to the store](configuring-execution.md#a-store-that-another-process-is-writing).
 `overall_success` is true when the run has at least one step and every current
-step succeeded or was skipped. When skipped work matters, check `status` and
-`skip_reason` in each entry of `summary["steps"]`.
+step succeeded or was skipped. When skipped work matters, check `step_name`,
+`status`, and `skip_reason` in each entry of `summary["steps"]`.
 
 ---
 
@@ -195,8 +195,10 @@ step succeeded or was skipped. When skipped work matters, check `status` and
 
 `run()` waits and returns a `StepResult`. `submit()` freezes the call, records a
 pending step, and returns a `StepFuture`. Both wire downstream with `.output("role")`.
-Use `submit()` to keep the caller available, then call `.result()` for the result
-or `finalize()` to wait for all work and clean up. Operations and composites use
+Use `submit()` to keep the caller available, then call `.done()` to check
+completion, `.result()` for the result, `pipeline.artifact_ids(...)` to fetch
+accepted artifact IDs without hydrating payloads, or `finalize()` to wait for
+all work and clean up. Operations and composites use
 these same methods. A curator with output roles discovered during execution
 requires `future.result().output(role)` for those roles.
 

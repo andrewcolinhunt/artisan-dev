@@ -38,20 +38,24 @@ with PipelineManager.create(
     )
 ```
 
-- **Exact output references:** Wire steps with `StepResult.output(role)` or
-  `StepFuture.output(role)`. `pipeline.output(name, role)` selects the highest
-  matching `step_number` (including after append-only `resume()` retries at
-  `max(step_number) + 1`; pass `step_number=` to pin a position). Read the run
-  ID from `pipeline.config.pipeline_run_id` and skip reasons from
-  `StepResult.metadata["skip_reason"]` or `finalize()["steps"][i]["skip_reason"]`.
+- **Exact output references and artifact IDs:** Wire steps with
+  `StepResult.output(role)` or `StepFuture.output(role)`. Call
+  `pipeline.artifact_ids(step_or_ref, role=None, *, step_number=None)` to read
+  committed artifact IDs without hydrating payloads. `pipeline.output(name, role)`
+  selects the highest matching `step_number` (including after append-only
+  `resume()` retries at `max(step_number) + 1`; pass `step_number=` to pin a
+  position). Read the run ID from `pipeline.config.pipeline_run_id` and step
+  summaries from `finalize()["steps"]` (`"step_name"`, `"status"`,
+  `"skip_reason"`).
 - **Cross-run reuse in the same store:** Use
   `pipeline.get_step(step_number, pipeline_run_id=...).output(role)`. Lookup is
   read-only and does not resume the source run. Wait on any pending future owned
   by another manager before submitting consumers.
 - **Ingestion:** Bring external files into the store with a concrete curator
   such as `IngestCSV` (`artisan.operations.curator`); `IngestFiles` is an
-  abstract base class for custom ingesters and is not directly runnable. Pass a
-  raw path list directly as shorthand (`pipeline.run(IngestCSV, inputs=[str(p) for p in paths])`).
+  abstract base class for custom ingesters and is not directly runnable. Pass
+  raw paths either as a list (`inputs=[str(p) for p in paths]`) or as a role
+  dict (`inputs={"file": [Path(p) for p in paths]}`).
   Cross-store `IngestPipelineStep` requires local source roots and local storage
   (`require_local_storage()` rejects remote store URIs); its dynamic output
   roles are named after singular `artifact_type` (for example, `"csv"` or

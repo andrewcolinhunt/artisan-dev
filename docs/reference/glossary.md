@@ -523,7 +523,8 @@ A completion handle returned by `pipeline.submit()` after capturing parameters
 and input references. Pending dependencies from the same manager are waited on
 during execution. References from other runs in the same store must already be
 terminal with resolved worker ownership. Provides `output()` to create a
-downstream reference without waiting, `result()` for blocking retrieval, and a
+downstream reference without waiting, `done()` to check whether the step has
+reached a terminal state, `result()` for blocking retrieval, and a
 `status` property containing the latest durably persisted
 [StepStatus](#glossary-step-status).
 

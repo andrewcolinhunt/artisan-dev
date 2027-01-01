@@ -14,7 +14,9 @@ from fsspec.implementations.local import LocalFileSystem
 from polars.datatypes import DataType, DataTypeClass
 
 from artisan.errors import (
+    ArtisanError,
     ArtisanErrorEnvelope,
+    ErrorCode,
     OutcomeSelectionError,
     StoreIntegrityError,
 )
@@ -44,8 +46,10 @@ from artisan.utils.log_paths import failure_log_relative_path
 from artisan.utils.path import uri_join, uri_parent
 from artisan.visualization._models import (
     ExecutionCommands,
+    ExecutionInspection,
     FailureRow,
     InvocationCommands,
+    InvocationInspection,
     _command_coverage,
 )
 from artisan.visualization._read import select_step_attempt
@@ -316,6 +320,87 @@ def retained_delivery_diagnostics(
         msg = f"Completed execution {execution_run_id!r} not found"
         raise FileNotFoundError(msg)
     return _scientific_diagnostics(committer, source)
+
+
+def retained_execution_inspection(
+    committer: RetainedCommitter, execution_run_id: str
+) -> ExecutionInspection:
+    """Inspect metadata, invocations, commands, tool output, and callbacks for one execution."""
+    if not execution_run_id.strip():
+        raise ArtisanError(
+            ErrorCode.OUTCOME_SELECTION_INVALID,
+            "Provide a nonempty execution_run_id",
+            error_type="validation",
+            field="execution_run_id",
+        )
+    source = read_execution_source(committer, execution_run_id)
+    if source is None:
+        raise ArtisanError(
+            ErrorCode.OUTCOME_SELECTION_INVALID,
+            f"Execution {execution_run_id!r} not found in committed store outputs",
+            error_type="validation",
+            field="execution_run_id",
+            hint=(
+                "Use `artisan failures` or Python `inspect_executions()` to find "
+                "valid execution_run_id values."
+            ),
+        )
+    diag = _scientific_diagnostics(committer, source)
+    diagnostics_status: Literal["complete", "partial", "unavailable"] = (
+        "unavailable"
+        if diag is None
+        else "partial"
+        if diag.omitted_invocations
+        else "complete"
+    )
+    invocations = (
+        [
+            InvocationInspection(
+                invocation_id=item.invocation_id,
+                call_path=item.call_path,
+                operation_name=item.operation_name,
+                operation_version=item.operation_version,
+                succeeded=item.succeeded,
+                duration_seconds=item.duration_seconds,
+                phase=item.phase,
+                error=item.error,
+                commands=item.command_recording,
+                tool_output=item.tool_output,
+            )
+            for item in diag.invocations
+        ]
+        if diag is not None
+        else []
+    )
+    return ExecutionInspection(
+        execution_run_id=source.unit_id,
+        pipeline_run_id=source.pipeline_run_id,
+        step_number=source.step_number,
+        step_name=source.step_state.step_name,
+        step_run_id=source.step_run_id,
+        unit_index=source.unit_index,
+        operation_name=source.recipe.definition.name,
+        operation_class=source.step_state.operation_class,
+        status="failed" if source.is_failed else "succeeded",
+        compute_backend=source.step_state.compute_backend,
+        duration_seconds=(
+            diag.duration_seconds if diag is not None else source.duration_seconds
+        ),
+        error=(
+            source.error
+            if source.error is not None
+            else (diag.error if diag is not None else None)
+        ),
+        diagnostics_status=diagnostics_status,
+        outcome=diag.outcome if diag is not None else None,
+        cleanup=diag.cleanup if diag is not None else None,
+        timestamp_start=diag.timestamp_start if diag is not None else None,
+        gpu_host=diag.gpu_host if diag is not None else None,
+        execution_resources=diag.execution_resources if diag is not None else None,
+        omitted_invocations=diag.omitted_invocations if diag is not None else None,
+        invocations=invocations,
+        callbacks=list(diag.callbacks) if diag is not None else [],
+    )
 
 
 def _failure_rows(

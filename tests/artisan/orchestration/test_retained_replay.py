@@ -377,6 +377,130 @@ def test_root_and_nested_definitions_fall_back_to_dynamic_import_and_reject_unre
             runtime_replacements={},
         )
     assert caught.value.code == "replay_dependency_unavailable"
+    assert caught.value.envelope.hint is not None
+    assert TwoIncrements.__module__.split(".")[0] in caught.value.envelope.hint
+    assert "--worker-manifest" in caught.value.envelope.hint
+    assert "--allow-code-change" in caught.value.envelope.hint
+
+    # Safe diagnostic metadata enriches the hint while corrupt diagnostics never mask the error
+    from datetime import UTC, datetime
+
+    from artisan.execution.recording.delivery_diagnostics import (
+        publish_delivery_diagnostics,
+    )
+    from artisan.schemas.execution.command_record import (
+        CommandEnvironment,
+        CommandRecord,
+        CommandRecording,
+    )
+    from artisan.schemas.execution.delivery_diagnostics import (
+        DeliveryDiagnostics,
+        ExecutionResourcesObservation,
+        InvocationDiagnostic,
+    )
+
+    diag = DeliveryDiagnostics(
+        delivery=receipt.delivery,
+        timestamp_start=datetime(2027, 1, 1, tzinfo=UTC),
+        outcome="success",
+        cleanup="closed",
+        duration_seconds=0.5,
+        invocations=(
+            InvocationDiagnostic(
+                invocation_id="inv-hint",
+                call_path=(),
+                operation_name=TwoIncrements.name,
+                operation_version=TwoIncrements.version,
+                succeeded=True,
+                cleanup="closed",
+                duration_seconds=0.5,
+                timings={},
+                command_recording=CommandRecording(
+                    status="complete",
+                    commands=[
+                        CommandRecord(
+                            invocation=0,
+                            sequence=0,
+                            location="local",
+                            requested_argv=["tool"],
+                            argv=["/usr/bin/tool"],
+                            cwd="/work",
+                            tool=None,
+                            environment=CommandEnvironment(
+                                type="pixi",
+                                identity={
+                                    "pixi_environment": "gpu-env",
+                                    "manifest_path": "/repo/pixi.toml",
+                                },
+                                variable_names=["SECRET_TOKEN"],
+                            ),
+                            outcome="succeeded",
+                            returncode=0,
+                            redacted_fields=[],
+                            required_environment=[],
+                            launch_seconds=0.01,
+                        )
+                    ],
+                    missing_invocations=[],
+                    omitted_commands=0,
+                    omitted_missing_invocations=0,
+                    unavailable_reason=None,
+                ),
+                tool_output=None,
+                phase=None,
+                error=None,
+            ),
+        ),
+        omitted_invocations=0,
+        phase=None,
+        call_path=(),
+        error=None,
+        execution_resources=ExecutionResourcesObservation(
+            provider="modal",
+            milli_cpu=1000,
+            memory_mb=2048,
+            gpu_count=1,
+            gpu_type="A10G",
+            timeout_seconds=300,
+            image_id="im-xyz789",
+        ),
+    )
+    publish_delivery_diagnostics(
+        diag,
+        delta_root=reader.committer.delta_root,
+        fs=reader.committer.fs,
+    )
+    with pytest.raises(ArtisanError, match="could not be resolved") as enriched:
+        prepare_retained_replay(
+            reader.committer,
+            receipt.delivery.delivery_id,
+            registered_definitions={},
+            runtime_replacements={},
+        )
+    hint = enriched.value.envelope.hint or ""
+    assert "pixi_environment=gpu-env" in hint
+    assert "manifest_path=/repo/pixi.toml" in hint
+    assert "gpu_type=A10G" in hint
+    assert "image_id=im-xyz789" in hint
+    assert "SECRET_TOKEN" not in hint
+
+    # Corrupt diagnostics reader must never mask the import error
+    import artisan.orchestration.retained_replay as rr_mod
+
+    monkeypatch.setattr(
+        rr_mod,
+        "read_unit_diagnostics",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("corrupt diag")),
+    )
+    with pytest.raises(ArtisanError, match="could not be resolved") as tolerant:
+        prepare_retained_replay(
+            reader.committer,
+            receipt.delivery.delivery_id,
+            registered_definitions={},
+            runtime_replacements={},
+        )
+    assert tolerant.value.code == "replay_dependency_unavailable"
+    assert tolerant.value.envelope.hint is not None
 
 
 def test_caller_override_takes_precedence_over_active_registry(
@@ -423,8 +547,10 @@ def test_changed_software_requires_explicit_diagnostic_selection(
     strict = prepare_retained_replay(
         reader.committer, receipt.delivery.delivery_id, **options
     )
-    with pytest.raises(ArtisanError, match="changed"):
+    with pytest.raises(ArtisanError, match="changed") as code_changed:
         strict.validate_selection(reader.committer, "c" * 64)
+    assert code_changed.value.envelope.hint is not None
+    assert "--allow-code-change" in code_changed.value.envelope.hint
     changed = prepare_retained_replay(
         reader.committer,
         receipt.delivery.delivery_id,

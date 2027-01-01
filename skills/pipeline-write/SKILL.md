@@ -10,8 +10,10 @@ possible. Inspect available definitions, input/output roles, parameter
 contracts, and compiled composite wiring through the catalog
 (`artisan op list [--kind {creator,curator,composite}] --load-module <app>`,
 `artisan op describe <name> [--params JSON] --load-module <app>`, or
-`artisan.registry.describe(...)`); otherwise use installed definitions and
-examples. Do not infer role names from class names.
+`artisan.registry.list_operations(load_modules=[...])` /
+`artisan.registry.describe(..., load_modules=[...])`, which also lazily expand
+already-bootstrapped application catalogs); otherwise use installed definitions
+and examples. Do not infer role names from class names.
 
 Use [execution and policies](references/execution-and-policies.md) for wiring
 examples, execution policies, batching, caching, and software preparation, and
@@ -113,28 +115,36 @@ inputs require an explicit import. A pending source owned by another manager is
 not automatically waited on: wait on its future before submitting the consumer.
 
 `run` waits for a `StepResult`. `submit` freezes the request and returns a
-`StepFuture`; `.result()` obtains its result while its output references can already
-be wired downstream. Check terminal status and accepted outputs rather than
-assuming a returned future or process exit means success.
+`StepFuture`; call `.done()` to check completion, `.result()` to wait for its
+result, and `.output(role)` to wire downstream references immediately. To read
+committed artifact IDs without hydrating payloads, call
+`pipeline.artifact_ids(step_or_ref, role=None, *, step_number=None)` (accepts
+`OutputReference`, `StepResult`, `StepFuture`, `step_name`, or `step_number`,
+and works after `finalize()`/`close()`). Check terminal status and accepted
+outputs rather than assuming a returned future or process exit means success.
 For curator roles discovered during execution, use `future.result().output(role)`;
 the future itself exposes only the roles declared at submission.
 
 Raw file paths enter through ingestion (use concrete ingesters like `IngestCSV`;
-`IngestFiles` is an abstract base class). Registration captures full managed bytes
-before curator admission. Creators consume artifact inputs or upstream references,
-not unregistered paths. Cross-store `IngestPipelineStep` requires local source
-roots and local storage (`require_local_storage()` rejects remote store URIs);
-its dynamic output roles are named after singular `artifact_type` (e.g., `"csv"`,
-`"metric"`). Supply explicit local source roots and do not alter identifiers
-behind semantic references. `Filter` also supports 0-hop self-filtering when
-`MetricArtifact`s are passed directly as `passthrough`.
+`IngestFiles` is an abstract base class). Pass either a path list
+(`inputs=[paths]`) or a role dict (`inputs={"file": [paths]}` using `str` or
+`os.PathLike[str]`) to any non-dynamic single-`FILE_REF` curator. Registration
+captures full managed bytes before curator admission. Creators consume artifact
+inputs or upstream references, not unregistered paths. Cross-store
+`IngestPipelineStep` requires local source roots and local storage
+(`require_local_storage()` rejects remote store URIs); its dynamic output roles
+are named after singular `artifact_type` (e.g., `"csv"`, `"metric"`). Supply
+explicit local source roots and do not alter identifiers behind semantic
+references. `Filter` also supports 0-hop self-filtering when `MetricArtifact`s
+are passed directly as `passthrough`.
 
 Omit an input role to use its declared fixed artifacts, if any. Supply an empty
 list to select no artifacts for that role. A step whose inputs are all empty, or
 that pairs an empty input with another, is skipped. Its `output(role)` still wires
 later steps and selects nothing; independent steps run. `finalize()` counts skips
-as success, so check `StepResult.skip_reason` or
-`summary["steps"][i]["skip_reason"]` when an empty result matters.
+as success, so check `StepResult.skip_reason` or each entry of
+`summary["steps"]` (`"step_name"`, `"status"`, `"skip_reason"`) when an empty
+result matters.
 Preserve ordered duplicates unless the selected curator deliberately deduplicates.
 
 ## Apply execution controls at the boundary

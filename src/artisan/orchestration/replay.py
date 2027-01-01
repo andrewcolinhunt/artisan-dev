@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import posixpath
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
@@ -192,6 +193,87 @@ def replay_execution(
             "The selected provider and software are resolved for this diagnostic run.",
         ],
     )
+
+
+def prepare_local_replay_runner(
+    execution_run_id: str,
+    *,
+    delta_root: str,
+    runner: LocalRunner,
+    operation: Definition | None = None,
+    definitions: Sequence[Definition] = (),
+    application_modules: Sequence[str] = (),
+    files_root: str | None = None,
+    storage: StorageConfig | None = None,
+) -> LocalRunner:
+    """Prepare ``runner`` for a recorded execution's definition with CPU resources.
+
+    Opens the store read-only to resolve the recorded plan, then calls
+    ``runner.prepare(...)`` with explicit ``RunnerResources(gpus=0)`` so
+    preparation matches CLI replay defaults.
+    """
+    from artisan.composites.base.called_operations import CalledOperation
+    from artisan.composites.base.snapshots import parameter_class
+    from artisan.orchestration.retained_replay import _registered_plan
+    from artisan.registry.discovery import bootstrap_applications
+    from artisan.utils.application_modules import validate_application_modules
+
+    registered = _registered_definitions(operation, definitions)
+    modules = validate_application_modules(application_modules)
+    bootstrap_applications(modules, purpose="replay")
+    storage = StorageConfig() if storage is None else storage
+    committer = open_configured_store(
+        delta_root,
+        files_root=files_root,
+        storage=storage,
+    )
+    if not execution_run_id or not execution_run_id.strip():
+        raise _error(
+            ErrorCode.REPLAY_EXECUTION_NOT_FOUND, "Unknown completed execution ID"
+        )
+    source = read_execution_source(committer, execution_run_id)
+    if source is None:
+        raise _error(
+            ErrorCode.REPLAY_EXECUTION_NOT_FOUND, "Unknown completed execution ID"
+        )
+    plan = _registered_plan(
+        source.recipe, registered, committer=committer, source=source
+    )
+    if operation is not None and plan.definition is not operation:
+        raise _error(
+            ErrorCode.REPLAY_DEPENDENCY_UNAVAILABLE,
+            "Supplied root operation differs from the captured root",
+        )
+    params_class = parameter_class(plan.definition)
+    params = (
+        params_class.model_validate_json(
+            plan.recipe.params_json, extra="forbid", by_name=True
+        )
+        if params_class is not None
+        else None
+    )
+    called_operations = {
+        item.contract.key: CalledOperation(
+            item.definition,
+            json.loads(item.contract.fixed_params_json) or None,
+        )
+        for item in plan.called_operations
+    } or None
+    try:
+        runner.prepare(
+            plan.definition,
+            params=params,
+            called_operations=called_operations,
+            runner_resources=RunnerResources.model_validate({"gpus": 0}),
+            application_modules=modules,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        raise ArtisanError(
+            ErrorCode.REPLAY_CONFIGURATION_INVALID,
+            str(exc),
+            error_type="config",
+        ) from exc
+    return runner
 
 
 def _open_manager(
