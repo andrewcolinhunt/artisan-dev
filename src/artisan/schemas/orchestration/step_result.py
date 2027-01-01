@@ -149,6 +149,12 @@ class StepResult(BaseModel):
         """True if at least one item failed during this step."""
         return self.failed_count > 0
 
+    @property
+    def skip_reason(self) -> str | None:
+        """Reason this step was skipped, if recorded in metadata."""
+        reason = self.metadata.get("skip_reason")
+        return reason if isinstance(reason, str) else None
+
     @model_validator(mode="after")
     def _validate_terminal_result(self) -> StepResult:
         """Enforce the terminal lifecycle and count invariants."""

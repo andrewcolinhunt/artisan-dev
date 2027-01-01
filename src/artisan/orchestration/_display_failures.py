@@ -30,6 +30,22 @@ _EXCEPTION = re.compile(
 )
 
 
+def truncate_display_text(text: str, limit: int) -> str:
+    """Truncate text cleanly at a word boundary with an ellipsis when over ``limit``."""
+    if len(text) <= limit:
+        return text
+    if limit <= 1:
+        return "…"[:limit]
+    cutoff = limit - 1
+    head = text[:cutoff]
+    if text[cutoff].isspace():
+        return head.rstrip() + "…"
+    split = head.rfind(" ")
+    if split > cutoff // 2:
+        return head[:split].rstrip() + "…"
+    return head.rstrip() + "…"
+
+
 @dataclass(frozen=True)
 class FailureCause:
     context: str
@@ -37,7 +53,7 @@ class FailureCause:
     example: str | None
 
     def label(self) -> str:
-        return f"{self.context}{self.message}"[:240]
+        return truncate_display_text(f"{self.context}{self.message}", 240)
 
 
 def failure_cause(error: str) -> FailureCause | None:
@@ -133,11 +149,18 @@ def group_failures(
         key = cause.context, cause.message
         counts[key] += 1
         if key not in samples or index < samples[key][0]:
-            samples[key] = index, (cause.example or f"unit {index}")[:120], delivery
+            samples[key] = (
+                index,
+                truncate_display_text(cause.example or f"unit {index}", 120),
+                delivery,
+            )
     if counts.total() + missing != failed_count:
         return FailureSummary(remainder="Failure breakdown unavailable"), None
     keys = nsmallest(3, counts, key=lambda key: (-counts[key], key))
-    rows = tuple((counts[key], "".join(key)[:240], samples[key][1]) for key in keys)
+    rows = tuple(
+        (counts[key], truncate_display_text("".join(key), 240), samples[key][1])
+        for key in keys
+    )
     other = len(counts) - len(keys)
     remainder = []
     if other:

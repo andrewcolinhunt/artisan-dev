@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import platform
+import subprocess
 import sys
 from email.parser import BytesParser
 from pathlib import Path
@@ -17,6 +18,7 @@ from fixtures.prepared_layout import write_prepared_environment
 from artisan.execution.environments import container_source, native
 from artisan.execution.environments.local_packages import (
     build_local_packages,
+    build_wheel,
     source_matches,
     source_tree_fingerprint,
     verify_current_source,
@@ -482,3 +484,89 @@ def test_subdir_local_package_readme_omitted_and_dependency_key_unchanged(
     assert built_v2.wheels == built_v1.wheels
     dep_sel_v2 = _select_dependency_inputs(inputs_v2, captured_v2.source)
     assert _dependency_key(captured_v2.source, dep_sel_v2, "linux-64") == dep_key_v1
+
+
+def test_build_wheel_stages_clean_source_without_mutating_or_leaking_stale_build(
+    tmp_path: Path,
+) -> None:
+    """build_wheel copies clean sources so setuptools never mutates or leaks stale build/."""
+    pkg = tmp_path / "ro_setuptools_pkg"
+    (pkg / "src/cleanpkg").mkdir(parents=True)
+    (pkg / "src/cleanpkg/__init__.py").write_text("VALUE = 1\n")
+    (pkg / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n'
+        '[project]\nname = "cleanpkg"\nversion = "0.1.0"\nrequires-python = ">=3.12"\n'
+        '[tool.setuptools.packages.find]\nwhere = ["src"]\n'
+    )
+    # Seed stale build/ and *.egg-info/ directories in the live source tree.
+    stale_file = pkg / "build/lib/cleanpkg/deleted_module.py"
+    stale_file.parent.mkdir(parents=True)
+    stale_file.write_text("STALE = True\n")
+    stale_egg = pkg / "src/cleanpkg.egg-info/PKG-INFO"
+    stale_egg.parent.mkdir(parents=True)
+    stale_egg.write_text("Name: cleanpkg\n")
+
+    wheel_1 = build_wheel(pkg, output_dir=tmp_path / "out-1")
+    with ZipFile(wheel_1) as archive:
+        names = set(archive.namelist())
+    assert "cleanpkg/__init__.py" in names
+    assert "cleanpkg/deleted_module.py" not in names
+
+    # Remove stale artifacts, make the source tree read-only, and verify build succeeds cleanly.
+    import shutil
+
+    shutil.rmtree(pkg / "build")
+    shutil.rmtree(pkg / "src/cleanpkg.egg-info")
+    ro_paths = [
+        pkg / "src/cleanpkg/__init__.py",
+        pkg / "pyproject.toml",
+        pkg / "src/cleanpkg",
+        pkg / "src",
+        pkg,
+    ]
+    try:
+        for path in ro_paths:
+            path.chmod(0o555 if path.is_dir() else 0o444)
+        wheel_2 = build_wheel(pkg, output_dir=tmp_path / "out-2")
+        assert wheel_2.is_file()
+        assert not (pkg / "build").exists()
+        assert not list(pkg.rglob("*.egg-info"))
+    finally:
+        for path in reversed(ro_paths):
+            path.chmod(0o755 if path.is_dir() else 0o644)
+
+
+@pytest.mark.parametrize(
+    ("stderr", "stdout", "expected"),
+    [
+        (
+            "setuptools error: bad metadata",
+            "ignored stdout",
+            "setuptools error: bad metadata",
+        ),
+        ("", "stdout fallback diagnostic", "stdout fallback diagnostic"),
+    ],
+)
+def test_build_wheel_surfaces_stderr_or_stdout_on_failure(
+    local_source: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stderr: str,
+    stdout: str,
+    expected: str,
+) -> None:
+    def _fail(*args: object, **kwargs: object) -> None:
+        raise subprocess.CalledProcessError(
+            returncode=1, cmd=["uv", "build"], output=stdout, stderr=stderr
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fail)
+    with pytest.raises(RuntimeError, match=expected) as raised:
+        build_wheel(local_source, output_dir=tmp_path / "out")
+    assert isinstance(raised.value.__cause__, subprocess.CalledProcessError)
+
+
+def test_build_wheel_allows_output_dir_inside_source_tree(local_source: Path) -> None:
+    wheel = build_wheel(local_source, output_dir=local_source / "wheels")
+    assert wheel.is_file()
+    assert wheel.parent == (local_source / "wheels").resolve()

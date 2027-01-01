@@ -30,8 +30,20 @@ def capture_local_context(
         for index in range(len(values))
         for kind in requested.get(role, ())
     }
-    if set(context.associations) != expected:
-        msg = "Associated input context must exactly match requested input positions and types"
+    actual = set(context.associations)
+    if actual != expected:
+        missing = sorted(expected - actual)
+        unexpected = sorted(actual - expected)
+        details: list[str] = []
+        if missing:
+            details.append(f"missing keys: {missing}")
+        if unexpected:
+            details.append(f"unexpected keys: {unexpected}")
+        msg = (
+            "Associated input context must exactly match requested input positions "
+            f"and types ({'; '.join(details)}). Pass "
+            "associations={(role, index, artifact_type): [artifacts...], ...}"
+        )
         raise ValueError(msg)
     inventory = {
         context.ref(role, index=index).address: artifact

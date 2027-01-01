@@ -8,6 +8,7 @@ at the same hop depth on different branches raise.
 
 from __future__ import annotations
 
+import json
 import logging
 
 import polars as pl
@@ -17,6 +18,30 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "match_by_ancestry",
 ]
+
+
+def _format_node_id(node_id: str) -> str:
+    """Format a plain artifact ID or JSON-serialized AcceptedOccurrence for logs."""
+    if node_id.startswith("{"):
+        try:
+            parsed = json.loads(node_id)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict):
+            artifact_id = parsed.get("artifact_id")
+            if isinstance(artifact_id, str) and artifact_id:
+                return f"{artifact_id[:8]}..." if len(artifact_id) > 8 else artifact_id
+            unit_id = parsed.get("unit_id")
+            if isinstance(unit_id, str) and unit_id:
+                short_unit = unit_id[:8]
+                address = parsed.get("address")
+                if isinstance(address, dict):
+                    role = address.get("role")
+                    index = address.get("index")
+                    if isinstance(role, str) and type(index) is int:
+                        return f"unit {short_unit} ({role}[{index}])"
+                return f"unit {short_unit}"
+    return f"{node_id[:8]}..." if len(node_id) > 8 else node_id
 
 
 def _walk_to_target(
@@ -50,8 +75,9 @@ def _walk_to_target(
         hits = frontier & target_ids
         if len(hits) > 1:
             msg = (
-                f"LINEAGE matching: candidate {candidate_id} has multiple "
-                f"targets at hop depth {depth}: {sorted(hits)}. The pipeline "
+                f"LINEAGE matching: candidate {_format_node_id(candidate_id)} has "
+                f"multiple targets at hop depth {depth}: "
+                f"{sorted(_format_node_id(hit) for hit in hits)}. The pipeline "
                 "graph is ambiguous at this candidate; either restructure "
                 "inputs or use a more specific GroupByStrategy."
             )
@@ -120,9 +146,9 @@ def match_by_ancestry(
             result = _walk_to_target(candidate_id, target_ids, edges)
             if result is None:
                 logger.warning(
-                    "LINEAGE matching: candidate %s... from role '%s' has "
+                    "LINEAGE matching: candidate %s from role '%s' has "
                     "no directed path to any target",
-                    candidate_id[:8],
+                    _format_node_id(candidate_id),
                     role,
                 )
                 continue

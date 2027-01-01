@@ -1146,3 +1146,158 @@ def test_delivery_diagnostics_serializes_none_execution_resources_and_round_trip
     restored_with = DeliveryDiagnostics.model_validate_json(encoded_with)
     assert restored_with.execution_resources == resources
     assert canonical_json_bytes(restored_with.model_dump(mode="json")) == encoded_with
+
+
+def test_execute_assignment_records_in_process_callbacks_in_delivery_diagnostics(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import dataclass
+    from enum import StrEnum
+
+    from fixtures.configured_operations import Scale
+    from fsspec.implementations.local import LocalFileSystem
+
+    from artisan.composites.base.called_operations import CalledOperation
+    from artisan.composites.base.compiler import compile_definition
+    from artisan.execution.call import run_operation
+    from artisan.execution.callback_router import CallbackRouter
+    from artisan.execution.compute.prepared import PreparedExecuteRouter
+    from artisan.execution.environments.observed_worker import observe_current_worker
+    from artisan.execution.lineage.graph import OccurrenceGraph
+    from artisan.schemas.artifact.metric import MetricArtifact
+    from artisan.schemas.execution.called_operations import InProcessCalledOperation
+    from artisan.schemas.execution.worker_transport import TRANSPORT_PACKAGES
+    from artisan.schemas.specs.input_models import ExecuteInput
+    from artisan.schemas.specs.output_spec import OutputSpec
+    from artisan.storage.io.retained_seal import stage_retained_result
+
+    class _CallingParent(OperationDefinition):
+        name = "calling_parent_for_callback_diagnostics"
+
+        class OutputRole(StrEnum):
+            metrics = "metrics"
+
+        inputs: ClassVar = {}
+        outputs: ClassVar = {
+            "metrics": OutputSpec(artifact_type="metric", derives_from={"inputs": []})
+        }
+
+        def execute_function(self, inputs: ExecuteInput) -> dict[str, int]:
+            del inputs
+            first = run_operation(Scale, selection_key="scale", params={"value": 3})
+            second = run_operation(Scale, selection_key="scale", params={"value": 5})
+            return {
+                "total": (
+                    first.artifacts["metrics"][0].values["value"]
+                    + second.artifacts["metrics"][0].values["value"]
+                )
+            }
+
+        def postprocess(self, inputs: PostprocessInput) -> ArtifactResult:
+            result = ArtifactResult()
+            result.add_artifact(
+                "metrics",
+                MetricArtifact.draft(
+                    {"value": inputs.memory_outputs["total"][0]}, "total.json"
+                ),
+                sources={},
+            )
+            return result
+
+    @dataclass(frozen=True)
+    class _CallbackSoftware(_DirectSoftware):
+        def create_adapter(
+            self,
+            assignment: Assignment,
+            *,
+            working_root: Path,
+            runtime_env: Mapping[str, str],
+            public_runtime_env: tuple[str, ...] = (),
+        ) -> ExecuteAdapter:
+            worker = observe_current_worker(TRANSPORT_PACKAGES)
+            router = CallbackRouter(
+                prepared={
+                    item.contract.key: InProcessCalledOperation(contract=item.contract)
+                    for item in assignment.plan.called_operations
+                },
+                in_process_targets={
+                    item.contract.key: item
+                    for item in assignment.plan.called_operations
+                },
+                worker_target=worker,
+                pixi=Path("/bin/true"),
+                system_env=Path("/usr/bin/env"),
+                runtime_env=runtime_env,
+                working_root=working_root,
+                step_number=assignment.step_number,
+            )
+
+            class _Adapter:
+                callback_router = router
+
+                def __call__(
+                    self, _operation: OperationDefinition, _path: tuple[str, ...]
+                ) -> PreparedExecuteRouter:
+                    return PreparedExecuteRouter(
+                        None,
+                        pixi=Path("/bin/true"),
+                        system_env=Path("/usr/bin/env"),
+                        runtime_env=runtime_env,
+                        callback_router=router,
+                    )
+
+            return _Adapter()
+
+    try:
+        plan = compile_definition(
+            _CallingParent,
+            called_operations={"scale": CalledOperation(Scale, {"factor": 2})},
+        )
+        identity = AssignmentIdentity(step_run_id="e" * 32, unit_index=0)
+        boundary = OccurrenceGraph(boundary_invocation=identity.assignment_id).project(
+            {}, {}
+        )
+        assignment = Assignment(
+            AssignmentAttempt(
+                assignment=identity,
+                attempt=0,
+                generation=0,
+                recipe_digest=plan.recipe.digest,
+                software_digest="c" * 64,
+                input_context_digest=boundary.input_context_digest,
+            ),
+            plan,
+            {},
+        )
+        captured: list[DeliveryDiagnostics] = []
+
+        def seal(success: SuccessfulDelivery, result: PlanExecution) -> StagedDelivery:
+            return stage_retained_result(
+                str(tmp_path / "staging"),
+                success,
+                result.projection,
+                result.retained_artifacts,
+                pipeline_run_id="synthetic-pipeline",
+                step_number=0,
+                fs=LocalFileSystem(),
+            )
+
+        execute_assignment(
+            assignment,
+            _CallbackSoftware(),
+            seal,
+            working_root=tmp_path / "work",
+            runtime_env={},
+            diagnostic_sink=captured.append,
+        )
+        assert len(captured) == 1
+        diag = captured[0]
+        assert diag.outcome == "success"
+        assert len(diag.invocations) == 1
+        assert len(diag.callbacks) == 2
+        assert [cb.selection_key for cb in diag.callbacks] == ["scale", "scale"]
+        assert [cb.operation_name for cb in diag.callbacks] == [Scale.name, Scale.name]
+        assert all(cb.succeeded for cb in diag.callbacks)
+        assert all("execute" in cb.timings for cb in diag.callbacks)
+    finally:
+        OperationDefinition._registry.pop(_CallingParent.name, None)

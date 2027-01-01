@@ -6,8 +6,10 @@ import hashlib
 import importlib.metadata
 import os
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import tomllib
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -178,6 +180,63 @@ def source_tree_fingerprint(
     ).hexdigest()
 
 
+def _stage_source_tree(
+    root: Path,
+    destination: Path,
+    *,
+    exclude_dirs: frozenset[Path] = frozenset(),
+) -> None:
+    """Copy non-ignored source files into a writable staging directory.
+
+    Uses the same exclusion rules as ``source_tree_fingerprint`` so transient
+    build/cache directories never leak into wheels and read-only source trees
+    remain untouched.
+    """
+    resolved_root = root.resolve()
+    destination.mkdir(parents=True, exist_ok=True)
+    stack: list[tuple[str, Path, str]] = [(str(root), destination, "")]
+    while stack:
+        current_src, current_dst, rel_dir = stack.pop()
+        with os.scandir(current_src) as scan:
+            children = sorted(scan, key=lambda item: item.name)
+        for item in children:
+            name = item.name
+            dst_path = current_dst / name
+            if item.is_symlink():
+                if not rel_dir and name in IGNORED_SOURCE_DIRS:
+                    continue
+                link_target = os.readlink(item.path)
+                if not os.path.isabs(link_target):
+                    resolved_target = (Path(item.path).parent / link_target).resolve()
+                    if (
+                        not resolved_target.is_relative_to(resolved_root)
+                        and resolved_target.exists()
+                    ):
+                        link_target = str(resolved_target)
+                os.symlink(link_target, dst_path)
+                continue
+            if item.is_dir(follow_symlinks=False):
+                if name in IGNORED_SOURCE_DIRS or name.endswith(
+                    (".egg-info", ".dist-info")
+                ):
+                    continue
+                if exclude_dirs and Path(item.path).resolve() in exclude_dirs:
+                    continue
+                dst_path.mkdir(exist_ok=True)
+                rel_path = f"{rel_dir}/{name}" if rel_dir else name
+                stack.append((item.path, dst_path, rel_path))
+                continue
+            if not item.is_file(follow_symlinks=False):
+                continue
+            if name.endswith((".pyc", ".pyo")):
+                continue
+            if not rel_dir and name in _IGNORED_ROOT_FILES:
+                continue
+            shutil.copyfile(item.path, dst_path)
+            mode = stat.S_IMODE(item.stat(follow_symlinks=False).st_mode)
+            os.chmod(dst_path, mode | 0o200)
+
+
 def build_wheel(
     root: Path,
     *,
@@ -185,6 +244,10 @@ def build_wheel(
     preparation_lock: int | None = None,
 ) -> Path:
     """Build one PEP 517 wheel from ``root`` using ``uv build --wheel``."""
+    if not root.is_dir():
+        msg = f"Local package directory does not exist: {root}"
+        raise ValueError(msg)
+    output_dir.mkdir(parents=True, exist_ok=True)
     uv = uv_executable()
     requires = _build_system_requires(root)
     offline = _is_offline()
@@ -192,43 +255,60 @@ def build_wheel(
     pass_fds = (preparation_lock,) if preparation_lock is not None else ()
     env = _uv_build_env(uv)
 
-    def _run(*, no_build_isolation: bool) -> None:
-        command = [
-            str(uv),
-            "build",
-            "--wheel",
-            "--out-dir",
-            str(output_dir),
-            "--no-create-gitignore",
-            "--no-config",
-            "--no-python-downloads",
-            "--python",
-            sys.executable,
-        ]
-        if no_build_isolation:
-            command.append("--no-build-isolation")
-        if offline:
-            command.append("--offline")
-        command.append(str(root))
-        subprocess.run(
-            command,
-            env=env,
-            check=True,
-            text=True,
-            capture_output=True,
-            timeout=300,
-            pass_fds=pass_fds,
+    with tempfile.TemporaryDirectory(prefix="_src-", dir=output_dir) as stage_parent:
+        staged_root = Path(stage_parent) / (root.name or "package")
+        _stage_source_tree(
+            root,
+            staged_root,
+            exclude_dirs=frozenset(
+                {output_dir.resolve(), Path(stage_parent).resolve()}
+            ),
         )
 
-    if use_no_isolation:
+        def _run(*, no_build_isolation: bool) -> None:
+            command = [
+                str(uv),
+                "build",
+                "--wheel",
+                "--out-dir",
+                str(output_dir),
+                "--no-create-gitignore",
+                "--no-config",
+                "--no-python-downloads",
+                "--python",
+                sys.executable,
+            ]
+            if no_build_isolation:
+                command.append("--no-build-isolation")
+            if offline:
+                command.append("--offline")
+            command.append(str(staged_root))
+            subprocess.run(
+                command,
+                env=env,
+                check=True,
+                text=True,
+                capture_output=True,
+                timeout=300,
+                pass_fds=pass_fds,
+            )
+
         try:
-            _run(no_build_isolation=True)
-        except subprocess.CalledProcessError:
-            for stale in output_dir.glob("*.whl"):
-                stale.unlink()
-            _run(no_build_isolation=False)
-    else:
-        _run(no_build_isolation=False)
+            if use_no_isolation:
+                try:
+                    _run(no_build_isolation=True)
+                except subprocess.CalledProcessError:
+                    for stale in output_dir.glob("*.whl"):
+                        stale.unlink()
+                    _run(no_build_isolation=False)
+            else:
+                _run(no_build_isolation=False)
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or "").strip() or (exc.stdout or "").strip()
+            msg = f"Failed to build wheel for {root} (exit code {exc.returncode})"
+            if detail:
+                msg = f"{msg}:\n{detail}"
+            raise RuntimeError(msg) from exc
 
     built = sorted(output_dir.glob("*.whl"))
     if len(built) != 1:

@@ -13,7 +13,7 @@ class Environment(BaseModel):
     """Declare software without reading files or provisioning an environment.
 
     The manifest and its sibling lock are authoritative. Activation scripts,
-    local package inputs, optional pure-Python overlay packages, and extra
+    local package inputs, optional overlay packages, and extra
     files declared in the manifest are captured during explicit preparation. A
     package resource must expose its parent.
     """
@@ -79,7 +79,8 @@ class Environment(BaseModel):
             name: Pixi environment name inside the manifest. Defaults to
                 ``"default"``.
             extra_packages: Optional sequence of explicit absolute directories
-                containing pure-Python static Hatch packages layered onto the
+                containing standard PEP 517 Python packages (for example,
+                hatchling, setuptools, flit_core, or uv_build) layered onto the
                 locked base environment without duplicating ``pixi.lock``.
         """
         if isinstance(extra_packages, (str, bytes, Path)) or not isinstance(

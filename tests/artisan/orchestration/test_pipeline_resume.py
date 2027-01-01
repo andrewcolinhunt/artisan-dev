@@ -336,3 +336,56 @@ def test_resume_appends_after_failure_and_preserves_run_failure(tmp_path: Path) 
         .filter(pl.col("step_run_id") == failed.step_run_id)
         .equals(original)
     )
+
+
+def test_resume_missing_runner_error_names_parameter_and_recorded_runner(
+    tmp_path: Path,
+) -> None:
+    ext_pipeline, _ = _external_pipeline(tmp_path / "ext")
+    with pytest.raises(ValueError) as ext_exc:
+        _resume(ext_pipeline)
+    ext_msg = str(ext_exc.value)
+    assert "default_step_runner=" in ext_msg
+    assert "'external_test'" in ext_msg
+
+    cfg_pipeline, _ = _configured_pipeline(tmp_path / "cfg")
+    with pytest.raises(ValueError) as cfg_exc:
+        _resume(cfg_pipeline)
+    cfg_msg = str(cfg_exc.value)
+    assert "default_step_runner=" in cfg_msg
+    assert "configured LocalRunner" in cfg_msg
+    assert "'local'" in cfg_msg
+
+
+def test_resume_missing_recorded_defaults_error_names_step_and_keys(
+    tmp_path: Path,
+) -> None:
+    from artisan.schemas.orchestration.step_start_record import StepStartRecord
+
+    with _create(tmp_path) as pipeline:
+        pipeline.run(Transform, inputs={"structure": []})
+        tracker = pipeline_tracker(pipeline)
+        bad_id = "f" * 32
+        tracker.create_attempt(
+            StepStartRecord(
+                step_run_id=bad_id,
+                step_number=1,
+                step_name="corrupt_options",
+                operation_class="synthetic.Op",
+                params_json="{}",
+                input_refs_json="{}",
+                compute_backend="local",
+                compute_options_json="{}",
+                output_roles_json="[]",
+                output_types_json="{}",
+            )
+        )
+        tracker.skip_pending(bad_id)
+
+    with pytest.raises(ValueError) as exc_info:
+        _resume(pipeline)
+    msg = str(exc_info.value)
+    assert f"step 1 ({bad_id})" in msg
+    assert "pipeline_name" in msg
+    assert "pipeline_default_step_runner" in msg
+    assert "pipeline_default_runner_requires_instance" in msg

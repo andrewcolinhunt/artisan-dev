@@ -92,7 +92,13 @@ def test_sequence_named_outputs_and_resume_use_logical_step_positions(
     assert summary is pipeline.finalize()
     assert summary["total_steps"] == 3
     assert summary["overall_success"]
-    assert set(summary) == {"pipeline_name", "total_steps", "steps", "overall_success"}
+    assert set(summary) == {
+        "pipeline_name",
+        "pipeline_run_id",
+        "total_steps",
+        "steps",
+        "overall_success",
+    }
     assert set(summary["steps"][0]) == {
         "step_number",
         "name",
@@ -333,6 +339,7 @@ def test_empty_and_failed_curator_summaries(tmp_path: Path) -> None:
     assert "no steps" in str(empty)
     assert empty.finalize() == {
         "pipeline_name": "example",
+        "pipeline_run_id": empty.pipeline_run_id,
         "total_steps": 0,
         "steps": [],
         "overall_success": False,

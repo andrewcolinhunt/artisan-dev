@@ -312,3 +312,17 @@ def test_failed_output_stays_unavailable() -> None:
     )._bind_source(output_reference("a" * 32).source, declared_outputs={"data": "csv"})
     with pytest.raises(ValueError, match="not available"):
         result.output("data")
+
+
+def test_skip_reason_property_reads_metadata() -> None:
+    skipped = _result(
+        status=StepStatus.SKIPPED,
+        disposition=None,
+        total_count=0,
+        succeeded_count=0,
+        metadata={"skip_reason": "empty_inputs"},
+    )
+    assert skipped.skip_reason == "empty_inputs"
+
+    succeeded = _result()
+    assert succeeded.skip_reason is None

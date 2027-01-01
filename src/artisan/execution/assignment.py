@@ -195,6 +195,9 @@ def execute_assignment(
         runtime_injections(runtime_env),
         progress_file_scope(progress_file),
     ):
+        callback_router = getattr(adapter, "callback_router", None)
+        if callback_router is not None and diagnostics is not None:
+            callback_router.diagnostics = diagnostics
         executor = Executor(
             working_root=working_root / delivery.delivery_id,
             preserve_working=preserve_working,

@@ -127,6 +127,7 @@ class _StepSummary(TypedDict):
 
 class _PipelineSummary(TypedDict):
     pipeline_name: str
+    pipeline_run_id: str
     total_steps: int
     steps: list[_StepSummary]
     overall_success: bool
@@ -717,6 +718,11 @@ class PipelineManager:
         return self._config
 
     @property
+    def pipeline_run_id(self) -> str:
+        """Return this pipeline run's unique identifier."""
+        return self.config.pipeline_run_id
+
+    @property
     def current_step(self) -> int:
         """Return the next submitted logical step number."""
         with self._steps.lock:
@@ -1008,13 +1014,14 @@ class PipelineManager:
                 results = [state.to_step_result() for state in states]
                 summary: _PipelineSummary = {
                     "pipeline_name": self.config.name,
+                    "pipeline_run_id": self.config.pipeline_run_id,
                     "total_steps": len(results),
                     "steps": [
                         {
                             "step_number": result.step_number,
                             "name": result.step_name,
                             "status": result.status.value,
-                            "skip_reason": result.metadata.get("skip_reason"),
+                            "skip_reason": result.skip_reason,
                             "total": result.total_count,
                             "succeeded": result.succeeded_count,
                             "failed": result.failed_count,
@@ -1067,7 +1074,7 @@ class PipelineManager:
         traceback: TracebackType | None,
     ) -> None:
         errors: list[BaseException] = []
-        if exc_type is not None:
+        if exc_type is not None and not self._closed:
             try:
                 self.cancel()
             except BaseException as error:
@@ -1191,6 +1198,13 @@ def _factory_dispatch(config: PipelineConfig) -> PipelineDispatch:
     )
 
 
+_REQUIRED_DEFAULT_KEYS = (
+    "pipeline_name",
+    "pipeline_default_step_runner",
+    "pipeline_default_runner_requires_instance",
+)
+
+
 def _recorded_defaults(
     states: Sequence[StepState], authorized_modules: tuple[str, ...]
 ) -> _PipelineDefaults:
@@ -1198,7 +1212,10 @@ def _recorded_defaults(
     for state in states:
         options = json.loads(state.compute_options_json)
         if not isinstance(options, dict):
-            msg = "Recorded pipeline options must be an object"
+            msg = (
+                f"Recorded pipeline options for step {state.step_number} "
+                f"({state.step_run_id}) must be an object"
+            )
             raise ValueError(msg)
         name = options.get("pipeline_name")
         runner = options.get("pipeline_default_step_runner")
@@ -1211,14 +1228,30 @@ def _recorded_defaults(
             or type(explicit) is not bool
             or (not explicit and runner != "local")
         ):
-            msg = "Recorded pipeline defaults are missing or invalid"
+            missing = [key for key in _REQUIRED_DEFAULT_KEYS if key not in options]
+            detail = (
+                f"missing keys: {missing}"
+                if missing
+                else (
+                    f"invalid values: pipeline_name={name!r}, "
+                    f"pipeline_default_step_runner={runner!r}, "
+                    f"pipeline_default_runner_requires_instance={explicit!r}"
+                )
+            )
+            msg = (
+                f"Recorded pipeline defaults are missing or invalid for "
+                f"step {state.step_number} ({state.step_run_id}): {detail}"
+            )
             raise ValueError(msg)
         require_application_modules(
             options.get("application_modules"), authorized_modules
         )
         current = _PipelineDefaults(name, runner, explicit)
         if selected is not None and current != selected:
-            msg = "Recorded pipeline defaults differ across historical attempts"
+            msg = (
+                f"Recorded pipeline defaults differ across historical attempts "
+                f"at step {state.step_number} ({state.step_run_id})"
+            )
             raise ValueError(msg)
         selected = current
     assert selected is not None
@@ -1230,14 +1263,29 @@ def _restore_runner(
     supplied: AssignmentRunner | Literal["local"] | None,
 ) -> AssignmentRunner:
     if defaults.requires_instance and (supplied is None or isinstance(supplied, str)):
-        msg = "Resume requires an explicit matching configured runner instance"
+        kind = (
+            "configured LocalRunner"
+            if defaults.runner_name == "local"
+            else f"{defaults.runner_name!r} runner"
+        )
+        msg = (
+            f"Resume requires an explicit matching {kind} instance via "
+            f"default_step_runner=... (recorded runner: {defaults.runner_name!r})"
+        )
         raise ValueError(msg)
     runner = _resolve_runner("local" if supplied is None else supplied)
     if runner.name != defaults.runner_name:
-        msg = "Runtime runner name differs from the recorded pipeline default"
+        msg = (
+            f"Runtime runner name differs from the recorded pipeline default: "
+            f"got {runner.name!r}, expected {defaults.runner_name!r} via "
+            "default_step_runner=..."
+        )
         raise ValueError(msg)
     if not defaults.requires_instance and not _bare_local(runner):
-        msg = "A bare local pipeline default cannot resume with configured software"
+        msg = (
+            "A bare local pipeline default cannot resume with configured software "
+            "(pass default_step_runner='local' or LocalRunner())"
+        )
         raise ValueError(msg)
     return runner
 

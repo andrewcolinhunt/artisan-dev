@@ -316,6 +316,64 @@ def test_interrupted_installation_is_rebuilt_and_never_looks_complete(
     assert lookup_native_environment(declaration, cache_root=cache) == target
 
 
+def test_prepare_native_environment_emits_info_progress_logs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    monkeypatch.setattr(logging.getLogger("artisan"), "propagate", True)
+    source = tmp_path / "pkg"
+    (source / "src/demo").mkdir(parents=True)
+    (source / "src/demo/__init__.py").write_text("X = 1\n")
+    (source / "pyproject.toml").write_text(
+        '[project]\nname="demo"\nversion="0.1.0"\nrequires-python=">=3.12"\n'
+        '[build-system]\nrequires=["hatchling"]\nbuild-backend="hatchling.build"\n'
+        '[tool.hatch.build.targets.wheel]\npackages=["src/demo"]\n'
+        '[tool.pixi.workspace]\nname="demo"\nplatforms=["linux-64"]\n'
+    )
+    (source / "pixi.lock").write_text(
+        json.dumps(
+            {
+                "version": 7,
+                "environments": {
+                    "default": {"packages": {"linux-64": [{"pypi": "./"}]}}
+                },
+                "packages": [
+                    {"pypi": "./", "name": "demo", "requires_python": ">=3.12"}
+                ],
+            }
+        )
+    )
+    decl = Environment.from_pixi(source / "pyproject.toml")
+
+    def install(manifest: Path, name: str, **_: object) -> None:
+        (manifest.parent / ".pixi/envs" / name).mkdir(parents=True)
+
+    module = "artisan.execution.environments.native"
+    with (
+        patch(f"{module}.native_platform", return_value="linux-64"),
+        patch(f"{module}.pixi_version", return_value="0.83.0"),
+        patch(f"{module}._validate_manifest"),
+        patch(f"{module}.install_locked", side_effect=install),
+        patch(f"{module}.capture_native_activation", side_effect=_dynamic_activation),
+        patch(f"{module}.create_code_layer"),
+        caplog.at_level(logging.INFO, logger=module),
+    ):
+        prepare_native_environment(decl, cache_root=tmp_path / "cache")
+        prepare_native_environment(decl, cache_root=tmp_path / "cache")
+
+    assert "Building 1 local wheel(s) for environment 'default'" in caplog.text
+    assert (
+        "Installing locked Pixi dependencies for environment 'default'" in caplog.text
+    )
+    assert (
+        "Creating code layer with 1 wheel(s) for environment 'default'" in caplog.text
+    )
+    assert "Reusing prepared native environment 'default'" in caplog.text
+
+
 def test_missing_dependencies_are_installed_again(
     declaration: Environment, tmp_path: Path
 ) -> None:

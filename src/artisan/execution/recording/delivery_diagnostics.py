@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import CancelledError
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
@@ -27,6 +28,7 @@ from artisan.schemas.execution.command_record import CommandRecording
 from artisan.schemas.execution.delivery_diagnostics import (
     MAX_DIAGNOSTIC_BYTES,
     MAX_DIAGNOSTIC_MESSAGE,
+    CallbackDiagnostic,
     DeliveryDiagnostics,
     DiagnosticOutcome,
     ExecutionResourcesObservation,
@@ -77,10 +79,12 @@ class DeliveryRecorder:
         self.gpu_host = gpu_host
         self.execution_resources = execution_resources
         self.invocations: list[InvocationDiagnostic] = []
+        self.callbacks: list[CallbackDiagnostic] = []
         self.receipt: StagedDelivery | None = None
         self.cleanup: Literal["closed", "unknown"] = "unknown"
         self.omitted = 0
         self._bytes = 0
+        self._lock = threading.Lock()
 
     @contextmanager
     def invocation(
@@ -110,19 +114,59 @@ class DeliveryRecorder:
         finally:
             try:
                 stack.close()
-                if commands is None:
+                with self._lock:
+                    if commands is None:
+                        self.omitted += 1
+                    else:
+                        self.redactor.add_sensitive_data(commands.sensitive_values)
+                        self._append(
+                            operation,
+                            invocation_id,
+                            call_path,
+                            observed,
+                            commands,
+                            started,
+                            failure,
+                        )
+            except Exception:
+                with self._lock:
                     self.omitted += 1
-                else:
-                    self.redactor.add_sensitive_data(commands.sensitive_values)
-                    self._append(
-                        operation,
-                        invocation_id,
-                        call_path,
-                        observed,
-                        commands,
-                        started,
-                        failure,
-                    )
+
+    def record_callback(
+        self,
+        *,
+        call_id: str,
+        selection_key: str,
+        operation_name: str,
+        operation_version: str,
+        duration_seconds: float,
+        timings: Mapping[str, float],
+        failure: BaseException | None,
+    ) -> None:
+        """Record one bounded in-process callback invocation observation."""
+        with self._lock:
+            try:
+                record = CallbackDiagnostic(
+                    call_id=call_id,
+                    selection_key=selection_key,
+                    operation_name=operation_name,
+                    operation_version=operation_version,
+                    succeeded=failure is None,
+                    duration_seconds=max(0.0, duration_seconds),
+                    timings={
+                        key: max(0.0, float(value)) for key, value in timings.items()
+                    },
+                    error=_message(failure, self.redactor),
+                )
+                size = len(canonical_json_bytes(record.model_dump(mode="json")))
+                if (
+                    self._bytes + size
+                    > MAX_DIAGNOSTIC_BYTES - 8 * MAX_DIAGNOSTIC_MESSAGE
+                ):
+                    self.omitted += 1
+                    return
+                self.callbacks.append(record)
+                self._bytes += size
             except Exception:
                 self.omitted += 1
 
@@ -181,10 +225,13 @@ class DeliveryRecorder:
             failure.__cause__, AssignmentExecutionError
         ):
             science = failure.__cause__
+        with self._lock:
+            raw_invocations = list(self.invocations)
+            raw_callbacks = list(self.callbacks)
+            omitted = self.omitted
         records = []
-        omitted = self.omitted
         size = 0
-        for item in self.invocations:
+        for item in raw_invocations:
             record = InvocationDiagnostic.model_validate(
                 {
                     **item.model_dump(),
@@ -207,6 +254,25 @@ class DeliveryRecorder:
                 omitted += 1
                 continue
             records.append(record)
+            size += encoded_size
+        callback_records = []
+        for cb in raw_callbacks:
+            cb_record = CallbackDiagnostic.model_validate(
+                {
+                    **cb.model_dump(),
+                    "error_envelope": _bounded_envelope(
+                        cb.error_envelope, self.redactor
+                    ),
+                    "error": _bounded_message(self.redactor.sanitize(cb.error))
+                    if cb.error is not None
+                    else None,
+                }
+            )
+            encoded_size = len(canonical_json_bytes(cb_record.model_dump(mode="json")))
+            if size + encoded_size > MAX_DIAGNOSTIC_BYTES - 8 * MAX_DIAGNOSTIC_MESSAGE:
+                omitted += 1
+                continue
+            callback_records.append(cb_record)
             size += encoded_size
         outcome: DiagnosticOutcome = "success"
         if isinstance(failure, CommandOwnershipError):
@@ -233,6 +299,7 @@ class DeliveryRecorder:
             else None,
             gpu_host=self.gpu_host,
             execution_resources=self.execution_resources,
+            callbacks=tuple(callback_records),
         )
 
 
@@ -343,6 +410,16 @@ def _failure_log(diagnostic: DeliveryDiagnostics) -> bytes:
             sections.append(invocation.error)
         if invocation.tool_output:
             sections.extend(["=== Tool Output ===", invocation.tool_output])
+    for callback in diagnostic.callbacks:
+        status = "succeeded" if callback.succeeded else "failed"
+        sections.extend(
+            [
+                "",
+                f"=== Callback: {callback.selection_key} ({callback.operation_name}, {status}) ===",
+            ]
+        )
+        if callback.error:
+            sections.append(callback.error)
     encoded = "\n".join(sections).encode("utf-8")
     if len(encoded) <= MAX_DIAGNOSTIC_BYTES:
         return encoded

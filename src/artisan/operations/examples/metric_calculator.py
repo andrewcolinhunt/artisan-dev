@@ -36,7 +36,7 @@ class MetricCalculator(OperationDefinition):
     stats (mean, std).
 
     Input Roles:
-        dataset (data) -- Input CSV dataset for metric calculation
+        dataset (csv) -- Input CSV dataset containing a numeric ``score`` column
 
     Output Roles:
         metrics (metric) -- Computed metric values (nested dict)
@@ -52,7 +52,10 @@ class MetricCalculator(OperationDefinition):
         InputRole.DATASET: InputSpec(
             artifact_type="csv",
             required=True,
-            description="Input CSV dataset for metric calculation",
+            description=(
+                "Input CSV dataset for metric calculation; must contain a "
+                "numeric 'score' column"
+            ),
         ),
     }
 
@@ -172,6 +175,12 @@ def _compute_csv_statistics(path: str) -> dict[str, dict[str, float]]:
     """
     with open(path) as f:
         reader = csv.DictReader(f)
+        if reader.fieldnames is None or "score" not in reader.fieldnames:
+            msg = (
+                "MetricCalculator requires a 'score' column; "
+                f"found columns: {reader.fieldnames}"
+            )
+            raise ValueError(msg)
         scores = [float(row["score"]) for row in reader]
 
     n = len(scores)

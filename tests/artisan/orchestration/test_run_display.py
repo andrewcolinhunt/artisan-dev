@@ -205,3 +205,31 @@ def test_display_opt_out_keeps_session_summary(
     assert (captured.out, captured.err) == ("", "")
     assert pipeline.log_path
     assert "finished with no steps" in Path(pipeline.log_path).read_text()
+
+
+def test_long_failure_label_truncates_at_word_boundary_with_ellipsis() -> None:
+    from artisan.orchestration._display_failures import truncate_display_text
+    from artisan.schemas.operation_config.environment import Environment
+
+    # Word-boundary truncation avoids chopping words in half and appends an ellipsis.
+    sentence = "ValueError: " + " ".join(f"word{i}" for i in range(60))
+    cause = failure_cause(sentence)
+    assert cause is not None
+    label = cause.label()
+    assert len(label) <= 240
+    assert label.endswith("…")
+    assert not label[:-1].endswith(" ")
+    # Verify the last word before the ellipsis is complete (matches an actual word in sentence).
+    last_word = label[:-1].rsplit(" ", 1)[-1]
+    assert last_word in sentence.split()
+
+    # Long unbroken tokens still truncate cleanly within the limit with an ellipsis.
+    unbroken = "x" * 200
+    cut = truncate_display_text(unbroken, 120)
+    assert len(cut) == 120
+    assert cut.endswith("…")
+
+    # Environment.from_pixi docstring describes PEP 517 packages accurately.
+    doc = Environment.from_pixi.__doc__ or ""
+    assert "standard PEP 517 Python packages" in doc
+    assert "pure-Python static Hatch packages" not in doc

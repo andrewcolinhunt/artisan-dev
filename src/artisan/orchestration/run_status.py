@@ -44,6 +44,7 @@ class RunStepStatus(BaseModel):
         step_number: The step's number within the run.
         name: The step name.
         status: Authoritative lifecycle status.
+        skip_reason: Reason the step was skipped, if recorded.
         produced: Human summary of what the step produced.
         duration: Human-readable duration or live elapsed time (e.g. ``"1.2s"``).
         step_run_id: Authoritative attempt identifier.
@@ -72,6 +73,7 @@ class RunStepStatus(BaseModel):
     status: StepStatus
     produced: str
     duration: str
+    skip_reason: str | None = None
     step_run_id: str | None = None
     cancellation_status: CancellationStatus | None = None
     ownership_resolved: bool = False
@@ -128,6 +130,8 @@ def _step_status(
 ) -> RunStepStatus:
     """Format authoritative lifecycle, timing, and progress counts for inspection."""
     reuse = state.metadata.get(CACHE_REUSE_KEY)
+    raw_skip_reason = state.metadata.get("skip_reason")
+    skip_reason = raw_skip_reason if isinstance(raw_skip_reason, str) else None
     produced = "-"
     if state.status in {StepStatus.SUCCEEDED, StepStatus.PARTIAL} and counts:
         produced = ", ".join(
@@ -146,6 +150,7 @@ def _step_status(
         status=state.status,
         produced=produced,
         duration=duration,
+        skip_reason=skip_reason,
         step_run_id=state.step_run_id,
         cancellation_status=state.cancellation_status,
         ownership_resolved=ownership_resolved,

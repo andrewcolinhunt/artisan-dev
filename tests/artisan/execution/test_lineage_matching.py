@@ -307,3 +307,66 @@ class TestMatchByAncestry:
 
         assert t in result
         assert result[t]["items"] == [t]
+
+    def test_unmatched_json_accepted_occurrence_logs_human_readable_id(
+        self, caplog, monkeypatch
+    ):
+        """JSON-serialized AcceptedOccurrence candidates format cleanly in warnings."""
+        from artisan.schemas.execution.assignment import AssignmentIdentity
+        from artisan.schemas.provenance.occurrence import OccurrenceAddress
+        from artisan.schemas.provenance.projection import AcceptedOccurrence
+
+        monkeypatch.setattr(logging.getLogger("artisan"), "propagate", True)
+        target = AcceptedOccurrence(
+            unit_id="a" * 32,
+            accepted_by=AssignmentIdentity(step_run_id="1" * 32, unit_index=0),
+            address=OccurrenceAddress(invocation_id="inv-t", role="dataset", index=0),
+        )
+        candidate = AcceptedOccurrence(
+            unit_id="b1234567" + "0" * 24,
+            accepted_by=AssignmentIdentity(step_run_id="2" * 32, unit_index=0),
+            address=OccurrenceAddress(invocation_id="inv-c", role="metrics", index=2),
+        )
+        edges = _provenance_map_to_edges({})
+        match_by_ancestry(
+            target_ids={target.model_dump_json()},
+            candidate_ids_by_role={"metrics": [candidate.model_dump_json()]},
+            edges=edges,
+        )
+        assert "no directed path" in caplog.text.lower()
+        assert "unit b1234567 (metrics[2])" in caplog.text
+        assert '{"unit_i' not in caplog.text
+
+    def test_tie_with_json_accepted_occurrence_formats_human_readable_error(self):
+        """Ambiguous tie error formats JSON AcceptedOccurrence nodes cleanly."""
+        from artisan.schemas.execution.assignment import AssignmentIdentity
+        from artisan.schemas.provenance.occurrence import OccurrenceAddress
+        from artisan.schemas.provenance.projection import AcceptedOccurrence
+
+        t1 = AcceptedOccurrence(
+            unit_id="11111111" + "0" * 24,
+            accepted_by=AssignmentIdentity(step_run_id="a" * 32, unit_index=0),
+            address=OccurrenceAddress(invocation_id="inv-1", role="dataset", index=0),
+        ).model_dump_json()
+        t2 = AcceptedOccurrence(
+            unit_id="22222222" + "0" * 24,
+            accepted_by=AssignmentIdentity(step_run_id="a" * 32, unit_index=1),
+            address=OccurrenceAddress(invocation_id="inv-2", role="dataset", index=1),
+        ).model_dump_json()
+        cand = AcceptedOccurrence(
+            unit_id="cccccccc" + "0" * 24,
+            accepted_by=AssignmentIdentity(step_run_id="b" * 32, unit_index=0),
+            address=OccurrenceAddress(invocation_id="inv-c", role="metrics", index=0),
+        ).model_dump_json()
+        edges = _provenance_map_to_edges({cand: [t1, t2]})
+        with pytest.raises(RuntimeError) as raised:
+            match_by_ancestry(
+                target_ids={t1, t2},
+                candidate_ids_by_role={"metrics": [cand]},
+                edges=edges,
+            )
+        text = str(raised.value)
+        assert "unit cccccccc (metrics[0])" in text
+        assert "unit 11111111 (dataset[0])" in text
+        assert "unit 22222222 (dataset[1])" in text
+        assert '{"unit_id"' not in text

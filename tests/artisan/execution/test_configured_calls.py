@@ -138,3 +138,109 @@ def test_standalone_run_operation_rejects_selection_key_or_missing_definition() 
         run_operation(DataTransformer, selection_key="tx")
     with pytest.raises(ValueError, match="requires a definition class"):
         run_operation()
+
+
+def test_in_process_callback_progress_and_delivery_diagnostics(
+    tmp_path: Path,
+) -> None:
+    import json
+    import time
+
+    from artisan.execution.progress import progress_file_scope
+    from artisan.execution.recording.delivery_diagnostics import (
+        DeliveryRecorder,
+        _failure_log,
+    )
+    from artisan.operations.base import OperationDefinition
+    from artisan.schemas.execution.assignment import (
+        AssignmentAttempt,
+        AssignmentIdentity,
+        DeliveryIdentity,
+    )
+    from artisan.schemas.specs.input_models import ExecuteInput
+
+    class _FailingCallee(OperationDefinition):
+        name = "failing_in_process_callee_diag"
+        inputs: ClassVar = {}
+        outputs: ClassVar = {}
+
+        def execute_function(self, inputs: ExecuteInput) -> None:
+            del inputs
+            msg = "callback failure with secret-value-xyz"
+            raise RuntimeError(msg)
+
+    recorder = DeliveryRecorder(sensitive_values=("secret-value-xyz",))
+    router = _make_router(
+        tmp_path,
+        {
+            "scale": CalledOperation(Scale, {"factor": 3}),
+            "fail": CalledOperation(_FailingCallee),
+        },
+        step_number=4,
+    )
+    router.diagnostics = recorder
+    progress_file = tmp_path / "progress.json"
+
+    try:
+        with progress_file_scope(progress_file), bind_callback_router(router):
+            res1 = run_operation(Scale, selection_key="scale", params={"value": 2})
+            assert res1.artifacts["metrics"][0].values["value"] == 6
+            snap1 = json.loads(progress_file.read_bytes())
+            assert snap1["phase"] == "callbacks_completed"
+            assert snap1["current"] == 1
+            assert snap1["unit"] == "callbacks"
+            assert snap1["metrics"]["callbacks_completed"] == 1
+            assert snap1["metrics"]["callback_key"] == "scale"
+
+            res2 = run_operation(Scale, selection_key="scale", params={"value": 4})
+            assert res2.artifacts["metrics"][0].values["value"] == 12
+            snap2 = json.loads(progress_file.read_bytes())
+            assert snap2["phase"] == "callbacks_completed"
+            assert snap2["current"] == 2
+            assert snap2["metrics"]["callbacks_completed"] == 2
+
+            with pytest.raises(Exception, match="callback failure"):
+                run_operation(_FailingCallee, selection_key="fail")
+            snap_fail = json.loads(progress_file.read_bytes())
+            assert snap_fail["phase"] == "callback_failed:fail"
+            assert snap_fail["current"] == 2
+            assert snap_fail["metrics"]["callbacks_completed"] == 2
+
+        recorder.cleanup = "closed"
+        delivery = DeliveryIdentity.new(
+            AssignmentAttempt(
+                assignment=AssignmentIdentity(step_run_id="a" * 32, unit_index=0),
+                attempt=0,
+                generation=0,
+                recipe_digest="b" * 32,
+                input_context_digest="c" * 32,
+                software_digest="d" * 64,
+            )
+        )
+        diag = recorder.finish(delivery, started=time.perf_counter(), failure=None)
+        assert len(diag.callbacks) == 3
+        assert [cb.selection_key for cb in diag.callbacks] == ["scale", "scale", "fail"]
+        assert [cb.operation_name for cb in diag.callbacks] == [
+            Scale.name,
+            Scale.name,
+            _FailingCallee.name,
+        ]
+        assert [cb.succeeded for cb in diag.callbacks] == [True, True, False]
+        assert set(diag.callbacks[0].timings) == {
+            "setup",
+            "preprocess",
+            "execute",
+            "postprocess",
+        }
+        assert diag.callbacks[2].error is not None
+        assert "secret-value-xyz" not in diag.callbacks[2].error
+        assert "<redacted>" in diag.callbacks[2].error
+        assert diag.invocations == ()
+
+        log_text = _failure_log(diag).decode("utf-8")
+        assert f"=== Callback: scale ({Scale.name}, succeeded) ===" in log_text
+        assert f"=== Callback: fail ({_FailingCallee.name}, failed) ===" in log_text
+        assert "<redacted>" in log_text
+        assert "secret-value-xyz" not in log_text
+    finally:
+        OperationDefinition._registry.pop(_FailingCallee.name, None)

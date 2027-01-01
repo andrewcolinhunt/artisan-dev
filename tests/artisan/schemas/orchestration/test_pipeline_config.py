@@ -117,3 +117,10 @@ def test_staging_defaults_recover_without_preserving_committed_files() -> None:
     )
     assert config.recover_staging is True
     assert config.preserve_staging is False
+
+
+def test_pipeline_config_is_exported_from_artisan_orchestration() -> None:
+    from artisan import orchestration
+
+    assert orchestration.PipelineConfig is PipelineConfig
+    assert "PipelineConfig" in orchestration.__all__

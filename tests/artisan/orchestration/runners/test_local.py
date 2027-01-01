@@ -172,6 +172,9 @@ def test_prepare_deduplicates_tool_sources_and_qualifies_worker_explicitly(
     monkeypatch.setattr(
         f"{MODULE}.controller_worker_sources", lambda *_, **kw: (("application",), {})
     )
+    monkeypatch.setattr(
+        f"{MODULE}.observed_controller_sources", lambda *_, **kw: (("application",), {})
+    )
     qualification = Mock(return_value=worker)
     monkeypatch.setattr(f"{MODULE}.prepare_worker_qualification", qualification)
     resolved = Mock()
@@ -222,6 +225,9 @@ def test_resolve_uses_only_existing_target_and_selected_qualification(
     monkeypatch.setattr(f"{MODULE}.lookup_native_environment", lookup)
     monkeypatch.setattr(
         f"{MODULE}.controller_worker_sources", lambda *_, **kw: (("application",), {})
+    )
+    monkeypatch.setattr(
+        f"{MODULE}.observed_controller_sources", lambda *_, **kw: (("application",), {})
     )
     monkeypatch.setattr(f"{MODULE}.lookup_worker_qualification", qualification)
     monkeypatch.setattr(f"{MODULE}.bind_local_software", binding)
@@ -307,6 +313,9 @@ def test_launch_submits_one_exact_pack_and_retains_startup_evidence(
     monkeypatch.setattr(f"{MODULE}.verify_assignment", verified)
     monkeypatch.setattr(
         f"{MODULE}.controller_worker_sources", lambda *_, **kw: (("application",), {})
+    )
+    monkeypatch.setattr(
+        f"{MODULE}.observed_controller_sources", lambda *_, **kw: (("application",), {})
     )
     monkeypatch.setattr(
         f"{MODULE}.verify_runtime_compatibility", lambda *_args, **_kwargs: None
@@ -463,3 +472,158 @@ def test_explicit_preparation_bootstraps_applications_before_definition_inspecti
         assert observed == ["definition", "resolved"]
     finally:
         sys.modules.pop(name, None)
+
+
+def test_prepare_fails_fast_on_main_operation_before_provisioning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    from artisan.operations.base import OperationDefinition
+
+    class MainDefinedOp(OperationDefinition):
+        name = "test_main_defined_op_fail_fast"
+
+        def execute_function(self, inputs: object) -> None:
+            del inputs
+
+    main_mod = sys.modules["__main__"]
+    MainDefinedOp.__module__ = "__main__"
+    MainDefinedOp.__qualname__ = "MainDefinedOp"
+    main_mod.MainDefinedOp = MainDefinedOp
+    monkeypatch.setattr(
+        f"{MODULE}.prepare_native_environment",
+        lambda *_args, **_kwargs: pytest.fail(
+            "Invalid __main__ operation provisioned Pixi environment"
+        ),
+    )
+    runner = _runner(tmp_path)
+    try:
+        with pytest.raises(ValueError, match="__main__"):
+            runner.prepare(MainDefinedOp)
+        assert not runner.cache_root.exists()
+    finally:
+        delattr(main_mod, "MainDefinedOp")
+        OperationDefinition._registry.pop(MainDefinedOp.name, None)
+
+
+def test_prepare_allows_non_composite_with_required_params_without_params(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pydantic import BaseModel, ValidationError
+
+    from artisan.composites import CompositeContext, CompositeDefinition
+    from artisan.operations.base import OperationDefinition
+    from artisan.schemas.operation_config.tool_spec import ToolSpec
+
+    tool_env = Environment.from_pixi(tmp_path / "pixi.toml", name="tool")
+
+    class RequiredParamsCommandOp(OperationDefinition):
+        name = "local_prepare_required_params_op"
+        tool: ToolSpec | None = ToolSpec(executable="python")
+        environment: Environment | None = tool_env
+        runner_resources: RunnerResources = RunnerResources(cpus=2, memory_gb=8)
+
+        class Params(BaseModel):
+            target_id: str
+
+        params: Params
+
+        def execute_command(self, inputs: dict[str, object]) -> list[str]:
+            del inputs
+            return ["python", "-V"]
+
+    class RequiredParamsDynamicEnvOp(RequiredParamsCommandOp):
+        name = "local_prepare_dynamic_env_op"
+
+        @property
+        def environment(self) -> Environment | None:  # type: ignore[override]
+            return tool_env
+
+    class RequiredParamsComposite(CompositeDefinition):
+        name = "local_prepare_required_params_composite"
+
+        class Params(BaseModel):
+            target_id: str
+
+        params: Params
+
+        def compose(self, ctx: CompositeContext) -> None:
+            del ctx
+
+    runner = _runner(tmp_path)
+    prepared: list[Environment] = []
+    worker = object()
+    monkeypatch.setattr(
+        f"{MODULE}.prepare_native_environment",
+        lambda declaration, **kwargs: prepared.append(declaration) or worker,
+    )
+    monkeypatch.setattr(f"{MODULE}.lookup_native_environment", lambda *_, **__: worker)
+    monkeypatch.setattr(
+        f"{MODULE}.observed_definition_sources", lambda *_, **kw: (("application",), {})
+    )
+    monkeypatch.setattr(
+        f"{MODULE}.controller_definition_sources",
+        lambda *_, **kw: (("application",), {}),
+    )
+    qualification = Mock(return_value=worker)
+    monkeypatch.setattr(f"{MODULE}.prepare_worker_qualification", qualification)
+    monkeypatch.setattr(f"{MODULE}.lookup_worker_qualification", qualification)
+    monkeypatch.setattr(f"{MODULE}.remove_unused_environments", lambda *_: None)
+
+    try:
+        # Non-composite operation with required Params prepares cleanly without dummy params.
+        runner.prepare(RequiredParamsCommandOp)
+        assert prepared == [runner.environment, tool_env]
+        assert qualification.call_count == 2
+
+        # Composites with required Params still fail validation when params are omitted.
+        with pytest.raises(ValidationError):
+            runner.prepare(RequiredParamsComposite)
+
+        # Operations with dynamic environment properties still require params.
+        with pytest.raises(ValidationError):
+            runner.prepare(RequiredParamsDynamicEnvOp)
+
+        # Invalid explicit params still fail validation.
+        with pytest.raises(ValidationError):
+            runner.prepare(RequiredParamsCommandOp, params={"unknown": 1})
+    finally:
+        for cls in (RequiredParamsCommandOp, RequiredParamsDynamicEnvOp):
+            OperationDefinition._registry.pop(cls.name, None)
+
+
+def test_prepare_emits_info_progress_messages(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    monkeypatch.setattr(logging.getLogger("artisan"), "propagate", True)
+    runner = _runner(tmp_path)
+    tool = Environment.from_pixi(tmp_path / "pixi.toml", name="tool")
+    worker = object()
+    monkeypatch.setattr(
+        f"{MODULE}.select_tool_environments",
+        lambda _: (ToolEnvironmentSelection((), "command", tool),),
+    )
+    monkeypatch.setattr(f"{MODULE}.prepare_native_environment", lambda *_, **__: worker)
+    monkeypatch.setattr(
+        f"{MODULE}.observed_controller_sources", lambda *_, **kw: (("application",), {})
+    )
+    monkeypatch.setattr(
+        f"{MODULE}.controller_worker_sources", lambda *_, **kw: (("application",), {})
+    )
+    monkeypatch.setattr(
+        f"{MODULE}.prepare_worker_qualification", lambda *_, **__: worker
+    )
+    monkeypatch.setattr(LocalRunner, "resolve", lambda *_, **__: None)
+    monkeypatch.setattr(f"{MODULE}.remove_unused_environments", lambda *_: None)
+
+    with caplog.at_level(logging.INFO, logger=MODULE):
+        runner.prepare(Transform)
+
+    assert "Preparing local software for" in caplog.text
+    assert "Qualifying worker environment 'worker'" in caplog.text
+    assert "Preparing tool environment 'tool'" in caplog.text
