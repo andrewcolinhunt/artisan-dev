@@ -329,8 +329,13 @@ are misplaced" when recorded ancestry shows that items of different pairs belong
 together. Usually two merges list their streams in a different order, or a `Filter`
 removed different items from each input. The error names one item, its partner, and the closer match.
 
-- If one input descends from the other, pass `group_by=GroupByStrategy.LINEAGE`.
-  The error suggests this only if it gives every item exactly one partner.
+- If one input descends from the other, pass
+  `group_by=GroupByStrategy.ANCESTOR_DESCENDANT`. The error suggests this only
+  if it gives every item exactly one partner.
+- If parallel branches descend from shared ancestors, pass
+  `group_by=GroupByStrategy.COMMON_ANCESTOR`. The error suggests this when it
+  pairs every item once, or notes how many tuples it would keep when items were
+  dropped.
 - If related items have the same file name, pass `group_by=GroupByStrategy.NAME`.
 - Otherwise, pair the inputs before the step that filters or merges them, rerun
   failed units, or run one operation on the other's output.

@@ -127,12 +127,17 @@ a wrong pair, usually because `Filter` or `Merge` reordered one input or the inp
 lost different items. It cannot find a wrong pair when the right partners of both
 items are missing, so do not rely on it to align filtered streams. In a
 refinement loop, `ZIP` pairs items made from the same round's design in order.
-`LINEAGE` pairs inputs when one descends from the other, not two outputs of a
-common parent. In a loop whose rounds start from the last structure, it pairs
-structures with the next round's scores. `NAME` pairs inputs with the same file name
-stem. Both fail when nothing matches. Otherwise pair inputs before filtering or
-merging. To keep a deliberate order that `ZIP` refuses, pass one input as a list of
-registered artifact IDs.
+`ANCESTOR_DESCENDANT` pairs two input roles when one descends from the other,
+not two parallel outputs of a common parent; in a loop whose rounds start from
+the last structure, it pairs structures with the next round's scores.
+`COMMON_ANCESTOR` pairs `k >= 2` parallel branches descending from shared
+ancestors (diamonds, including asymmetric depths, `Filter`/`Merge` passthroughs,
+and `1:1`/`1:N` fan-out), dropping unmatched orphans with a warning while
+rejecting `N:M` fan-out and directed parent-child or iterative-loop streams.
+`NAME` pairs inputs with the same file name stem. All three fail when nothing
+matches. Otherwise pair inputs before filtering or merging. To keep a
+deliberate order that `ZIP` refuses, pass one input as a list of registered
+artifact IDs.
 
 ### Caching and failure semantics
 

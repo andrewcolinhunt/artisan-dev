@@ -274,8 +274,8 @@ Its outer execution defaults are ignored, while creator children keep their own
 scientific invocation behavior.
 
 Creator children must declare static input roles. Their grouping may be ZIP or
-CROSS_PRODUCT; NAME and LINEAGE grouping require pipeline-level selection and
-cannot run inside a composite. Curators such as `Filter` and `Merge` stay top-level
+CROSS_PRODUCT; NAME, ANCESTOR_DESCENDANT, and COMMON_ANCESTOR grouping require
+pipeline-level selection and cannot run inside a composite. Curators such as `Filter` and `Merge` stay top-level
 pipeline steps; they work on committed artifacts, not on uncommitted children inside
 a scientific composite.
 

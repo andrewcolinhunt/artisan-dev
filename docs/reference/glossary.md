@@ -291,8 +291,8 @@ results remain available for inspection.
 
 The strategy for pairing input [roles](#glossary-role) before dispatch, set via
 `group_by` on an [OperationDefinition](#glossary-operation-definition) or
-[CompositeDefinition](#glossary-composite): `ZIP`, `LINEAGE`, `CROSS_PRODUCT`,
-or `NAME`. See [Pairing strategies](../concepts/operations-model.md#pairing-strategies)
+[CompositeDefinition](#glossary-composite): `ZIP`, `ANCESTOR_DESCENDANT`,
+`COMMON_ANCESTOR`, `CROSS_PRODUCT`, or `NAME`. See [Pairing strategies](../concepts/operations-model.md#pairing-strategies)
 for matching rules, unmatched or misplaced inputs, and ambiguity handling.
 
 ---

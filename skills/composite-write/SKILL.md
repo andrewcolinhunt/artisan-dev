@@ -21,8 +21,8 @@ recovery, make it a separate pipeline submission instead.
 
 Store-bound curators such as `Filter`, `Merge`, and ingestion operations stay at
 the pipeline level. `compose()` cannot read a store or uncommitted child results.
-Creator children must declare static input roles and cannot use NAME or LINEAGE
-grouping inside the composite.
+Creator children must declare static input roles and cannot use NAME,
+ANCESTOR_DESCENDANT, or COMMON_ANCESTOR grouping inside the composite.
 
 ## Declare the plan
 

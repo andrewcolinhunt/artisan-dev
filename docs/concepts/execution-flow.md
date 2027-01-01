@@ -93,7 +93,7 @@ generator with no supplied inputs always runs.
 
 The orchestrator pairs multiple input roles before batching, so batch
 boundaries respect paired groups. The operation's `group_by` selects `ZIP`,
-`LINEAGE`, `CROSS_PRODUCT`, or `NAME`; see
+`ANCESTOR_DESCENDANT`, `COMMON_ANCESTOR`, `CROSS_PRODUCT`, or `NAME`; see
 [Pairing strategies](operations-model.md#pairing-strategies) for their matching
 rules, unmatched or misplaced inputs, and ambiguity handling.
 

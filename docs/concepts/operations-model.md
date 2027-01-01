@@ -378,7 +378,8 @@ The `group_by` field controls how inputs from different roles are matched
 
 | Strategy | Behavior | When to use |
 |----------|----------|-------------|
-| `LINEAGE` | Pairs a candidate with its nearest target ancestor along directed provenance edges | An artifact paired with a result derived from it |
+| `ANCESTOR_DESCENDANT` | Pairs a candidate with its nearest target ancestor along directed provenance edges | An artifact paired with a result derived from it |
+| `COMMON_ANCESTOR` | Pairs `k >= 2` parallel branches descending from mutual maximal shared ancestors (`1:1` and `1:N`) | Parallel branch outputs derived from the same upstream artifacts (diamond topologies) |
 | `ZIP` or `None` | Aligns equal-length roles by position, and fails if recorded ancestry shows a wrong pair | Inputs in a known, consistent order |
 | `CROSS_PRODUCT` | Every combination of inputs across roles | When every input should be combined with every other |
 | `NAME` | Pairs inputs whose `original_name` stems match exactly | Independently-ingested streams that share a filename convention but no ancestry |
@@ -402,17 +403,41 @@ for example after two filters drop neighboring items. It covers the inputs of a
 pipeline step, not pairing between calls inside a composite or in a direct call. See
 [Fix misplaced pairs](../how-to-guides/building-a-pipeline.md#fix-misplaced-pairs).
 
-When two non-shared roles are supplied, `LINEAGE` requires both roles to be
-backed by accepted upstream outputs. Artisan derives ancestor-descendant
-direction from the verified provenance DAG (raising `RuntimeError` if the two
-roles have bidirectional ancestry) and walks backward from each descendant
-candidate to its nearest target ancestor. When only one non-shared role is
-supplied (for example, when an optional second role is omitted), `LINEAGE`
-passes that role through without ancestry pairing. Supplying more than two
-non-shared roles raises `ValueError`. For `root → transformed → metric`, if
-`root` and `transformed` are both targets, `transformed` is the nearer match.
-An unmatched candidate is dropped with a warning, and the step fails if no
-candidate matches. Equally near targets raise an ambiguity error.
+When two non-shared roles are supplied, `ANCESTOR_DESCENDANT` requires both
+roles to be backed by accepted upstream outputs. Artisan derives
+ancestor-descendant direction from the verified provenance DAG (raising
+`RuntimeError` if the two roles have bidirectional ancestry) and walks backward
+from each descendant candidate to its nearest target ancestor. When only one
+non-shared role is supplied (for example, when an optional second role is
+omitted), `ANCESTOR_DESCENDANT` passes that role through without ancestry
+pairing. Supplying more than two non-shared roles raises `ValueError`. For
+`root → transformed → metric`, if `root` and `transformed` are both targets,
+`transformed` is the nearer match. An unmatched candidate is dropped with a
+warning, and the step fails if no candidate matches (recommending
+`COMMON_ANCESTOR` when parallel branches share ancestors). Equally near targets
+raise an ambiguity error.
+
+When two or more non-shared roles are supplied, `COMMON_ANCESTOR` pairs
+parallel branches backed by accepted upstream outputs using group-wide mutual
+maximal shared-ancestry dominance over the verified provenance DAG. Matching
+follows set-inclusion dominance rather than hop counts, so asymmetric branch
+depths and closer shared global inputs (such as reference templates or weights)
+do not override a finer shared ancestor, and `Filter` or `Merge` passthroughs
+are transparent. It supports `1:1` and `1:N` fan-out per common ancestor
+(including hierarchical `k >= 3` diamonds) while raising `ValueError` on `N:M`
+fan-out, incomparable multi-ancestor ambiguity, or any directed or
+bidirectional parent-child ancestry between roles (use `ANCESTOR_DESCENDANT`
+for directed parent-child streams, or `ZIP` for same-round iterative loops).
+When at least one tuple matches, unmatched items on either branch are dropped
+with a warning rather than cross-paired through a coarser shared root; the step
+fails if zero complete tuples match. Note a topological boundary: if zero true
+pairs survive under a shared root and only `1:1` or `1:N` orphans remain (for
+example, branch A keeps only `d1 -> x1` and branch B keeps only `d2 -> y2`
+under the same `seed`), the surviving graph is identical to a multi-hop diamond
+and pairs at `seed`; whenever at least two orphans survive on both sides, `N:M`
+fails loudly, and whenever at least one true pair survives alongside orphans,
+every orphan is dropped cleanly. When only one non-shared role is supplied,
+`COMMON_ANCESTOR` passes that role through unchanged.
 
 When multiple non-shared roles are supplied, `NAME` strips all extensions before
 matching (`sample_001.csv` and `sample_001.json` both reduce to `sample_001`),

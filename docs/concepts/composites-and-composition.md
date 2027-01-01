@@ -22,8 +22,8 @@ An ordered list of references concatenates streams without deduplicating them.
 Parameter-dependent loops can build a fixed sequence of calls. Reading the
 contents of a future output to decide the next call is outside this plan model.
 Creator children require static input roles. If a child pairs inputs, use ZIP
-or CROSS_PRODUCT. Submit curators and operations that use NAME or LINEAGE
-grouping at the pipeline level.
+or CROSS_PRODUCT. Submit curators and operations that use NAME,
+ANCESTOR_DESCENDANT, or COMMON_ANCESTOR grouping at the pipeline level.
 
 ## How a composite executes
 

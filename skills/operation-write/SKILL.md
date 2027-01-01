@@ -185,7 +185,8 @@ canonical software recipe. An undeclared tool environment intentionally inherits
 the worker; a missing declared target must fail instead of falling back.
 
 An operation can declare `runner_resources`, `batch_strategy`, and `group_by`
-defaults for its submitted boundary. Keep provider-specific `extra` options
+defaults (`ZIP`, `ANCESTOR_DESCENDANT`, `COMMON_ANCESTOR`, `NAME`, or
+`CROSS_PRODUCT`) for its submitted boundary. Keep provider-specific `extra` options
 (such as `gpu_type`) out of portable operation `runner_resources` defaults so
 local and Slurm runners remain valid. Sparse submission overrides retain omitted
 fields. A composite enclosing the operation chooses its own worker allocation;
