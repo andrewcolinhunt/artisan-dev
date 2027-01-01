@@ -442,7 +442,7 @@ class ArtifactStore:
         if not artifact_ids:
             return {}
 
-        descendant_map = self.provenance.get_direct_descendants(
+        descendant_map = self.provenance.get_direct_descendants_map(
             artifact_ids, target_artifact_type=associated_type
         )
         if not descendant_map:

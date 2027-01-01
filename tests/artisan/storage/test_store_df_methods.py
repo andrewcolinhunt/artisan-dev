@@ -80,7 +80,8 @@ def test_an_edge_recorded_by_several_executions_is_read_once(
     assert provenance.load_backward_map() == {child: [parent]}
     assert provenance.load_forward_map() == {parent: [child]}
     assert provenance.get_direct_ancestors(child) == [parent]
-    assert provenance.get_direct_descendants({parent}) == {parent: [child]}
+    assert provenance.get_direct_descendants(parent) == [child]
+    assert provenance.get_direct_descendants_map({parent}) == {parent: [child]}
     assert provenance.load_edges_df(0, 2).rows() == [(parent, child)]
     roles = provenance.load_edges_df(0, 2, include_roles=True)["source_role"]
     assert sorted(roles) == ["again", "data"]

@@ -213,13 +213,20 @@ class ArtifactIntegrityError(ArtisanError):
 class OutcomeSelectionError(ArtisanError):
     """A requested attempt or output role cannot define the observation population."""
 
-    def __init__(self, message: str, *, field: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        field: str | None = None,
+        hint: str | None = None,
+    ) -> None:
         """Identify an invalid outcome selection."""
         super().__init__(
             code=ErrorCode.OUTCOME_SELECTION_INVALID,
             message=message,
             error_type="validation",
             field=field,
+            hint=hint,
         )
 
 

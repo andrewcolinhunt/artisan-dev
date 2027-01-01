@@ -502,4 +502,4 @@ class TestCustomStepName:
         assert result.step_name == "my_generation_step"
 
         summary = pipeline.finalize()
-        assert summary["steps"][0]["name"] == "my_generation_step"
+        assert summary["steps"][0]["step_name"] == "my_generation_step"

@@ -139,6 +139,7 @@ def artifact_membership(
     step_run_id: str | None = None,
     step_number: int | None = None,
     step_name: str | None = None,
+    all_steps: bool = False,
     role: str | None = None,
     artifact_type: str | None = None,
 ) -> pl.DataFrame:
@@ -166,7 +167,11 @@ def artifact_membership(
         if step_run_id is not None and states and states[0].step_name != step_name:
             msg = "Step attempt does not match the selected step name"
             raise ValueError(msg)
-        states = [state for state in states if state.step_name == step_name]
+        if step_number is None and step_run_id is None and not all_steps:
+            selected_state = select_named_step(states, step_name)
+            states = [selected_state] if selected_state is not None else []
+        else:
+            states = [state for state in states if state.step_name == step_name]
     resolved_run_id = pipeline_run_id or (states[0].pipeline_run_id if states else "")
     if role is None:
         references = _references_for_states(

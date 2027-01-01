@@ -294,7 +294,7 @@ def test_finalize_terminalizes_running_and_queued_cancellations(
     summary = pipeline.finalize()
 
     assert summary["total_steps"] == 2
-    assert [step["name"] for step in summary["steps"]] == ["running", "queued"]
+    assert [step["step_name"] for step in summary["steps"]] == ["running", "queued"]
     assert all(result.status is StepStatus.CANCELLED for result in pipeline)
     assert queued.status is StepStatus.CANCELLED
     assert queued.result().status is StepStatus.CANCELLED

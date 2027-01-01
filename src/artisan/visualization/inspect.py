@@ -170,6 +170,7 @@ def inspect_membership(
     step_name: str | None = None,
     step_number: int | None = None,
     step_run_id: str | None = None,
+    all_steps: bool = False,
     role: str | None = None,
     artifact_type: str | None = None,
     include_metadata: bool = False,
@@ -188,11 +189,16 @@ def inspect_membership(
             root path.
         pipeline_run_id: Exact pipeline run to query. Latest run when omitted
             and ``step_run_id`` is None.
-        step_name: Optional step name filter.
+        step_name: Optional step name filter. Selects the highest current
+            ``step_number`` with this name unless ``step_number``,
+            ``step_run_id``, or ``all_steps=True`` is specified.
         step_number: Optional logical step number filter.
         step_run_id: Optional exact step attempt ID (resolves historical
             attempts on live stores and current attempts on publication
             exports).
+        all_steps: When True, include all current positions matching
+            ``step_name`` instead of only the highest ``step_number``. Cannot
+            be combined with ``step_number`` or ``step_run_id``.
         role: Optional output role filter.
         artifact_type: Optional artifact type filter.
         include_metadata: When True, left-join raw JSON ``metadata`` (``pl.String``)
@@ -209,9 +215,12 @@ def inspect_membership(
     Raises:
         OutcomeSelectionError: If an explicit ``step_run_id`` is unknown,
             mismatched, or unavailable in a ``PublicationExport``.
-        ValueError: If ``files_root`` or ``storage`` is supplied with an
-            already-open ``ArtifactStore``, or if a remote store root is passed.
+        ValueError: If ``all_steps=True`` is combined with ``step_number`` or
+            ``step_run_id``, if ``files_root`` or ``storage`` is supplied with
+            an already-open ``ArtifactStore``, or if a remote store root is
+            passed.
     """
+    _validate_all_steps(all_steps, step_number=step_number, step_run_id=step_run_id)
     store = _open_membership_store(
         store_or_root, files_root=files_root, storage=storage
     )
@@ -230,9 +239,22 @@ def inspect_membership(
         store._read_scope.activate() if store._read_scope is not None else nullcontext()
     )
     with scope_ctx:
+        resolved_step_numbers = [step_number] if step_number is not None else None
+        if step_name is not None and step_number is None and not all_steps:
+            name_map = store.provenance.load_step_name_map(pipeline_run_id)
+            highest = max(
+                (num for num, name in name_map.items() if name == step_name),
+                default=None,
+            )
+            if highest is None:
+                df = pl.DataFrame(schema=ACCEPTED_MEMBERSHIP_SCHEMA)
+                if include_metadata:
+                    df = _attach_artifact_metadata(store, df)
+                return df
+            resolved_step_numbers = [highest]
         df = store.provenance.load_accepted_membership_df(
             pipeline_run_id=pipeline_run_id,
-            step_numbers=[step_number] if step_number is not None else None,
+            step_numbers=resolved_step_numbers,
             step_names=[step_name] if step_name is not None else None,
             artifact_type=artifact_type,
             role=role,
@@ -240,6 +262,14 @@ def inspect_membership(
         if include_metadata:
             df = _attach_artifact_metadata(store, df)
     return df
+
+
+def _validate_all_steps(
+    all_steps: bool, *, step_number: int | None, step_run_id: str | None
+) -> None:
+    if all_steps and (step_number is not None or step_run_id is not None):
+        msg = "all_steps=True cannot be combined with step_number or step_run_id"
+        raise ValueError(msg)
 
 
 def _open_membership_store(
@@ -585,7 +615,7 @@ def inspect_pipeline(
         [
             {
                 "step": item.step_number,
-                "operation": item.name,
+                "operation": item.step_name,
                 "status": item.status.value,
                 "progress": format_step_progress(item),
                 "produced": item.produced,
@@ -825,6 +855,7 @@ def inspect_metrics(
     pipeline_run_id: str | None = None,
     step_name: str | None = None,
     step_run_id: str | None = None,
+    all_steps: bool = False,
     role: str | None = None,
     round_digits: int | None = None,
     storage_options: dict[str, str] | None = None,
@@ -850,10 +881,15 @@ def inspect_metrics(
         pipeline_run_id: Exact run whose accepted metric outputs to inspect.
             None includes metrics across all runs at their origin steps.
         step_name: Optional step name filter (requires ``pipeline_run_id`` or
-            ``step_run_id``).
+            ``step_run_id``). Selects the highest current ``step_number`` with
+            this name unless ``step_number``, ``step_run_id``, or
+            ``all_steps=True`` is specified.
         step_run_id: Exact attempt, including history on live stores or current
             attempts on publication exports. Must match any supplied run, step
             name, or step number.
+        all_steps: When True, include all current positions matching
+            ``step_name`` instead of only the highest ``step_number``. Cannot
+            be combined with ``step_number`` or ``step_run_id``.
         role: Optional output role filter (requires ``pipeline_run_id`` or
             ``step_run_id``).
         round_digits: Decimal places for float rounding, or None (default) to
@@ -869,11 +905,13 @@ def inspect_metrics(
 
     Raises:
         FileNotFoundError: If metrics table doesn't exist.
-        ValueError: If ``step_name`` or ``role`` is passed without
+        ValueError: If ``all_steps=True`` is combined with ``step_number`` or
+            ``step_run_id``, if ``step_name`` or ``role`` is passed without
             ``pipeline_run_id`` or ``step_run_id``, if an explicit attempt is
             unknown or conflicts with run/step/name, or if a flattened metric
             key collides with a reserved identity column.
     """
+    _validate_all_steps(all_steps, step_number=step_number, step_run_id=step_run_id)
     if (step_name is not None or role is not None) and (
         pipeline_run_id is None and step_run_id is None
     ):
@@ -896,6 +934,7 @@ def inspect_metrics(
             step_name=step_name,
             step_number=step_number,
             step_run_id=step_run_id,
+            all_steps=all_steps,
             role=role,
         )
     else:
@@ -913,6 +952,7 @@ def inspect_metrics(
                 step_name=step_name,
                 step_number=step_number,
                 step_run_id=step_run_id,
+                all_steps=all_steps,
                 role=role,
             )
             rows = registered_rows(
@@ -988,6 +1028,7 @@ def _read_metrics_from_store(
     step_name: str | None,
     step_number: int | None,
     step_run_id: str | None,
+    all_steps: bool = False,
     role: str | None,
 ) -> pl.DataFrame:
     from artisan.storage.core.store_read_scope import RetainedStoreReadScope
@@ -1001,6 +1042,7 @@ def _read_metrics_from_store(
                 step_name=step_name,
                 step_number=step_number,
                 step_run_id=step_run_id,
+                all_steps=all_steps,
                 role=role,
             )
             rows = registered_rows(
@@ -1042,9 +1084,19 @@ def _read_metrics_from_store(
                 "role",
             )
         else:
+            resolved_step_numbers = [step_number] if step_number is not None else None
+            if step_name is not None and step_number is None and not all_steps:
+                name_map = store.provenance.load_step_name_map(pipeline_run_id)
+                highest = max(
+                    (num for num, name in name_map.items() if name == step_name),
+                    default=None,
+                )
+                if highest is None:
+                    return pl.DataFrame(schema=_METRICS_IDENTITY_SCHEMA)
+                resolved_step_numbers = [highest]
             raw_mem = store.provenance.load_accepted_membership_df(
                 pipeline_run_id=pipeline_run_id,
-                step_numbers=[step_number] if step_number is not None else None,
+                step_numbers=resolved_step_numbers,
                 step_names=[step_name] if step_name is not None else None,
                 artifact_type="metric",
                 role=role,
@@ -1077,6 +1129,7 @@ def _metric_membership(
     step_name: str | None,
     step_number: int | None,
     step_run_id: str | None,
+    all_steps: bool = False,
     role: str | None,
 ) -> pl.DataFrame:
     membership_schema: dict[str, DataType | DataTypeClass] = {
@@ -1099,7 +1152,7 @@ def _metric_membership(
         )
 
     from artisan.orchestration.engine.retained_artifact_query import _step_output_rows
-    from artisan.storage.core.step_history import read_step_history
+    from artisan.storage.core.step_history import read_step_history, select_named_step
 
     _, attempts = read_step_history(view)
     states = select_attempts(
@@ -1112,7 +1165,11 @@ def _metric_membership(
         if step_run_id is not None and states and states[0].step_name != step_name:
             msg = "Step attempt does not match the selected step name"
             raise ValueError(msg)
-        states = [state for state in states if state.step_name == step_name]
+        if step_number is None and step_run_id is None and not all_steps:
+            selected_state = select_named_step(states, step_name)
+            states = [selected_state] if selected_state is not None else []
+        else:
+            states = [state for state in states if state.step_name == step_name]
 
     usable = {
         state.step_run_id: state.step_number
@@ -1197,6 +1254,7 @@ def inspect_csv(
     pipeline_run_id: str | None = None,
     step_name: str | None = None,
     step_run_id: str | None = None,
+    all_steps: bool = False,
     storage_options: dict[str, str] | None = None,
     fs: AbstractFileSystem | None = None,
     files_root: str | os.PathLike[str] | None = None,
@@ -1215,10 +1273,15 @@ def inspect_csv(
         pipeline_run_id: Exact run whose accepted CSV outputs may match.
             None selects artifacts across all runs by origin step.
         step_name: Optional step name filter (requires ``pipeline_run_id`` or
-            ``step_run_id``).
+            ``step_run_id``). Selects the highest current ``step_number`` with
+            this name unless ``step_number``, ``step_run_id``, or
+            ``all_steps=True`` is specified.
         step_run_id: Exact attempt, including history. Must match any supplied
             run, step name, or step; omitted positions are inferred from this
             attempt.
+        all_steps: When True, include all current positions matching
+            ``step_name`` instead of only the highest ``step_number``. Cannot
+            be combined with ``step_number`` or ``step_run_id``.
         storage_options: Delta-rs storage options for cloud backends.
         fs: Filesystem for existence checks. Local if None.
         files_root: Managed carrier root; required for nonlocal/custom storage.
@@ -1228,10 +1291,13 @@ def inspect_csv(
 
     Raises:
         FileNotFoundError: If CSV table doesn't exist.
-        ValueError: If ``step_name`` is passed without ``pipeline_run_id`` or
-            ``step_run_id``, if no matching artifacts found, content is None,
-            or an explicit attempt is unknown or conflicts with run/step/name.
+        ValueError: If ``all_steps=True`` is combined with ``step_number`` or
+            ``step_run_id``, if ``step_name`` is passed without
+            ``pipeline_run_id`` or ``step_run_id``, if no matching artifacts
+            found, content is None, or an explicit attempt is unknown or
+            conflicts with run/step/name.
     """
+    _validate_all_steps(all_steps, step_number=step_number, step_run_id=step_run_id)
     if step_name is not None and pipeline_run_id is None and step_run_id is None:
         msg = (
             "Filtering inspect_csv by step_name requires pipeline_run_id or step_run_id"
@@ -1251,6 +1317,7 @@ def inspect_csv(
             step_run_id=step_run_id,
             step_number=step_number,
             step_name=step_name,
+            all_steps=all_steps,
             artifact_type="csv",
         )
         selected = view.scan(ArtifactTypeDef.get_table_path("csv")).filter(
@@ -1345,6 +1412,7 @@ def inspect_arrays(
     pipeline_run_id: str | None = None,
     step_name: str | None = None,
     step_run_id: str | None = None,
+    all_steps: bool = False,
     role: str | None = None,
     storage_options: dict[str, str] | None = None,
     fs: AbstractFileSystem | None = None,
@@ -1367,10 +1435,15 @@ def inspect_arrays(
         pipeline_run_id: Exact run whose accepted array outputs to inspect.
             None includes arrays across all runs at their origin steps.
         step_name: Optional step name filter (requires ``pipeline_run_id`` or
-            ``step_run_id``).
+            ``step_run_id``). Selects the highest current ``step_number`` with
+            this name unless ``step_number``, ``step_run_id``, or
+            ``all_steps=True`` is specified.
         step_run_id: Exact attempt, including history. Must match any supplied
             run, step name, or step; omitted positions are inferred from this
             attempt.
+        all_steps: When True, include all current positions matching
+            ``step_name`` instead of only the highest ``step_number``. Cannot
+            be combined with ``step_number`` or ``step_run_id``.
         role: Optional output role filter (requires ``pipeline_run_id`` or
             ``step_run_id``).
         storage_options: Delta-rs storage options for cloud backends.
@@ -1385,11 +1458,13 @@ def inspect_arrays(
 
     Raises:
         ApplicationRegistrationError: If ``artifact_type`` is unknown.
-        ValueError: If ``step_name`` or ``role`` is passed without
+        ValueError: If ``all_steps=True`` is combined with ``step_number`` or
+            ``step_run_id``, if ``step_name`` or ``role`` is passed without
             ``pipeline_run_id`` or ``step_run_id``, if ``artifact_type`` is not
             an ``ArrayArtifact`` subclass, or if an explicit attempt is unknown
             or conflicts with run/step/name.
     """
+    _validate_all_steps(all_steps, step_number=step_number, step_run_id=step_run_id)
     if (step_name is not None or role is not None) and (
         pipeline_run_id is None and step_run_id is None
     ):
@@ -1429,6 +1504,7 @@ def inspect_arrays(
             step_run_id=step_run_id,
             step_number=step_number,
             step_name=step_name,
+            all_steps=all_steps,
             role=role,
             artifact_type=str(artifact_type) if artifact_type is not None else None,
         )

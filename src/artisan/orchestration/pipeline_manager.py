@@ -120,7 +120,7 @@ logger = logging.getLogger(__name__)
 
 class _StepSummary(TypedDict):
     step_number: int
-    name: str
+    step_name: str
     status: str
     skip_reason: str | None
     total: int
@@ -1080,7 +1080,7 @@ class PipelineManager:
                     "steps": [
                         {
                             "step_number": result.step_number,
-                            "name": result.step_name,
+                            "step_name": result.step_name,
                             "status": result.status.value,
                             "skip_reason": result.skip_reason,
                             "total": result.total_count,

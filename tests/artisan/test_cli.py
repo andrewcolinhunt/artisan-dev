@@ -412,7 +412,8 @@ class TestRuns:
         payload = json.loads(capsys.readouterr().out)
         by_id = {item["pipeline_run_id"]: item for item in payload["items"]}
         assert set(by_id) == {"run-a", "run-b"}
-        assert by_id["run-a"]["last_status"] == "skipped"
+        assert by_id["run-a"]["status"] == "skipped"
+        assert by_id["run-a"]["has_failures"] is False
         assert by_id["run-a"]["started_at"]
 
     def test_env_var_fallback(self, tmp_path, capsys, monkeypatch):

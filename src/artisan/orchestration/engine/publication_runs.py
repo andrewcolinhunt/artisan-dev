@@ -494,7 +494,9 @@ def publication_run_status(
     if not states:
         return RunStatus(
             pipeline_run_id=pipeline_run_id,
-            last_status=None,
+            run_name=None,
+            status=None,
+            has_failures=False,
             step_count=0,
             started_at=None,
             ended_at=None,
@@ -541,7 +543,9 @@ def publication_run_status(
         )
     return RunStatus(
         pipeline_run_id=pipeline_run_id,
-        last_status=row["last_status"],
+        run_name=row["run_name"],
+        status=row["status"],
+        has_failures=bool(row["has_failures"]),
         step_count=int(row["step_count"]),
         started_at=_iso(row["started_at"]),
         ended_at=_iso(row["ended_at"]),

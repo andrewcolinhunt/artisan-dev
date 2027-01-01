@@ -274,16 +274,50 @@ class ProvenanceStore:
     @with_read_scope
     def get_direct_descendants(
         self,
-        source_artifact_ids: set[str],
+        artifact_id: str,
+        *,
+        target_artifact_type: str | None = None,
+    ) -> list[str]:
+        """Return direct descendant (target) artifact IDs for one source artifact.
+
+        Trace one step forward in the provenance graph by querying
+        artifact_edges for rows where ``artifact_id`` is the source.
+
+        Args:
+            artifact_id: Source artifact whose children are requested.
+            target_artifact_type: If given, only include descendants
+                of this type (e.g. ``"metric"``).
+
+        Returns:
+            Descendant target artifact IDs. Empty list if no matching
+            direct descendants exist.
+
+        Raises:
+            TypeError: If ``artifact_id`` is not a single ``str``.
+        """
+        if not isinstance(cast("object", artifact_id), str):
+            msg = (
+                "artifact_id must be a single str; "
+                "use get_direct_descendants_map() for a collection of artifact IDs"
+            )
+            raise TypeError(msg)
+        return self.get_direct_descendants_map(
+            (artifact_id,), target_artifact_type=target_artifact_type
+        ).get(artifact_id, [])
+
+    @with_read_scope
+    def get_direct_descendants_map(
+        self,
+        source_artifact_ids: Collection[str],
         target_artifact_type: str | None = None,
     ) -> dict[str, list[str]]:
-        """Return direct descendant artifact IDs for given sources.
+        """Return direct descendant artifact IDs mapped by source artifact ID.
 
         Trace one step forward in the provenance graph by querying
         artifact_edges for rows where the given IDs are the source.
 
         Args:
-            source_artifact_ids: Source IDs to query. An empty set
+            source_artifact_ids: Source IDs to query. An empty collection
                 returns immediately.
             target_artifact_type: If given, only include descendants
                 of this type (e.g. ``"metric"``).
@@ -299,7 +333,8 @@ class ProvenanceStore:
         if isinstance(cast("object", source_artifact_ids), (str, bytes)):
             msg = (
                 "source_artifact_ids must be a collection of artifact IDs, "
-                "not a single string; pass {artifact_id}"
+                "not a single string; use get_direct_descendants(artifact_id) "
+                "or pass [artifact_id]"
             )
             raise TypeError(msg)
         if not source_artifact_ids:

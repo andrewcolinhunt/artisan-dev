@@ -62,7 +62,28 @@ def test_diamond_walks_deduplicate_and_filter_actual_artifact_types(
         b.artifact_id,
         c.artifact_id,
     }
-    assert set(store.get_direct_descendants({a.artifact_id})[a.artifact_id]) == {
+    assert set(store.get_direct_descendants(a.artifact_id)) == {
+        b.artifact_id,
+        c.artifact_id,
+    }
+    assert set(
+        store.get_direct_descendants(a.artifact_id, target_artifact_type="csv")
+    ) == {
+        b.artifact_id,
+        c.artifact_id,
+    }
+    assert (
+        store.get_direct_descendants(a.artifact_id, target_artifact_type="metric") == []
+    )
+    assert set(store.get_direct_descendants_map({a.artifact_id})[a.artifact_id]) == {
+        b.artifact_id,
+        c.artifact_id,
+    }
+    assert set(store.get_direct_descendants_map([a.artifact_id])[a.artifact_id]) == {
+        b.artifact_id,
+        c.artifact_id,
+    }
+    assert set(store.get_direct_descendants_map((a.artifact_id,))[a.artifact_id]) == {
         b.artifact_id,
         c.artifact_id,
     }
@@ -127,7 +148,9 @@ def test_empty_provenance_queries_are_empty(
     assert store.load_backward_map() == store.load_forward_map() == {}
     assert store.load_type_map() == store.load_step_map() == {}
     assert store.get_direct_ancestors("f" * 32) == []
-    assert store.get_direct_descendants({"f" * 32}) == {}
+    assert store.get_direct_descendants("f" * 32) == []
+    assert store.get_direct_descendants_map({"f" * 32}) == {}
+    assert store.get_direct_descendants_map([]) == {}
     assert store.load_step_name_map() == {}
     assert store.load_artifact_ids_by_type("metric") == set()
     membership = store.load_accepted_membership_df()
@@ -464,14 +487,26 @@ def test_accepted_lineage_separates_the_producers_of_equal_content(
     ]
 
 
+@pytest.mark.parametrize("bad_input", [{"a" * 32}, ["a" * 32], ("a" * 32,), b"a" * 32])
+def test_get_direct_descendants_rejects_non_string_and_points_to_map(
+    backend_committer: RetainedCommitter,
+    bad_input: object,
+) -> None:
+    store = _store(backend_committer)
+    with pytest.raises(TypeError, match=r"single str.*get_direct_descendants_map"):
+        store.get_direct_descendants(bad_input)  # type: ignore[arg-type]
+
+
 @pytest.mark.parametrize("bad_input", ["a" * 32, "", b"a" * 32, b""])
-def test_get_direct_descendants_rejects_single_string_or_bytes(
+def test_get_direct_descendants_map_rejects_single_string_or_bytes(
     backend_committer: RetainedCommitter,
     bad_input: str | bytes,
 ) -> None:
     store = _store(backend_committer)
-    with pytest.raises(TypeError, match=r"collection of artifact IDs.*\{artifact_id\}"):
-        store.get_direct_descendants(bad_input)  # type: ignore[arg-type]
+    with pytest.raises(
+        TypeError, match=r"collection of artifact IDs.*get_direct_descendants"
+    ):
+        store.get_direct_descendants_map(bad_input)  # type: ignore[arg-type]
 
 
 def test_provenance_store_accepts_pathlike_roots(tmp_path) -> None:

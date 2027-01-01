@@ -376,7 +376,7 @@ def test_publication_v1_legacy_curator_bundle_decodes_cleanly(tmp_path: Path) ->
     assert list_runs(publication)["pipeline_run_id"].to_list() == [run_id]
     status = run_status(publication, pipeline_run_id=run_id)
     assert len(status.steps) == 1
-    assert status.steps[0].name == "curator_step"
+    assert status.steps[0].step_name == "curator_step"
     store = publication.open_store()
     assert store.provenance.load_edges_df(0, 10).height == 1
     with store._read_scope.activate():

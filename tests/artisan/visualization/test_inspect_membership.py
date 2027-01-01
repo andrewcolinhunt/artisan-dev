@@ -172,3 +172,75 @@ def test_inspect_membership_validation_errors(tmp_path: Path) -> None:
         inspect_membership(store, files_root=str(tmp_path / "files"))
     with pytest.raises(ValueError, match="Remote pipeline store"):
         inspect_membership("s3://bucket/delta")
+    with pytest.raises(ValueError, match="all_steps=True"):
+        inspect_membership(delta_root, all_steps=True, step_number=0)
+    with pytest.raises(ValueError, match="all_steps=True"):
+        inspect_membership(delta_root, all_steps=True, step_run_id="a" * 32)
+    with pytest.raises(ValueError, match="all_steps=True"):
+        inspect_membership(delta_root, step_name="gen", all_steps=True, step_number=0)
+
+
+def test_inspect_membership_repeated_step_name_defaults_to_highest_and_no_fallback(
+    tmp_path: Path,
+) -> None:
+    delta_root = tmp_path / "delta"
+    c1 = _csv(1, step=1, name="step1.csv")
+    c2 = _csv(2, step=2, name="step2.csv")
+
+    # Run 1: step 1 succeeded, step 2 succeeded with same step_name
+    commit_inspection_attempt(
+        delta_root, run_id="run-ok", number=1, name="transform", outputs={"data": [c1]}
+    )
+    commit_inspection_attempt(
+        delta_root, run_id="run-ok", number=2, name="transform", outputs={"data": [c2]}
+    )
+    # Run 2: step 1 succeeded, step 2 FAILED with same step_name (must not fall back!)
+    commit_inspection_attempt(
+        delta_root,
+        run_id="run-fail-retry",
+        number=1,
+        name="transform",
+        outputs={"data": [c1]},
+    )
+    commit_inspection_attempt(
+        delta_root,
+        run_id="run-fail-retry",
+        number=2,
+        name="transform",
+        status="failed",
+        error="retry boom",
+    )
+
+    store = ArtifactStore(str(delta_root))
+    publication = export_publication(store, tmp_path / "bundle", redact=())
+
+    for source in (delta_root, store, publication):
+        latest_only = inspect_membership(
+            source, pipeline_run_id="run-ok", step_name="transform"
+        )
+        assert latest_only["step_number"].to_list() == [2]
+        assert latest_only["artifact_id"].to_list() == [c2.artifact_id]
+
+        all_matching = inspect_membership(
+            source, pipeline_run_id="run-ok", step_name="transform", all_steps=True
+        )
+        assert all_matching["step_number"].to_list() == [1, 2]
+        assert all_matching["artifact_id"].to_list() == [c1.artifact_id, c2.artifact_id]
+
+        failed_retry = inspect_membership(
+            source,
+            pipeline_run_id="run-fail-retry",
+            step_name="transform",
+            include_metadata=True,
+        )
+        assert failed_retry.is_empty()
+        assert failed_retry.columns == [*list(ACCEPTED_MEMBERSHIP_SCHEMA), "metadata"]
+
+        failed_retry_all = inspect_membership(
+            source,
+            pipeline_run_id="run-fail-retry",
+            step_name="transform",
+            all_steps=True,
+        )
+        assert failed_retry_all["step_number"].to_list() == [1]
+        assert failed_retry_all["artifact_id"].to_list() == [c1.artifact_id]

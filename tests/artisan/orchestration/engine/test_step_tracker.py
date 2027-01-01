@@ -254,7 +254,7 @@ def test_run_rollup_keeps_first_pending_time_and_active_end(tmp_path: Path) -> N
     tracker.create_attempt(_record())
     pending_at = tracker.current_state("a" * 32).timestamp
     row = list_retained_runs(tracker.committer).row(0, named=True)
-    assert row["last_status"] == "pending"
+    assert row["status"] == "pending"
     assert row["step_count"] == 1
     assert row["ended_at"] is None
     tracker.transition("a" * 32, StepStatus.PENDING, StepStatus.RUNNING)
@@ -268,5 +268,5 @@ def test_run_rollup_keeps_first_pending_time_and_active_end(tmp_path: Path) -> N
     tracker.committer.invalidate_handles()
     row = list_retained_runs(tracker.committer).row(0, named=True)
     assert row["started_at"] == pending_at
-    assert row["last_status"] == "running"
+    assert row["status"] == "running"
     assert row["ended_at"] is None

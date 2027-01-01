@@ -101,7 +101,7 @@ def test_sequence_named_outputs_and_resume_use_logical_step_positions(
     }
     assert set(summary["steps"][0]) == {
         "step_number",
-        "name",
+        "step_name",
         "status",
         "skip_reason",
         "total",
