@@ -29,7 +29,9 @@ _QUALIFICATION_APP = _REPO_ROOT / "tests" / "qualification" / "modal" / "applica
 _PINNED_PACKAGES = (
     "modal",
     "cloudpickle",
+    "deltalake",
     "polars",
+    "pyarrow",
     "pydantic",
     "pydantic-core",
 )
