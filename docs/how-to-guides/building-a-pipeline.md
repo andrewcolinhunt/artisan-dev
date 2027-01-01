@@ -201,13 +201,18 @@ these same methods. A curator with output roles discovered during execution
 requires `future.result().output(role)` for those roles.
 
 ```python
-generated = pipeline.submit(DataGenerator, name="generate", params={"count": 100})
-pipeline.submit(
-    DataTransformer,
-    name="transform",
-    inputs={"dataset": generated.output("datasets")},
-)
-summary = pipeline.finalize()
+with PipelineManager.create(
+    name="async_pipeline",
+    delta_root=str(run_root / "delta"),
+    staging_root=str(run_root / "staging"),
+) as pipeline:
+    generated = pipeline.submit(DataGenerator, name="generate", params={"count": 100})
+    pipeline.submit(
+        DataTransformer,
+        name="transform",
+        inputs={"dataset": generated.output("datasets")},
+    )
+# __exit__ waits for pending futures and calls finalize() automatically.
 ```
 
 ### Context-manager form
@@ -312,9 +317,10 @@ filtered = pipeline.run(
 ```
 
 `"passthrough"` names both the input and output role. `Filter` follows provenance
-to match this run's metrics to inputs. Each artifact must meet every criterion.
-See the [Filter guide](writing-curator-operations.md#filter) for metrics from
-another run, matching rules, and threshold previews.
+to match this run's metrics to inputs, and also supports 0-hop self-filtering
+when `MetricArtifact`s are passed directly as `passthrough`. Each artifact must
+meet every criterion. See the [Filter guide](writing-curator-operations.md#filter)
+for metrics from another run, matching rules, and threshold previews.
 
 ### Fix misplaced pairs
 
@@ -463,7 +469,11 @@ Within one manager, a downstream submission waits for a pending source future.
 A source owned by another manager must already be terminal with resolved worker
 ownership. Wait on that source's `.result()` before submitting the consumer if
 needed. A consumer never takes over or cancels the other run's workers.
-Different stores require an explicit import rather than an output reference.
+Different stores require an explicit import via `IngestPipelineStep` rather
+than an output reference. Its dynamic output roles are named after each imported
+artifact's singular `artifact_type` (for example, `"csv"` or `"metric"`),
+accessed via `result.output(artifact_type)`; see
+[IngestPipelineStep](writing-curator-operations.md#ingestpipelinestep).
 
 ### Resume a previous run
 
@@ -482,8 +492,12 @@ pipeline = PipelineManager.resume(
 )
 ```
 
-`resume()` restores retained step results and appends new steps after the
-existing positions. Pass `pipeline_run_id="..."` to select a specific run.
+`resume()` is append-only: it restores retained step results and appends new or
+retried steps starting after the highest existing step number
+(`max(step_number) + 1`), rather than overwriting earlier step positions in
+place. When a step name repeats after a retry, `pipeline.output(name, role)`
+selects the highest matching `step_number` (pass `step_number=` to pin an
+earlier position). Pass `pipeline_run_id="..."` to select a specific run.
 Omitting it selects the run with the latest step update. Pass `name="..."` to
 override the display name. Supply any custom cache or failure policy again for
 new submissions.

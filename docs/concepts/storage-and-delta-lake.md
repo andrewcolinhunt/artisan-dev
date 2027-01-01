@@ -11,7 +11,7 @@ records when the complete result is safe to read.
 Every Artisan store contains `_artisan/store.json` with the exact manifest:
 
 ```json
-{"format":"artisan.store","version":7}
+{"format":"artisan.store","version":8}
 ```
 
 The Artisan store records output occurrences, their lineage and associations,
@@ -428,6 +428,7 @@ commits while preserving all committed, failed, and replayable inputs.
 
 ---
 
+(compaction-and-maintenance)=
 ## Compaction and maintenance
 
 Repeated appends create small Parquet files. Artisan automatically writes Delta
@@ -492,6 +493,71 @@ Delta-compatible tools remain useful for physical inspection. Direct
 filter and artifact validation. Their rows are not necessarily accepted
 results, especially after an interrupted commit. Per-table version history also
 does not reconstruct a complete historical run or its external files.
+
+When querying the Delta tables directly with Polars, resolve accepted outputs
+top-down through `orchestration/steps`, `orchestration/units`, and
+`provenance/occurrences` instead of scanning `artifacts/` tables unscoped:
+
+```python
+from pathlib import Path
+
+import polars as pl
+
+delta_root = Path("runs/delta")
+run_id = "<pipeline_run_id>"
+
+steps = (
+    pl.scan_delta(str(delta_root / "orchestration/steps"))
+    .filter(pl.col("pipeline_run_id") == run_id)
+    .sort("state_sequence")
+    .group_by("step_run_id")
+    .last()
+    .sort("timestamp")
+    .group_by("step_number")
+    .last()
+    .filter(pl.col("status").is_in(["succeeded", "partial"]))
+    .select("step_run_id", "step_number", "step_name")
+)
+units = (
+    pl.scan_delta(str(delta_root / "orchestration/units"))
+    .filter(pl.col("status").is_in(["completed", "reused"]))
+    .join(steps, on="step_run_id", how="inner")
+    .select(
+        "step_number",
+        "step_name",
+        "unit_id",
+        pl.coalesce("reused_from_unit_id", "unit_id").alias("source_unit_id"),
+    )
+)
+outputs = (
+    pl.scan_delta(str(delta_root / "provenance/occurrences"))
+    .filter(pl.col("kind") == "output")
+    .join(units, on="unit_id", how="inner")
+    .select(
+        "step_number",
+        "step_name",
+        "role",
+        "artifact_id",
+        "artifact_type",
+        "source_unit_id",
+    )
+)
+metrics = (
+    outputs.filter(pl.col("artifact_type") == "metric")
+    .join(
+        pl.scan_delta(str(delta_root / "artifacts/metrics")),
+        on="artifact_id",
+        how="inner",
+    )
+    .collect()
+)
+```
+
+`pl.coalesce("reused_from_unit_id", "unit_id")` maps both newly completed
+(`status == "completed"`) and cache-hit (`status == "reused"`) units back to
+the original executing `unit_id`. Prefer Artisan's own readers
+(`inspect_membership`, `inspect_metrics`, `ArtifactStore`) whenever you want
+top-down snapshot pinning and content-hash verification.
 
 See [Inspect Pipeline Results and Provenance](../how-to-guides/inspecting-provenance.md)
 for supported readers and run selection, and

@@ -152,6 +152,12 @@ performs no installation. Choose the packaging tier that fits the dependency:
    beneath that manifest root. Artisan materializes unselected local `.whl`
    paths as 0-byte placeholders so each environment bundles only its selected
    wheels, while re-locking updates all environments in that manifest together.
+4. **Pure-Python overlays on an existing locked base:** pass
+   `Environment.from_pixi(base_manifest, name="default", extra_packages=(pkg_dir,))`
+   for local pure-Python PEP 517 packages (`hatchling`, `setuptools`,
+   `flit_core`, `uv_build`, etc.) whose dependencies are already in the base
+   `pixi.lock`. Bare `PYTHONPATH` works for `artisan op list/describe` and
+   standalone readers, not for pipeline workers.
 
 See [environments and hygiene](references/environments-and-hygiene.md).
 
@@ -189,7 +195,11 @@ prepare with the same effective overrides.
 
 ## Package and verify
 
-Put application definitions in importable installed modules. Supply trusted
+Put application definitions in importable installed modules (or layer a
+pure-Python local package onto a locked base environment with
+`Environment.from_pixi(..., extra_packages=(pkg_dir,))` instead of relying on
+bare `PYTHONPATH`, which only works for `artisan op list/describe` and
+standalone readers, not pipeline workers). Supply trusted
 initializer modules through `application_modules` to pipeline create/resume and
 runner preparation when registrations are needed. Workers verify that code's
 software coverage before decoding live calls; a driver-only import or a stored

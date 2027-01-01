@@ -39,17 +39,26 @@ with PipelineManager.create(
 ```
 
 - **Exact output references:** Wire steps with `StepResult.output(role)` or
-  `StepFuture.output(role)`. `pipeline.output(name, role)` selects the current
-  attempt at the highest matching `step_number` (pass `step_number=` to pin a
-  position).
+  `StepFuture.output(role)`. `pipeline.output(name, role)` selects the highest
+  matching `step_number` (including after append-only `resume()` retries at
+  `max(step_number) + 1`; pass `step_number=` to pin a position). Read the run
+  ID from `pipeline.config.pipeline_run_id` and skip reasons from
+  `StepResult.metadata["skip_reason"]` or `finalize()["steps"][i]["skip_reason"]`.
 - **Cross-run reuse in the same store:** Use
   `pipeline.get_step(step_number, pipeline_run_id=...).output(role)`. Lookup is
   read-only and does not resume the source run. Wait on any pending future owned
   by another manager before submitting consumers.
-- **Ingestion:** Bring external files into the store with a curator such as
-  `IngestCSV` or `IngestFiles` (`artisan.operations.curator`). Cross-store
-  `IngestPipelineStep` requires local source roots and local storage
-  (`require_local_storage()` rejects remote store URIs).
+- **Ingestion:** Bring external files into the store with a concrete curator
+  such as `IngestCSV` (`artisan.operations.curator`); `IngestFiles` is an
+  abstract base class for custom ingesters and is not directly runnable. Pass a
+  raw path list directly as shorthand (`pipeline.run(IngestCSV, inputs=[str(p) for p in paths])`).
+  Cross-store `IngestPipelineStep` requires local source roots and local storage
+  (`require_local_storage()` rejects remote store URIs); its dynamic output
+  roles are named after singular `artifact_type` (for example, `"csv"` or
+  `"metric"`), accessed via `result.output(artifact_type)`.
+- **Filter self-matching:** `Filter` matches descendant metrics by lineage and
+  also supports 0-hop self-filtering when `MetricArtifact`s are passed directly
+  as `passthrough`.
 - **Direct unpersisted calls:** Use `run_operation` or `Executor` from
   `artisan.execution` for exploratory loops that do not need a durable store.
 
@@ -70,6 +79,26 @@ with PipelineManager.create(
   or `tool_backend="apptainer"` (with `ApptainerRuntime(...)` and a base image).
 - Set `PIXI_OFFLINE=true` to restrict native Pixi preparation to already cached
   packages.
+
+For local pure-Python PEP 517 packages (`hatchling`, `setuptools`, `flit_core`,
+`uv_build`, etc.) whose dependencies are already satisfied by the base
+`pixi.lock`, layer them onto the base worker environment with `extra_packages`
+instead of modifying `pixi.lock`:
+
+```python
+from pathlib import Path
+
+from artisan.orchestration.runners import LocalRunner
+from artisan.schemas import Environment
+
+worker_env = Environment.from_pixi(
+    Path("/abs/path/to/base/pyproject.toml"),
+    name="default",
+    extra_packages=(Path("/abs/path/to/my_experiment"),),
+)
+runner = LocalRunner(environment=worker_env)
+runner.prepare(MyOperation)
+```
 
 ### Batching and overrides
 

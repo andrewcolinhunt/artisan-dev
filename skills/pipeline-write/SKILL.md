@@ -52,7 +52,10 @@ choices. Do not turn a local script request into a provider deployment.
 Use `LocalRunner` from `artisan.orchestration.runners` or an installed provider's
 actual runner instance. `LocalRunner()` observes the current Python environment;
 it does not claim a locked software identity, so persistent cache reuse is disabled.
-Pass a canonical worker `Environment` when qualified prepared software is needed.
+Pass a canonical worker `Environment` when qualified prepared software is needed;
+for local pure-Python packages whose dependencies are already in the base
+`pixi.lock`, layer them with `Environment.from_pixi(..., extra_packages=(pkg_dir,))`
+instead of mutating `pixi.lock`.
 Operation declarations independently select their command environments.
 
 Call the chosen runner's preparation methods for the definitions and effective
@@ -90,14 +93,17 @@ deployment.
 
 Import `PipelineManager` from `artisan.orchestration`. Create a run with explicit
 `name`, `delta_root`, and `staging_root`; supply working/files roots and storage
-configuration when needed. Prefer a context manager, or call `finalize()` after
-the last submission. Do not delete scratch while ownership remains unresolved.
+configuration when needed. Read the active run's ID from
+`pipeline.pipeline_run_id` (also returned in `finalize()["pipeline_run_id"]`).
+Prefer a context manager, or call `finalize()`
+after the last submission. Do not delete scratch while ownership remains unresolved.
 
 Wire named roles with `StepResult.output(role)` or `StepFuture.output(role)`.
-`pipeline.output(name, role)` selects the current attempt at the highest
-matching logical step number. Pass `step_number` to require a position. References
-carry their store and exact upstream attempt from creation; they do not follow
-later retries or get reinterpreted using the receiving run's step numbers.
+`pipeline.output(name, role)` selects the highest matching `step_number` (when a
+step name repeats — including after append-only `resume()` retries). Pass
+`step_number` to require a specific position. References carry their store and
+exact upstream step attempt from creation; they do not follow later retries or
+get reinterpreted using the receiving run's step numbers.
 
 Use a completed result from another run directly when it belongs to the same
 authoritative store. To retrieve a saved result, use
@@ -113,18 +119,22 @@ assuming a returned future or process exit means success.
 For curator roles discovered during execution, use `future.result().output(role)`;
 the future itself exposes only the roles declared at submission.
 
-Raw file paths enter through ingestion. Registration captures full managed bytes
+Raw file paths enter through ingestion (use concrete ingesters like `IngestCSV`;
+`IngestFiles` is an abstract base class). Registration captures full managed bytes
 before curator admission. Creators consume artifact inputs or upstream references,
 not unregistered paths. Cross-store `IngestPipelineStep` requires local source
 roots and local storage (`require_local_storage()` rejects remote store URIs);
-supply explicit local source roots and do not alter identifiers behind semantic
-references.
+its dynamic output roles are named after singular `artifact_type` (e.g., `"csv"`,
+`"metric"`). Supply explicit local source roots and do not alter identifiers
+behind semantic references. `Filter` also supports 0-hop self-filtering when
+`MetricArtifact`s are passed directly as `passthrough`.
 
 Omit an input role to use its declared fixed artifacts, if any. Supply an empty
 list to select no artifacts for that role. A step whose inputs are all empty, or
 that pairs an empty input with another, is skipped. Its `output(role)` still wires
 later steps and selects nothing; independent steps run. `finalize()` counts skips
-as success, so check each step's `skip_reason` when an empty result matters.
+as success, so check `StepResult.skip_reason` or
+`summary["steps"][i]["skip_reason"]` when an empty result matters.
 Preserve ordered duplicates unless the selected curator deliberately deduplicates.
 
 ## Apply execution controls at the boundary
@@ -177,7 +187,10 @@ must not be interpreted as accepted output or safe scratch removal.
 
 Use `create` for a new run, including rerunning a script against existing content;
 `create` never adopts orphan staging. Use `resume` with an explicit run ID when
-appending to a particular run. When `recover_staging=True` (the default) and
+appending to a particular run. `resume` is append-only: retried or resubmitted
+steps append at `max(step_number) + 1` rather than overwriting an earlier step
+position, and `pipeline.output(name, role)` selects the highest matching
+`step_number`. When `recover_staging=True` (the default) and
 this process holds the OS writer lock, `resume` finishes previously claimed
 commits, verifies and adopts valid sealed results for an interrupted
 non-cancelled step, publishes the step if every unit settles, and closes

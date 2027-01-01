@@ -73,21 +73,24 @@ queries inspect physical rows and can include incomplete writes; see
 
 ## Read metrics and data
 
-`inspect_metrics` is a display-oriented helper that strips trailing `_metrics`
-from names, omits artifact IDs and metadata, and rounds floats by default:
+`inspect_metrics` returns a flattened Polars DataFrame with leading identity
+columns (`name`, `step`, `role`, `artifact_id`, and `origin_step_number`),
+strips trailing `_metrics` from `name`, omits artifact metadata, and preserves
+exact unrounded floats by default (`round_digits=None`; pass an integer only
+when rounding for display):
 
 ```python
-# All metrics accepted by this run.
+# All metrics accepted by this run (exact unrounded floats by default).
 metrics = inspect_metrics(delta_root, pipeline_run_id=run_id)
 
-# Metrics at one logical step, with custom rounding (or round_digits=None to disable rounding).
+# Metrics at one logical step, rounded to 4 decimal places for display.
 metrics_at_step = inspect_metrics(
     delta_root, step_number=2, pipeline_run_id=run_id, round_digits=4
 )
 ```
 
-For exact, unrounded tables with `artifact_id`, `role`, `origin_step_number`,
-and selected metadata columns, read one step role with
+For explicit `metadata_keys` columns, strict numeric path validation, tidy
+layout, or per-path status/reason columns, read one step role with
 `read_metric_observations` and convert it with `.to_dataframe()`:
 
 ```python
@@ -249,7 +252,9 @@ membership = store.provenance.load_accepted_membership_df(
 )
 anchor_ids = membership["artifact_id"]
 
-# Single-scan batch walks returning [artifact_id, ancestor_id/descendant_id, type, min_hops].
+# Single-scan batch walks returning:
+#   trace_ancestors_df:   [artifact_id, ancestor_id, ancestor_type, min_hops]
+#   trace_descendants_df: [artifact_id, descendant_id, descendant_type, min_hops]
 ancestors = store.provenance.trace_ancestors_df(anchor_ids)
 metrics = store.provenance.trace_descendants_df(
     anchor_ids,
@@ -311,8 +316,25 @@ table = project_lineage(
 )
 ```
 
-Key guarantees of `project_lineage`:
+Key guarantees and emitted columns of `project_lineage`:
 
+- **Column names:** Anchor columns are unprefixed: `artifact_id`,
+  `artifact_type`, `role`, `step_number`, `step_name`, `origin_step_number`,
+  `original_name` (when `anchor.include_name=True`, the default), and
+  `meta::<key>` for `anchor.metadata_keys`. Each ancestor or descendant hop
+  adds `<alias>::artifact_id`, `<alias>::original_name` (when
+  `include_name=True`), `<alias>::step_number` and `<alias>::step_name` (when
+  `include_step=True`), `<alias>::meta::<key>`, and flattened metric columns
+  (`<alias>::<metric_key>` or `<alias>::<metric_key>__json`).
+- **Passthrough steps and pre-admission `file_ref`s:** Passthrough curators
+  (`Filter`, `Merge`) preserve `artifact_id` and `origin_step_number` without
+  creating a new artifact or self-edge, so targeting the passthrough's
+  producing step as an `AncestorSpec` from the passthrough anchor returns
+  `null`. Similarly, `FileRefArtifact` inputs registered from raw paths before
+  an `IngestCSV` step have no step output row, so targeting a step on
+  `AncestorSpec` returns `null`; omit step selectors
+  (`AncestorSpec(artifact_type="file_ref")`) or use
+  `store.provenance.get_direct_ancestors` / `artisan provenance`.
 - **Fail-fast cardinality:** Projections default to `multi="error"` and raise
   `LineageAmbiguityError` naming the alias, offending anchors, and conflicting
   `(step_number, step_name, role)` matches whenever an anchor resolves to more

@@ -194,6 +194,25 @@ enter scientific cache keys. Cache hits do not spawn workers or write new
 `execution.json` files; diagnostics remain attached to the original producing
 execution. `PublicationExport` omits `_artisan/diagnostics/`.
 
+Read the validated `DeliveryDiagnostics` record — including captured command
+`stdout`/`stderr` in `invocations[i].tool_output` — with
+`inspect_delivery_diagnostics()`:
+
+```python
+from artisan.visualization import inspect_delivery_diagnostics
+
+diag = inspect_delivery_diagnostics(delta_root, execution_run_id)
+if diag is not None:
+    for invocation in diag.invocations:
+        print(invocation.call_path, invocation.operation_name)
+        print(invocation.tool_output)
+```
+
+Use `inspect_delivery_diagnostics()` when you need captured command output:
+`inspect_commands()` omits `tool_output`, and `inspect_worker_log()` returns
+`None` for normal local runs that do not write separate provider logs under
+`_artisan/worker_logs/`.
+
 ## Monitor in-step progress
 
 Inspect durable unit-level progress and live elapsed time while a step is

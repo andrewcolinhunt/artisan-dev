@@ -562,6 +562,10 @@ assert filtered.metadata["diagnostics"]["total_passed"] == 1
 Use field names such as `score`, or dotted names such as `quality.score` for
 nested values. Operators are `gt`, `ge`, `lt`, `le`, `eq`, and `ne`.
 
+`Filter` declares `cacheable = False`, so it always runs and reports
+`operation_not_cacheable` in `cache_reuse` (not `searched_store`). A downstream
+step is still reused when `Filter` emits the same artifacts in the same order.
+
 #### Choose which metrics are used
 
 `Filter` uses metrics that its own run accepted before the filter step. Other
@@ -603,6 +607,8 @@ change which metrics belong to an artifact.
 #### How metrics match artifacts
 
 A metric belongs to its nearest ancestors among the artifacts being filtered.
+When `MetricArtifact`s themselves are passed directly as `passthrough`, each
+metric matches itself at 0 hops (self-filtering).
 Several artifacts can share one metric when their scores are equal. The filter
 follows the steps that led to each metric. If two steps made equal artifacts from
 different parents, a metric counts only for the parents of the one that was scored.
@@ -709,7 +715,10 @@ Each invocation reads the source again, even when its parameters match an
 earlier import. Restoring an already accepted destination step with `resume()`
 restores that result; submit a new ingest step or run to observe source changes.
 Imported artifacts become destination roots, with their immediate source run
-and artifact identity in `metadata.imported_from`. The execution's
+and artifact identity in `metadata.imported_from`. Dynamic output roles are
+named after each imported artifact's singular `artifact_type` (for example,
+`"csv"` or `"metric"`), accessed on the completed `StepResult` via
+`result.output(artifact_type)`. The execution's
 `ingest_source` metadata records which source attempts contributed.
 
 External file content is verified and copied into destination-owned storage.
@@ -724,6 +733,60 @@ For example, a config containing `{"$artifact": X}` still requires the exact
 artifact X in the destination. Importing a CSV alongside that config creates a
 new CSV identity, so it does not satisfy the reference to X. Unresolved required
 references reject the import without publishing its outputs.
+
+### ConsolidateAppendables
+
+Each `AppendableArtifact` represents one independently addressed JSONL record
+inside a shared JSONL file. When parallel workers write separate per-worker
+JSONL files, `ConsolidateAppendables` copies every distinct record into one
+combined file under `files_root/<step_number>/combined.jsonl` and emits
+consolidated `AppendableArtifact` drafts pointing to the combined path. Because
+an `AppendableArtifact`'s identity depends on its record ID, digest, and byte
+size rather than its file location, consolidation preserves each record's
+`artifact_id`:
+
+```python
+from artisan.operations.curator import ConsolidateAppendables
+from artisan.operations.examples import AppendableGenerator
+
+generated = pipeline.run(
+    AppendableGenerator,
+    name="generate_records",
+    params={"count": 10, "num_files": 2, "seed": 42},
+)
+consolidated = pipeline.run(
+    ConsolidateAppendables,
+    name="consolidate",
+    inputs={"records": generated.output("records")},
+)
+# Output role: "records" → consolidated.output("records")
+```
+
+### DeclareLineage
+
+Declare directed `parents` → `children` provenance edges between two already
+finalized artifact streams without creating new artifacts. The `children`
+stream passes through unchanged under the `"children"` output role, and later
+steps see the declared parent edges. `params={"pairing": ...}` is required
+(`GroupByStrategy.ZIP`, `GroupByStrategy.NAME`, or
+`GroupByStrategy.CROSS_PRODUCT`; `GroupByStrategy.LINEAGE` is rejected because
+`DeclareLineage` creates lineage rather than consuming it):
+
+```python
+from artisan.operations.curator import DeclareLineage
+from artisan.schemas import GroupByStrategy
+
+linked = pipeline.run(
+    DeclareLineage,
+    name="link_streams",
+    inputs={
+        "parents": parents_step.output("datasets"),
+        "children": children_step.output("datasets"),
+    },
+    params={"pairing": GroupByStrategy.NAME},
+)
+# Output role: "children" → linked.output("children")
+```
 
 ---
 
