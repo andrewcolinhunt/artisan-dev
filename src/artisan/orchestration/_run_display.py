@@ -13,6 +13,7 @@ from artisan.orchestration._display_failures import (
     FailureSummary,
     failure_cause,
     summarize_failures,
+    truncate_display_text,
 )
 from artisan.orchestration._run_output import RunOutput, StepRow
 from artisan.schemas.execution.assignment import DeliveryIdentity
@@ -128,7 +129,7 @@ class StepProgress:
                 example = f"unit {index}"
             self.first_message = (
                 ("Step error: " if step_error else "First failure observed: ")
-                + (f"{example[:120]} · " if example else "")
+                + (f"{truncate_display_text(example, 120)} · " if example else "")
                 + label
             )
         with suppress(Exception):

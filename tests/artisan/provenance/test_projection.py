@@ -632,3 +632,141 @@ def test_project_lineage_multi_parent_from_ancestor_rows_and_list(
         m1.artifact_id,
         m2.artifact_id,
     }
+
+
+def test_project_lineage_auto_flattens_metric_hops_without_explicit_artifact_type(
+    refold_fixture: tuple[ArtifactStore, dict[str, str]],
+    tmp_path: Path,
+) -> None:
+    store, ids = refold_fixture
+
+    # DescendantSpec omitting artifact_type still flattens metric columns by default.
+    df = project_lineage(
+        store,
+        anchor=AnchorSpec(pipeline_run_id="run-1", step_name="refold"),
+        descendants={
+            "pred": DescendantSpec(step_name="refold_score", stop_at_types=("csv",)),
+            "rmsd": DescendantSpec(
+                step_name="alignment_rmsd",
+                edge_source_role="mobile",
+                metric_names=["backbone_rmsd"],
+            ),
+            "unflattened": DescendantSpec(
+                step_name="alignment_rmsd",
+                edge_source_role="mobile",
+                flatten_metrics=False,
+            ),
+        },
+    )
+    assert "pred::nested.confidence" in df.columns
+    assert "rmsd::backbone_rmsd" in df.columns
+    assert "unflattened::backbone_rmsd" not in df.columns
+    assert df.filter(pl.col("artifact_id") == ids["refold_s1"])[
+        "rmsd::backbone_rmsd"
+    ].to_list() == [pytest.approx(0.412345678901234, abs=1e-15)]
+
+    # multi="list" without explicit artifact_type collects IDs without failing.
+    list_df = project_lineage(
+        store,
+        anchor=AnchorSpec(pipeline_run_id="run-1", step_name="design"),
+        descendants={
+            "rmsd_ids": DescendantSpec(
+                step_name="alignment_rmsd",
+                edge_source_role="reference",
+                multi="list",
+            ),
+        },
+    )
+    assert list_df.schema["rmsd_ids::artifact_id"] == pl.List(pl.String)
+    assert "rmsd_ids::backbone_rmsd" not in list_df.columns
+
+    # AncestorSpec omitting artifact_type also auto-flattens metric-only ancestors,
+    # while mixed-type hops do not flatten.
+    mix_root = tmp_path / "mixed"
+    committer = inspection_store(mix_root)
+    m_anc = _metric({"alpha": 3.5}, "m_anc.json", 0)
+    c_anc = _csv("c0", "c_anc.csv", 0)
+    leaf = _csv("leaf", "leaf.csv", 1)
+    commit_inspection_attempt(
+        str(mix_root),
+        committer=committer,
+        run_id="mix-run",
+        number=0,
+        name="sources",
+        outputs={"m": [m_anc], "c": [c_anc]},
+    )
+    commit_inspection_attempt(
+        str(mix_root),
+        committer=committer,
+        run_id="mix-run",
+        number=1,
+        name="consume",
+        inputs={"m": [m_anc], "c": [c_anc]},
+        outputs={"out": [leaf]},
+    )
+    mix_store = ArtifactStore(mix_root, files_root=committer.files_root)
+
+    anc_df = project_lineage(
+        mix_store,
+        anchor=AnchorSpec(pipeline_run_id="mix-run", step_name="consume"),
+        ancestors={
+            "metric_parent": AncestorSpec(step_name="sources", role="m"),
+            "all_parents": AncestorSpec(step_name="sources", multi="rows"),
+        },
+    )
+    assert anc_df["metric_parent::alpha"].to_list() == [3.5, 3.5]
+    assert "all_parents::alpha" not in anc_df.columns
+
+
+def test_project_lineage_ambiguity_labels_non_output_ancestor_with_origin_step_number(
+    tmp_path: Path,
+) -> None:
+    from artisan.schemas import FileRefArtifact
+    from artisan.utils.hashing import compute_content_digest
+
+    delta_root = tmp_path / "store"
+    committer = inspection_store(delta_root)
+    raw_file = tmp_path / "raw.bin"
+    raw_file.write_bytes(b"raw-input")
+    pre_admitted = FileRefArtifact.draft(
+        str(raw_file), compute_content_digest(b"raw-input"), 9, 0, original_name="raw"
+    ).finalize()
+    mid = _csv("mid", "mid.csv", 0)
+    leaf = _metric({"score": 1.0}, "leaf.json", 1)
+
+    # Step 0 consumes pre_admitted (never an accepted step output) and emits mid.
+    commit_inspection_attempt(
+        str(delta_root),
+        committer=committer,
+        run_id="run-1",
+        number=0,
+        name="ingest_step",
+        inputs={"raw": [pre_admitted]},
+        outputs={"data": [mid]},
+    )
+    commit_inspection_attempt(
+        str(delta_root),
+        committer=committer,
+        run_id="run-1",
+        number=1,
+        name="score_step",
+        inputs={"data": [mid]},
+        outputs={"metrics": [leaf]},
+    )
+
+    store = ArtifactStore(delta_root, files_root=committer.files_root)
+    with pytest.raises(LineageAmbiguityError) as exc_info:
+        project_lineage(
+            store,
+            anchor=AnchorSpec(pipeline_run_id="run-1", step_name="score_step"),
+            ancestors={"src": AncestorSpec()},
+        )
+    message = str(exc_info.value)
+    assert (
+        f"{pre_admitted.artifact_id!r} (origin_step_number=0, step_name=None, role=None)"
+        in message
+    )
+    assert (
+        f"{mid.artifact_id!r} (step_number=0, step_name='ingest_step', role='data')"
+        in message
+    )

@@ -134,14 +134,17 @@ def run_operation(
         selection_key: Configuration entry selected inside a managed callback.
         work_dir: Parent directory for files. Required by standalone
             materialization and command adapters.
-        associations: Explicit association membership by original input position
-            and artifact type. Omitted membership differs from an empty sequence.
+        associations: Explicit association membership keyed by
+            ``(role, index, artifact_type)`` mapping to a sequence of associated
+            artifacts. Omitted membership differs from an empty sequence.
         config_references: Exact configuration referents by original input position.
         external_files: Explicit prepared installations keyed by artifact ID.
             External payloads remain in place and are never materialized.
 
     Returns:
-        Finalized outputs, explicit lineage, and retained reference support.
+        An ``ArtifactResult`` with finalized outputs in
+        ``ArtifactResult.artifacts`` (keyed by output role), explicit lineage in
+        ``ArtifactResult.lineage``, and retained reference support.
 
     Raises:
         RuntimeError: If a call on another thread is active in the process.

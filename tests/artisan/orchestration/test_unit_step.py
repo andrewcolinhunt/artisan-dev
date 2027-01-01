@@ -2772,3 +2772,35 @@ def test_cancelling_a_wide_step_stops_its_producer_checks(
     assert result.cancellation_status == CancellationStatus.CONFIRMED
     assert execution.ownership_state() == OwnershipState.CLOSED
     assert not execution.handles
+
+
+def test_duration_seconds_aligns_with_running_start_not_resolve_wait(
+    tmp_path: Path,
+) -> None:
+    execution = _execution(tmp_path, PredictMeasure, {"structure": [structure(0)]})
+    original_resolve = execution.runner.resolve
+    original_start_running = execution.tracker.start_running
+    resolve_delay = 0.6
+    running_started: list[float] = []
+
+    def slow_resolve(*args: Any, **kwargs: Any) -> AssignmentSoftware:
+        time.sleep(resolve_delay)
+        return original_resolve(*args, **kwargs)
+
+    def record_start_running(*args: Any, **kwargs: Any) -> Any:
+        running_started.append(time.monotonic())
+        return original_start_running(*args, **kwargs)
+
+    execution.runner.resolve = slow_resolve
+    execution.tracker.start_running = record_start_running  # type: ignore[method-assign]
+    wall_start = time.monotonic()
+    with ThreadPoolExecutor() as pool:
+        result = RunSteps().submit(execution, pool).result(timeout=30)
+    wall_elapsed = time.monotonic() - wall_start
+    assert result.status == StepStatus.SUCCEEDED
+    assert result.duration_seconds is not None
+    assert running_started
+    max_running_elapsed = time.monotonic() - running_started[0]
+    # Persisted duration excludes the resolve wait before start_running().
+    assert result.duration_seconds <= max_running_elapsed + 0.05
+    assert wall_elapsed - result.duration_seconds >= resolve_delay - 0.1

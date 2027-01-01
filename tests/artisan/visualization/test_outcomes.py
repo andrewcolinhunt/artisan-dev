@@ -624,3 +624,68 @@ def test_observation_set_to_dataframe_rejects_wide_path_collision(
         obs.to_dataframe(layout="wide")
     tidy = obs.to_dataframe(layout="tidy")
     assert tidy.height == 2
+
+
+@pytest.mark.parametrize("bad_target", [None, 123, ["run"]])
+def test_read_metric_schema_rejects_invalid_target_before_io(
+    monkeypatch: pytest.MonkeyPatch, bad_target: object
+) -> None:
+    from artisan.visualization.outcomes import read_metric_schema
+
+    monkeypatch.setattr(
+        "artisan.storage.io.retained_store.open_configured_store",
+        lambda *args, **kwargs: pytest.fail("must validate before I/O"),
+    )
+    with pytest.raises(
+        TypeError,
+        match=r"Expected OutcomeSelection or str pipeline_run_id",
+    ):
+        read_metric_schema("unused", bad_target)  # type: ignore[call-overload]
+
+
+def test_read_metric_schema_rejects_outcome_selection_with_keyword_selectors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from artisan.visualization.outcomes import read_metric_schema
+
+    monkeypatch.setattr(
+        "artisan.storage.io.retained_store.open_configured_store",
+        lambda *args, **kwargs: pytest.fail("must validate before I/O"),
+    )
+    sel = OutcomeSelection(pipeline_run_id="run", step_name="score", role="metrics")
+    with pytest.raises(
+        TypeError,
+        match="Cannot combine OutcomeSelection with step_name, step_number",
+    ):
+        read_metric_schema("unused", sel, step_name="other")  # type: ignore[call-overload]
+
+
+def test_read_metric_schema_accepts_outcome_selection(tmp_path: Path) -> None:
+    from artisan.visualization.outcomes import read_metric_schema
+
+    root = tmp_path / "store"
+    selection = append_metric_attempt(root, [_metric({"score": 0.75}, "one")])
+    from_selection = read_metric_schema(root, selection, files_root=tmp_path / "files")
+    from_run_id = read_metric_schema(
+        root,
+        selection.pipeline_run_id,
+        step_name=selection.step_name,
+        role=selection.role,
+        files_root=tmp_path / "files",
+    )
+    assert from_selection == from_run_id
+    assert from_selection.observation_count == 1
+    assert [field.path for field in from_selection.metric_fields] == [["score"]]
+
+
+def test_outcomes_readers_accept_pathlike_roots(tmp_path: Path) -> None:
+    from artisan.visualization.outcomes import read_metric_schema
+
+    root = tmp_path / "store"
+    selection = append_metric_attempt(root, [_metric({"score": 0.75}, "one")])
+    schema = read_metric_schema(root, selection, files_root=tmp_path / "files")
+    assert schema.observation_count == 1
+    obs = read_metric_observations(
+        root, selection, [["score"]], files_root=tmp_path / "files"
+    )
+    assert obs.observation_count == 1

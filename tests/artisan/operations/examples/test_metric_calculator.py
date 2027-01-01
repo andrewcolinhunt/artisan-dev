@@ -108,3 +108,32 @@ class TestMetricCalculator:
 
         artifact = result.artifacts["metrics"][0]
         assert artifact.original_name == "my_data_metrics"
+
+    def test_missing_score_column_raises_clear_value_error(self, tmp_path: Path):
+        import pytest
+
+        csv_content = b"id,value\n0,1.5\n1,2.5\n"
+        path = _write_csv(tmp_path / "input", "no_score.csv", csv_content)
+        op = MetricCalculator()
+        with pytest.raises(
+            ValueError,
+            match=r"MetricCalculator requires a 'score' column; found columns: \['id', 'value'\]",
+        ):
+            run_operation_lifecycle(
+                op, inputs={"dataset": path}, output_dir=tmp_path / "output"
+            )
+
+        empty_path = _write_csv(tmp_path / "input", "empty.csv", b"")
+        with pytest.raises(
+            ValueError,
+            match=r"MetricCalculator requires a 'score' column; found columns: None",
+        ):
+            run_operation_lifecycle(
+                op, inputs={"dataset": empty_path}, output_dir=tmp_path / "output2"
+            )
+
+    def test_docstring_and_input_spec_document_csv_and_score_column(self):
+        doc = MetricCalculator.__doc__ or ""
+        assert "dataset (csv)" in doc
+        assert "dataset (data)" not in doc
+        assert "score" in MetricCalculator.inputs["dataset"].description

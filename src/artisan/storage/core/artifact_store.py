@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from functools import partial
@@ -43,11 +44,11 @@ class ArtifactStore:
 
     def __init__(
         self,
-        base_path: str,
+        base_path: str | os.PathLike[str],
         *,
         fs: AbstractFileSystem | None = None,
         storage_options: dict[str, str] | None = None,
-        files_root: str | None = None,
+        files_root: str | os.PathLike[str] | None = None,
         _view: QueryView | None = None,
         _read_scope: QueryScope | None = None,
     ) -> None:
@@ -68,16 +69,18 @@ class ArtifactStore:
             from fsspec.implementations.local import LocalFileSystem
 
             fs = LocalFileSystem()
-        self._base_path = base_path
+        resolved_base = os.fspath(base_path)
+        resolved_files = None if files_root is None else os.fspath(files_root)
+        self._base_path = resolved_base
         self._fs = fs
         self._storage_options = storage_options or {}
         self._provenance: ProvenanceStore | None = None
         self._unit_fs: UnitFileSystem | None = None
         self._read_scope, self._files_root = bind_store_reads(
-            base_path,
+            resolved_base,
             fs,
             self._storage_options,
-            files_root=files_root,
+            files_root=resolved_files,
             view=_view,
             scope=_read_scope,
             reader="artifact",

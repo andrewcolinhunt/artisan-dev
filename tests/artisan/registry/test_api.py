@@ -86,21 +86,131 @@ class TestDescribe:
         meta = describe("data_transformer")
         assert meta.name == "data_transformer"
         assert meta.kind == "creator"
+        assert meta.class_name == "DataTransformer"
+        assert meta.import_path == "artisan.operations.examples:DataTransformer"
+        assert meta.group_by is None
+        assert meta.independent_input_streams is False
+        assert meta.has_command_environment is False
         assert meta.input_roles == ["dataset"]
         assert meta.output_roles == ["dataset"]
         assert meta.source_module.startswith("artisan.operations.examples")
         assert "scale_factor" in meta.params_schema["properties"]
+
+    def test_describe_resolves_camel_case_class_name_and_reports_group_by_and_env(
+        self, tmp_path
+    ) -> None:
+        from typing import ClassVar
+
+        from artisan.schemas.enums import GroupByStrategy
+        from artisan.schemas.operation_config.environment import Environment
+        from artisan.schemas.operation_config.tool_spec import ToolSpec
+
+        assert describe("IngestCSV").name == "ingest_csv"
+        assert describe("DataGenerator").name == "data_generator"
+        assert describe("Merge").independent_input_streams is True
+        assert describe("data_transformer_script").group_by == "lineage"
+
+        class _EnvOp(OperationDefinition):
+            name: ClassVar[str] = "_test_api_env_op"
+            description: ClassVar[str] = "Command op with foreign environment."
+            group_by: GroupByStrategy | None = GroupByStrategy.ZIP
+            tool: ToolSpec | None = ToolSpec(executable="echo")
+            environment: Environment | None = Environment.from_pixi(
+                tmp_path / "pyproject.toml", name="gpu"
+            )
+
+            def execute_command(self, _inputs):
+                return ["echo", "ok"]
+
+        try:
+            meta = describe("_EnvOp")
+            assert meta.name == "_test_api_env_op"
+            assert meta.class_name == "_EnvOp"
+            assert meta.group_by == "zip"
+            assert meta.has_command_environment is True
+            assert meta.import_path == f"{_EnvOp.__module__}:{_EnvOp.__qualname__}"
+        finally:
+            OperationDefinition._registry.pop("_test_api_env_op", None)
+
+    def test_describe_rejects_ambiguous_class_name_with_suggestions(self) -> None:
+        def _make_first() -> type[OperationDefinition]:
+            class _SharedNameOp(OperationDefinition):
+                name = "_test_api_shared_a"
+                description = "First."
+
+                def execute_function(self, inputs):
+                    return None
+
+            return _SharedNameOp
+
+        def _make_second() -> type[OperationDefinition]:
+            class _SharedNameOp(OperationDefinition):
+                name = "_test_api_shared_b"
+                description = "Second."
+
+                def execute_function(self, inputs):
+                    return None
+
+            return _SharedNameOp
+
+        _make_first()
+        _make_second()
+        try:
+            with pytest.raises(ArtisanError) as exc_info:
+                describe("_SharedNameOp")
+            assert exc_info.value.code == "unknown_operation"
+            assert exc_info.value.envelope.suggestions == [
+                "_test_api_shared_a",
+                "_test_api_shared_b",
+            ]
+        finally:
+            OperationDefinition._registry.pop("_test_api_shared_a", None)
+            OperationDefinition._registry.pop("_test_api_shared_b", None)
 
     def test_unknown_operation_raises_artisan_error(self) -> None:
         with pytest.raises(ArtisanError) as exc_info:
             describe("does_not_exist")
         assert exc_info.value.code == "unknown_operation"
         assert exc_info.value.envelope.field == "name"
+        assert exc_info.value.envelope.hint is not None
+        assert "--load-module" in exc_info.value.envelope.hint
 
     def test_unknown_operation_suggests_close_match(self) -> None:
         with pytest.raises(ArtisanError) as exc_info:
             describe("data_transformr")
         assert "data_transformer" in exc_info.value.envelope.suggestions
+
+        with pytest.raises(ArtisanError) as exc_info:
+            describe("IngestCV")
+        assert "ingest_csv" in exc_info.value.envelope.suggestions
+
+    def test_unknown_example_op_hints_examples_module_in_fresh_process(self) -> None:
+        import json
+        import subprocess
+        import sys
+
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import json; from artisan.registry import describe, discover; "
+                    "discover(include_environment=False); "
+                    "from artisan.errors import ArtisanError\n"
+                    "try:\n"
+                    "    describe('DataGenerator')\n"
+                    "except ArtisanError as exc:\n"
+                    "    print(json.dumps(exc.to_dict()))\n"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        )
+        envelope = json.loads(result.stdout)
+        assert envelope["code"] == "unknown_operation"
+        assert "--load-module artisan.operations.examples" in envelope["hint"]
 
     def test_input_spec_metadata_populated(self) -> None:
         meta = describe("data_transformer")
@@ -310,6 +420,8 @@ class TestCompositesAndEnrichedMetadata:
                 ["transform"],
                 ["score"],
             ]
+            assert compiled.composition.calls[0].params["scale_factor"] == 2.5
+            assert compiled.composition.calls[1].params == {}
 
             with pytest.raises(ArtisanError) as exc_info:
                 describe("data_transformer", params={"scale_factor": 2.0})

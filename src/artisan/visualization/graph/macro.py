@@ -11,6 +11,7 @@ For the finer-grained artifact-level view, see ``artisan.visualization.graph.mic
 from __future__ import annotations
 
 import json
+import os
 from typing import Literal
 
 import graphviz
@@ -32,18 +33,21 @@ from artisan.visualization.graph._styles import (
 
 
 def _load_usable_steps(
-    delta_root: str,
+    delta_root: str | os.PathLike[str],
     storage_options: dict[str, str] | None = None,
     fs: AbstractFileSystem | None = None,
     *,
     pipeline_run_id: str | None = None,
-    files_root: str | None = None,
+    files_root: str | os.PathLike[str] | None = None,
 ) -> pl.DataFrame:
     """Return current succeeded/partial steps for one pipeline run."""
     from artisan.schemas.orchestration.step_lifecycle import StepStatus
 
     committer = open_configured_store(
-        delta_root, files_root=files_root, fs=fs, storage_options=storage_options
+        os.fspath(delta_root),
+        files_root=None if files_root is None else os.fspath(files_root),
+        fs=fs,
+        storage_options=storage_options,
     )
     _, attempts = read_step_history(committer)
     states = select_current_steps(attempts, pipeline_run_id)
@@ -89,12 +93,12 @@ def _parse_input_refs(input_refs_json: str) -> list[tuple[str, str]]:
 
 
 def build_macro_graph(
-    delta_root: str,
+    delta_root: str | os.PathLike[str],
     storage_options: dict[str, str] | None = None,
     fs: AbstractFileSystem | None = None,
     *,
     pipeline_run_id: str | None = None,
-    files_root: str | None = None,
+    files_root: str | os.PathLike[str] | None = None,
 ) -> graphviz.Digraph:
     """Create a step-level pipeline graph from the steps table.
 
@@ -235,13 +239,14 @@ def _build_macro_graph(steps_df: pl.DataFrame) -> graphviz.Digraph:
 
 
 def render_macro_graph(
-    delta_root: str,
-    output_path: str,
+    delta_root: str | os.PathLike[str],
+    output_path: str | os.PathLike[str],
     format: Literal["svg", "png"] = "svg",
     storage_options: dict[str, str] | None = None,
     fs: AbstractFileSystem | None = None,
     *,
-    files_root: str | None = None,
+    pipeline_run_id: str | None = None,
+    files_root: str | os.PathLike[str] | None = None,
 ) -> str:
     """Build and render the macro (step-level) pipeline graph to a file.
 
@@ -251,12 +256,17 @@ def render_macro_graph(
         format: Output format ("svg" or "png").
         storage_options: Delta-rs storage options for cloud backends.
         fs: Filesystem for existence checks.
+        pipeline_run_id: Pipeline run to render. None selects the latest run.
         files_root: Managed carrier root; required for nonlocal/custom storage.
 
     Returns:
         Path to the rendered file.
     """
     graph = build_macro_graph(
-        delta_root, storage_options=storage_options, fs=fs, files_root=files_root
+        delta_root,
+        storage_options=storage_options,
+        fs=fs,
+        pipeline_run_id=pipeline_run_id,
+        files_root=files_root,
     )
-    return render_graph(graph, output_path, format)
+    return render_graph(graph, os.fspath(output_path), format)

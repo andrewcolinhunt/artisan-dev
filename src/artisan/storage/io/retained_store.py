@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 
 import polars as pl
@@ -63,12 +64,14 @@ def require_local_storage(
 
 
 def resolve_store_files_root(
-    delta_root: str,
-    files_root: str | None,
+    delta_root: str | os.PathLike[str],
+    files_root: str | os.PathLike[str] | None,
     *,
     protocols: str | tuple[str, ...],
 ) -> str:
     """Validate a read binding, defaulting local stores to sibling ``files``."""
+    delta_root = os.fspath(delta_root)
+    files_root = None if files_root is None else os.fspath(files_root)
     protocols = (protocols,) if isinstance(protocols, str) else protocols
     if not delta_root.strip():
         msg = "Storage requires nonempty Delta and files roots"
@@ -90,9 +93,9 @@ def resolve_store_files_root(
 
 
 def open_configured_store(
-    delta_root: str,
+    delta_root: str | os.PathLike[str],
     *,
-    files_root: str | None = None,
+    files_root: str | os.PathLike[str] | None = None,
     storage: StorageConfig | None = None,
     fs: AbstractFileSystem | None = None,
     storage_options: dict[str, str] | None = None,
@@ -114,9 +117,9 @@ def open_configured_store(
 
 
 def bind_configured_store(
-    delta_root: str,
+    delta_root: str | os.PathLike[str],
     *,
-    files_root: str | None = None,
+    files_root: str | os.PathLike[str] | None = None,
     storage: StorageConfig | None = None,
     fs: AbstractFileSystem | None = None,
     storage_options: dict[str, str] | None = None,
@@ -126,8 +129,8 @@ def bind_configured_store(
     if storage is not None and (fs is not None or storage_options is not None):
         msg = "Supply StorageConfig or filesystem/storage_options, not both"
         raise ValueError(msg)
-    delta_root = str(delta_root)
-    files_root = None if files_root is None else str(files_root)
+    delta_root = os.fspath(delta_root)
+    files_root = None if files_root is None else os.fspath(files_root)
     storage = StorageConfig() if storage is None else storage
     require_local_storage(
         storage,
@@ -149,14 +152,16 @@ def bind_configured_store(
 
 
 def create_retained_store(
-    delta_root: str,
-    files_root: str,
+    delta_root: str | os.PathLike[str],
+    files_root: str | os.PathLike[str],
     *,
     fs: AbstractFileSystem,
     storage_options: dict[str, str] | None = None,
     writer: str = "store creation",
 ) -> RetainedCommitter:
     """Create all framework and registered artifact tables or open an existing store."""
+    delta_root = os.fspath(delta_root)
+    files_root = os.fspath(files_root)
     _validate_roots(delta_root, files_root, fs)
     initialize_retained_store(delta_root, fs)
     committer = _committer(delta_root, files_root, fs, storage_options, writer=writer)
@@ -178,14 +183,16 @@ def create_retained_store(
 
 
 def open_retained_store(
-    delta_root: str,
-    files_root: str,
+    delta_root: str | os.PathLike[str],
+    files_root: str | os.PathLike[str],
     *,
     fs: AbstractFileSystem,
     storage_options: dict[str, str] | None = None,
     writer: str | None = None,
 ) -> RetainedCommitter:
     """Validate every registered physical table without modifying the store."""
+    delta_root = os.fspath(delta_root)
+    files_root = os.fspath(files_root)
     committer = _bind_retained_store(
         delta_root, files_root, fs=fs, storage_options=storage_options, writer=writer
     )

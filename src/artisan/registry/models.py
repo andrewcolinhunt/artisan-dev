@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from artisan.operations.base.operation_example import OperationExample
 
@@ -98,6 +98,7 @@ class CompositeCallMetadata(BaseModel):
         inputs: Input role mapped to source labels (``input:<role>``,
             ``<call>.<role>``, or ``constant:<artifact_id>``).
         output_roles: Output role names declared by the callee.
+        params: Resolved parameter values passed to this call when compiled.
     """
 
     call_path: list[str]
@@ -105,6 +106,7 @@ class CompositeCallMetadata(BaseModel):
     kind: Literal["creator", "composite"]
     inputs: dict[str, list[str]]
     output_roles: list[str]
+    params: dict[str, Any] = Field(default_factory=dict)
 
 
 class EphemeralOutputMetadata(BaseModel):
@@ -159,6 +161,12 @@ class OperationMetadata(OperationSummary):
             descriptions merged from docstring or ``Field``.
         examples: Author-declared usage examples.
         source_module: Importable module path the op was registered from.
+        class_name: Python class name of the definition.
+        import_path: Canonical ``module:Qualname`` import path.
+        group_by: Default input pairing strategy name, or ``None``.
+        independent_input_streams: Whether input roles may have unequal lengths.
+        has_command_environment: Whether the definition declares a command
+            ``Environment`` separately from worker software.
         calls_operations: Whether this command op invokes callback operations.
         composition: Static composite structure for ``kind == "composite"``,
             else ``None``.
@@ -169,6 +177,11 @@ class OperationMetadata(OperationSummary):
     params_schema: dict[str, Any]
     examples: list[OperationExample] = []
     source_module: str
+    class_name: str = ""
+    import_path: str = ""
+    group_by: str | None = None
+    independent_input_streams: bool = False
+    has_command_environment: bool = False
     calls_operations: bool = False
     composition: CompositeStructureMetadata | None = None
 

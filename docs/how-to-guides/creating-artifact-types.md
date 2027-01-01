@@ -223,9 +223,12 @@ def _row_encoders(self) -> dict[str, Callable[[], Any]]:
 def _row_decoders(cls) -> dict[str, Callable[[Any], Any]]:
     return {
         **super()._row_decoders(),
-        "columns": lambda raw: json.loads(raw) if raw else None,
+        "columns": lambda raw: json.loads(raw) if raw is not None else None,
     }
 ```
+
+Use `if raw is not None` rather than `if raw` in custom decoders so empty or
+falsy JSON values are preserved instead of turning into `None`.
 
 ### Implement _materialize_content
 
@@ -471,6 +474,117 @@ changing the returned value does not change the artifact's content. It raises
 `ValueError` if the artifact is not hydrated.
 
 List `JsonContentMixin` before `Artifact` so its methods take precedence.
+
+### Structured-column embedded types (no `content: bytes`)
+
+If an embedded artifact stores structured domain columns directly instead of a
+`content: bytes` blob, override `_identity_payload()` to return canonical bytes
+when required semantic fields are populated and `None` when they are unset.
+`Artifact.is_hydrated` delegates to `self._identity_payload() is not None`, so
+ID-only references automatically report `is_hydrated == False`. Normalize floats
+deterministically (reject `NaN`/`Inf` with `allow_nan=False` and normalize
+`-0.0` to `0.0`), check `if raw is not None` in `_row_decoders()`, and leave
+`original_name` optional (`None` by default) when records have no filename:
+
+```python
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, ClassVar
+
+import polars as pl
+from pydantic import Field
+
+from artisan.schemas import Artifact, ArtifactTypeDef
+
+
+class ScoreCardArtifact(Artifact):
+    """Structured embedded artifact without a raw content: bytes column."""
+
+    POLARS_SCHEMA: ClassVar[dict[str, type[pl.DataType]]] = {
+        "artifact_id": pl.String,
+        "origin_step_number": pl.Int32,
+        "score": pl.Float64,
+        "tags": pl.String,
+        "original_name": pl.String,
+        "metadata": pl.String,
+    }
+
+    artifact_type: str = Field(default="score_card", frozen=True)
+    score: float | None = None
+    tags: list[str] | None = None
+    original_name: str | None = None
+
+    def _identity_payload(self) -> bytes | None:
+        if self.score is None or self.tags is None:
+            return None
+        if not math.isfinite(self.score):
+            raise ValueError("score must be finite")
+        normalized_score = 0.0 if self.score == 0.0 else float(self.score)
+        return json.dumps(
+            {"score": normalized_score, "tags": self.tags},
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+
+    def _row_encoders(self) -> dict[str, Callable[[], Any]]:
+        return {
+            **super()._row_encoders(),
+            "tags": lambda: json.dumps(self.tags) if self.tags is not None else None,
+        }
+
+    @classmethod
+    def _row_decoders(cls) -> dict[str, Callable[[Any], Any]]:
+        return {
+            **super()._row_decoders(),
+            "tags": lambda raw: json.loads(raw) if raw is not None else None,
+        }
+
+    def _materialize_content(self, directory: str, *, fs: Any = None) -> str:
+        if not self.is_hydrated:
+            raise ValueError("Cannot materialize: artifact not hydrated")
+        if self.artifact_id is None:
+            raise ValueError("Cannot materialize: artifact not finalized")
+        path = Path(directory) / f"{self.artifact_id}.json"
+        path.write_text(
+            json.dumps(
+                {"score": self.score, "tags": self.tags},
+                sort_keys=True,
+                allow_nan=False,
+            )
+        )
+        self.materialized_path = str(path)
+        return str(path)
+
+    @classmethod
+    def draft(
+        cls,
+        *,
+        score: float,
+        tags: list[str],
+        step_number: int | None = None,
+        original_name: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> ScoreCardArtifact:
+        return cls(
+            origin_step_number=step_number,
+            score=score,
+            tags=tags,
+            original_name=original_name,
+            metadata=metadata or {},
+        )
+
+
+class ScoreCardTypeDef(ArtifactTypeDef):
+    key = "score_card"
+    table_path = "artifacts/score_cards"
+    model = ScoreCardArtifact
+    required_references = None
+```
 
 (metadata-only-types-no-embedded-content)=
 ### Metadata-only types (no embedded content)

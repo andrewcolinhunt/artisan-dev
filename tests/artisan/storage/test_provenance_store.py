@@ -462,3 +462,23 @@ def test_accepted_lineage_separates_the_producers_of_equal_content(
         (2, first.artifact_id, shared.artifact_id),
         (3, second.artifact_id, shared.artifact_id),
     ]
+
+
+@pytest.mark.parametrize("bad_input", ["a" * 32, "", b"a" * 32, b""])
+def test_get_direct_descendants_rejects_single_string_or_bytes(
+    backend_committer: RetainedCommitter,
+    bad_input: str | bytes,
+) -> None:
+    store = _store(backend_committer)
+    with pytest.raises(TypeError, match=r"collection of artifact IDs.*\{artifact_id\}"):
+        store.get_direct_descendants(bad_input)  # type: ignore[arg-type]
+
+
+def test_provenance_store_accepts_pathlike_roots(tmp_path) -> None:
+    from fixtures.retained_inspection import inspection_store
+
+    delta_root = tmp_path / "delta"
+    committer = inspection_store(delta_root)
+    store = ProvenanceStore(delta_root, fs=committer.fs, files_root=tmp_path / "files")
+    assert store.base_path == str(delta_root)
+    assert store.files_root == str(tmp_path / "files")

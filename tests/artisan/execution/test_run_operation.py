@@ -993,3 +993,27 @@ def test_run_operation_native_environment_declaration_is_not_silently_ignored(
     with pytest.raises(ValueError, match="Native operations cannot declare"):
         run_operation(NativeEnvironment, inputs={"structure": [structure(1)]})
     assert Transform.phase_sizes == []
+
+
+def test_run_operation_association_error_reports_exact_keys_and_format() -> None:
+    source = structure(1)
+
+    with pytest.raises(ValueError) as missing_exc:
+        run_operation(_Associated, inputs={"structure": [source]})
+    missing_msg = str(missing_exc.value)
+    assert "missing keys: [('structure', 0, 'metric')]" in missing_msg
+    assert (
+        "associations={(role, index, artifact_type): [artifacts...], ...}"
+        in missing_msg
+    )
+
+    with pytest.raises(ValueError) as mismatch_exc:
+        run_operation(
+            _Associated,
+            inputs={"structure": [source]},
+            associations={("structure", 0, "csv"): [source]},
+        )
+    mismatch_msg = str(mismatch_exc.value)
+    assert "missing keys: [('structure', 0, 'metric')]" in mismatch_msg
+    assert "unexpected keys: [('structure', 0, 'csv')]" in mismatch_msg
+    assert "ArtifactResult.artifacts" in (run_operation.__doc__ or "")

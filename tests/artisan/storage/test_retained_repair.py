@@ -273,6 +273,172 @@ def test_gc_store_sweeps_orphan_carrier_files(
     assert not stray_carrier.exists()
 
 
+def test_gc_dry_run_previews_cascading_removals_without_mutation(
+    committer: RetainedCommitter, tmp_path: Path
+) -> None:
+    from fixtures.retained_results import RetainedCase, _derive, boundary_artifact
+
+    from artisan.execution.lineage.graph import OccurrenceGraph
+    from artisan.schemas import FileRefArtifact, MetricArtifact, OutputSpec
+    from artisan.storage.io.retained_commit import StagedUnitCommit
+    from artisan.storage.io.retained_seal import load_done_marker
+    from artisan.utils.hashing import compute_content_digest
+
+    # Commit one valid settled unit (protected).
+    kept_case = retained_case(tmp_path / "kept", kind="file")
+    results, prepared, receipts = prepare_scientific(committer, kept_case, count=1)
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(results, prepared)
+
+    # Build a distinct orphan case with unique file + metric bytes not shared by kept_case.
+    orphan_file = tmp_path / "orphan_unique.bin"
+    orphan_bytes = b"orphan-only-carrier-bytes"
+    orphan_file.write_bytes(orphan_bytes)
+    graph = OccurrenceGraph()
+    seed = graph.add_input("data", boundary_artifact())
+    orphan_ref = _derive(
+        graph,
+        "file",
+        FileRefArtifact.draft(
+            str(orphan_file),
+            compute_content_digest(orphan_bytes),
+            len(orphan_bytes),
+            8,
+            original_name="orphan_unique",
+            extension=".bin",
+        ).finalize(),
+        [seed],
+    )
+    orphan_metric = _derive(
+        graph,
+        "metric",
+        MetricArtifact.draft({"orphan_only": 99}, "orphan.json", 8).finalize(),
+        [seed],
+    )
+    orphan_projection = graph.project(
+        {"file": [orphan_ref], "metric": [orphan_metric]},
+        {"file": OutputSpec(), "metric": OutputSpec()},
+    )
+    orphan_case = RetainedCase(
+        orphan_projection,
+        {seed: graph.nodes[seed].artifact},
+        {
+            item.address: graph.nodes[item.address].artifact
+            for item in orphan_projection.occurrences
+            if item.address != seed
+        },
+    )
+    _, orphan_prepared, orphan_receipts = prepare_scientific(
+        committer, orphan_case, step_run_id="c" * 32, step_number=8, count=1
+    )
+
+    # Stop right before Phase 4 so orphan provenance, artifact rows, and carrier exist
+    # without a settled row in orchestration/units.
+    def stop_before_units(stage: str, _table_path: str | None) -> None:
+        if stage == "phase3_provenance":
+            msg = "simulated crash before units"
+            raise RuntimeError(msg)
+
+    committer._checkpoint = stop_before_units
+    try:
+        marker = load_done_marker(orphan_receipts[0].done_uri)
+        with pytest.raises(RuntimeError, match="simulated crash before units"):
+            committer.commit_completed_batch(
+                [
+                    StagedUnitCommit(
+                        done_uri=orphan_receipts[0].done_uri,
+                        marker=marker,
+                        boundary_artifacts=orphan_case.boundary,
+                    )
+                ]
+            )
+    finally:
+        committer._checkpoint = None
+
+    # Mark the orphan step terminal (failed) so GC is permitted to run.
+    RetainedStepTracker(committer, "synthetic-pipeline").transition(
+        orphan_prepared.step_run_id,
+        StepStatus.RUNNING,
+        StepStatus.FAILED,
+    )
+
+    # Add a stray carrier file and stray temp files (both outside and inside carriers/).
+    stray_carrier = Path(committer.files_root) / "carriers" / "bb" / ("b" * 32 + ".bin")
+    stray_carrier.parent.mkdir(parents=True, exist_ok=True)
+    stray_carrier.write_bytes(b"stray-carrier")
+    stray_tmp_root = Path(committer.files_root) / ".tmp-root-artifact"
+    stray_tmp_root.write_bytes(b"temp-1")
+    stray_tmp_carriers = Path(committer.files_root) / "carriers" / ".tmp-carrier"
+    stray_tmp_carriers.write_bytes(b"temp-2")
+
+    delta_root = Path(committer.delta_root)
+    files_root = Path(committer.files_root)
+    fs = committer.fs
+    storage_options = committer.storage_options
+    committer.close()
+
+    def _snapshot_tree(root: Path) -> dict[str, str]:
+        return {
+            str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(root.rglob("*"))
+            if p.is_file()
+        }
+
+    before_delta = _snapshot_tree(delta_root)
+    before_files = _snapshot_tree(files_root)
+
+    preview = gc_store(
+        delta_root=delta_root,
+        files_root=files_root,
+        fs=fs,
+        storage_options=storage_options,
+        vacuum=True,
+        dry_run=True,
+    )
+    assert preview.removed_provenance_rows > 0
+    assert preview.removed_artifact_rows > 0
+    assert preview.removed_carrier_files == 2  # orphan carrier + stray carrier
+    assert preview.removed_temp_files == 2
+    assert preview.vacuumed_tables == ()
+    assert _snapshot_tree(delta_root) == before_delta
+    assert _snapshot_tree(files_root) == before_files
+    assert stray_carrier.exists()
+    assert stray_tmp_root.exists()
+    assert stray_tmp_carriers.exists()
+
+    actual = gc_store(
+        delta_root=delta_root,
+        files_root=files_root,
+        fs=fs,
+        storage_options=storage_options,
+        vacuum=False,
+        dry_run=False,
+    )
+    assert actual == preview
+    assert not stray_carrier.exists()
+    assert not stray_tmp_root.exists()
+    assert not stray_tmp_carriers.exists()
+
+    after_preview = gc_store(
+        delta_root=delta_root,
+        files_root=files_root,
+        fs=fs,
+        storage_options=storage_options,
+        dry_run=True,
+    )
+    assert after_preview.removed_provenance_rows == 0
+    assert after_preview.removed_artifact_rows == 0
+    assert after_preview.removed_carrier_files == 0
+    assert after_preview.removed_temp_files == 0
+
+
+def test_gc_dry_run_still_refuses_active_steps(committer: RetainedCommitter) -> None:
+    tracker = RetainedStepTracker(committer, "synthetic-run")
+    tracker.create_attempt(_step_start("e" * 32, step_number=1))
+    with pytest.raises(StoreIntegrityError, match="pending or running"):
+        committer.gc(dry_run=True)
+
+
 def test_public_inspection_does_not_modify_supported_store(
     committer: RetainedCommitter,
 ) -> None:

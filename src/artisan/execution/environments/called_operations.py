@@ -61,20 +61,20 @@ def _foreign_environments(
     return tuple(dict.fromkeys(env for env in declared if env != worker_environment))
 
 
-def classify_called_operations(
-    plan: CompiledPlan,
+def classify_captured_operations(
+    captured: Sequence[CapturedCalledOperation],
     worker_environment: Environment | None,
     *,
     parent_resources: RunnerResources,
 ) -> tuple[ClassifiedCalledOperation, ...]:
-    """Classify each configured callback strictly against the parent worker environment.
+    """Classify captured callbacks strictly against the parent worker environment.
 
     A callee routes ``in_process`` if and only if every declared command
     environment in that callee is ``None`` or equals ``worker_environment``.
     Any callee with at least one foreign command environment routes ``isolated``.
     """
     classified: list[ClassifiedCalledOperation] = []
-    for item in plan.called_operations:
+    for item in captured:
         foreign = _foreign_environments(item, worker_environment)
         route: Literal["in_process", "isolated"] = (
             "in_process" if not foreign else "isolated"
@@ -105,6 +105,20 @@ def classify_called_operations(
             )
         )
     return tuple(classified)
+
+
+def classify_called_operations(
+    plan: CompiledPlan,
+    worker_environment: Environment | None,
+    *,
+    parent_resources: RunnerResources,
+) -> tuple[ClassifiedCalledOperation, ...]:
+    """Classify each configured callback strictly against the parent worker environment."""
+    return classify_captured_operations(
+        plan.called_operations,
+        worker_environment,
+        parent_resources=parent_resources,
+    )
 
 
 def _iter_plan_definitions(plan: CompiledPlan) -> Iterator[Definition]:

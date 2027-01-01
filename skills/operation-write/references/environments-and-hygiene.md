@@ -50,6 +50,36 @@ environment: Environment = Environment.from_pixi(
    environment's wheels and materializes unselected local `.whl` files as 0-byte
    placeholders.
 
+### Pure-Python overlay packages (`extra_packages`)
+
+When a local package only uses dependencies already locked in a base Pixi
+environment, layer it onto that base environment without duplicating `pixi.lock`
+or mutating the base `.pixi/envs/` installation:
+
+```python
+from pathlib import Path
+
+from artisan.orchestration.runners import LocalRunner
+from artisan.schemas import Environment
+
+pkg_dir = Path("/abs/path/to/my_experiment")  # PEP 517 pyproject.toml, no symlinks
+worker_env = Environment.from_pixi(
+    Path("/abs/path/to/base/pyproject.toml"),
+    name="default",
+    extra_packages=(pkg_dir,),
+)
+runner = LocalRunner(environment=worker_env)
+runner.prepare(MyOperation)
+```
+
+- Any standard PEP 517 build backend works (`hatchling`, `setuptools`,
+  `flit_core`, `uv_build`, etc.), with static `[project].name` and
+  `[project].version`, no `[project.optional-dependencies]`, and all
+  `[project].dependencies` already satisfied by the base `pixi.lock`.
+- Bare `PYTHONPATH` works for `artisan op list/describe` and standalone readers,
+  not for pipeline workers (which execute inside prepared environments and check
+  installed software coverage).
+
 ### Sliced hashing and preparation immutability
 
 - `EnvironmentSource` hashes only the selected environment and platform slices

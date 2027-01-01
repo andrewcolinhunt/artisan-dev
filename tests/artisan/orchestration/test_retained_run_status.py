@@ -331,3 +331,19 @@ def test_pending_insertion_does_not_splice_lifecycle_counts_and_rollup(
     assert current.steps[0].name == "queued_retry"
     assert current.steps[0].produced == "-"
     assert current.ended_at is None
+
+
+def test_run_status_surfaces_skip_reason(committer: RetainedCommitter) -> None:
+    tracker = RetainedStepTracker(committer, "run-skip")
+    skipped = _pending(tracker, owner="a", number=0, name="empty_step")
+    tracker.skip_pending(skipped.step_run_id, skip_reason="empty_inputs")
+    pending = _pending(tracker, owner="b", number=1, name="waiting_step")
+    del pending
+
+    status = retained_run_status(committer, "run-skip")
+    assert status.steps[0].status == StepStatus.SKIPPED
+    assert status.steps[0].skip_reason == "empty_inputs"
+    assert status.steps[1].skip_reason is None
+    dumped = status.model_dump(mode="json")
+    assert dumped["steps"][0]["skip_reason"] == "empty_inputs"
+    assert dumped["steps"][1]["skip_reason"] is None

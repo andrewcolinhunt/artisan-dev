@@ -236,6 +236,7 @@ class UnitStep:
             return self.fail_before_admission(error)
 
         try:
+            started = time.monotonic()
             self.tracker.start_running(
                 self.record.step_run_id,
                 recipe=plan.recipe,

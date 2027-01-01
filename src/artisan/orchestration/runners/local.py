@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import ClassVar, Literal, cast
 
-from artisan.composites.base.called_operations import CalledOperation
+from pydantic import ValidationError
+
+from artisan.composites.base.called_operations import (
+    CalledOperation,
+    capture_called_operations,
+)
 from artisan.composites.base.compiled import CompiledPlan
 from artisan.composites.base.compiler import Definition, Parameters, compile_definition
+from artisan.composites.base.snapshots import parameter_class
 from artisan.execution.admitted_worker import execute_staged_assignment
 from artisan.execution.application_bootstrap import validate_worker_applications
 from artisan.execution.assignment import verify_assignment
@@ -21,8 +29,10 @@ from artisan.execution.assignment_transport import (
 )
 from artisan.execution.environments.cache_cleanup import remove_unused_environments
 from artisan.execution.environments.called_operations import (
+    ClassifiedCalledOperation,
     callee_definitions,
     classify_called_operations,
+    classify_captured_operations,
     strip_isolated_called_operations,
 )
 from artisan.execution.environments.container_runtime import (
@@ -40,7 +50,10 @@ from artisan.execution.environments.observed_worker import (
 )
 from artisan.execution.environments.prepared_oci import prepare_oci_environment
 from artisan.execution.environments.prepared_sif import prepare_sif_environment
-from artisan.execution.environments.requirements import select_tool_environments
+from artisan.execution.environments.requirements import (
+    ToolEnvironmentSelection,
+    select_tool_environments,
+)
 from artisan.execution.environments.worker_qualification import (
     controller_definition_sources,
     controller_worker_sources,
@@ -64,7 +77,9 @@ from artisan.execution.runtime_compatibility import (
 )
 from artisan.execution.worker_requirements import (
     observed_controller_sources,
+    observed_definition_sources,
 )
+from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.orchestration.runners.assignment import (
     AssignmentHandle,
     AssignmentLaunchError,
@@ -78,11 +93,14 @@ from artisan.schemas.operation_config.runner_resources import (
     RunnerResources,
     merge_runner_resources,
 )
+from artisan.schemas.operation_config.tool_spec import ToolSpec
 from artisan.schemas.orchestration.step_lifecycle import (
     CancellationAcknowledgement,
     CancellationStatus,
 )
 from artisan.utils.application_modules import validate_application_modules
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -142,27 +160,51 @@ class LocalRunner:
     ) -> None:
         """Compile and explicitly provision unique worker/tool software requirements.
 
+        Non-composite operations whose ``Params`` model has required fields may
+        be prepared with ``params=None`` when their execution environment and
+        resources do not depend on runtime parameters.
+
         Afterwards, environments in this cache that nothing has used for 14 days are
         removed.
         """
         application_modules = validate_application_modules(application_modules)
         bootstrap_applications(application_modules, purpose="worker preparation")
-        plan = compile_definition(
-            definition,
-            params=params,
-            called_operations=called_operations,
-            allow_curator=True,
-        )
-        resources = merge_runner_resources(
-            plan.instantiate().runner_resources, runner_resources
-        )
-        _validate_resources(resources)
-        classified = classify_called_operations(
-            plan, self.environment, parent_resources=resources
-        )
-        selections = select_tool_environments(plan)
+        plan: CompiledPlan | None = None
+        try:
+            plan = compile_definition(
+                definition,
+                params=params,
+                called_operations=called_operations,
+                allow_curator=True,
+            )
+        except ValidationError as exc:
+            if not _can_prepare_without_params(definition, params, exc):
+                raise
+        if plan is not None:
+            resources = merge_runner_resources(
+                plan.instantiate().runner_resources, runner_resources
+            )
+            _validate_resources(resources)
+            classified = classify_called_operations(
+                plan, self.environment, parent_resources=resources
+            )
+            selections = select_tool_environments(plan)
+            has_called_operations = bool(plan.called_operations)
+        else:
+            assert isinstance(definition, type)
+            assert issubclass(definition, OperationDefinition)
+            resources = merge_runner_resources(
+                _static_runner_resources(definition), runner_resources
+            )
+            _validate_resources(resources)
+            captured_called = capture_called_operations(called_operations)
+            classified = classify_captured_operations(
+                captured_called, self.environment, parent_resources=resources
+            )
+            selections = _static_tool_environments(definition)
+            has_called_operations = bool(captured_called)
         if (
-            plan.called_operations
+            has_called_operations
             and self.tool_backend != "pixi"
             and any(selection.declaration is not None for selection in selections)
         ):
@@ -184,6 +226,14 @@ class LocalRunner:
                     declarations.append(declaration)
         if declarations and self.tool_backend != "pixi":
             self._validate_container_preparation()
+        if self.environment is not None or declarations:
+            self._validate_worker_packages(
+                plan,
+                definition,
+                classified,
+                application_modules=application_modules,
+            )
+        logger.info("Preparing local software for %s", definition.name)
         if self.environment is not None:
             worker = prepare_native_environment(
                 self.environment,
@@ -191,12 +241,26 @@ class LocalRunner:
                 pixi=self.pixi,
                 system_env=self.system_env,
             )
-            names, _ = controller_worker_sources(
-                plan,
-                self._trusted_code_roots(),
-                self.environment,
-                worker,
-                application_modules=application_modules,
+            if plan is not None:
+                names, _ = controller_worker_sources(
+                    plan,
+                    self._trusted_code_roots(),
+                    self.environment,
+                    worker,
+                    application_modules=application_modules,
+                )
+            else:
+                names, _ = controller_definition_sources(
+                    _unparameterized_worker_definitions(definition, classified),
+                    self._trusted_code_roots(),
+                    self.environment,
+                    worker,
+                    application_modules=application_modules,
+                )
+            logger.info(
+                "Qualifying worker environment %r for %s",
+                self.environment.name,
+                definition.name,
             )
             prepare_worker_qualification(
                 worker,
@@ -214,6 +278,11 @@ class LocalRunner:
                     worker,
                     application_modules=application_modules,
                 )
+                logger.info(
+                    "Qualifying isolated callee %r in worker environment %r",
+                    item.captured.contract.key,
+                    self.environment.name,
+                )
                 prepare_worker_qualification(
                     worker,
                     callee_names,
@@ -222,8 +291,82 @@ class LocalRunner:
                 )
         for declaration in declarations:
             self._prepare_tool(declaration)
-        self.resolve(plan, resources, application_modules=application_modules)
+        if plan is not None:
+            self.resolve(plan, resources, application_modules=application_modules)
+        else:
+            self._verify_unparameterized(
+                definition,
+                classified,
+                declarations,
+                application_modules=application_modules,
+            )
         remove_unused_environments(self.cache_root)
+
+    def _validate_worker_packages(
+        self,
+        plan: CompiledPlan | None,
+        definition: Definition,
+        classified: Sequence[ClassifiedCalledOperation],
+        *,
+        application_modules: tuple[str, ...],
+    ) -> None:
+        """Fail fast on unpackaged or __main__ definitions before provisioning."""
+        trusted = self._trusted_code_roots()
+        if plan is not None:
+            observed_controller_sources(
+                plan,
+                trusted,
+                application_modules=application_modules,
+                worker_environment=self.environment,
+            )
+        else:
+            observed_definition_sources(
+                _unparameterized_worker_definitions(definition, classified),
+                trusted,
+                application_modules=application_modules,
+                worker_environment=self.environment,
+            )
+        for item in classified:
+            if item.route != "isolated":
+                continue
+            observed_definition_sources(
+                callee_definitions(item.captured),
+                trusted,
+                application_modules=application_modules,
+                worker_environment=self.environment,
+            )
+
+    def _verify_unparameterized(
+        self,
+        definition: Definition,
+        classified: Sequence[ClassifiedCalledOperation],
+        declarations: Sequence[Environment],
+        *,
+        application_modules: tuple[str, ...],
+    ) -> None:
+        definitions = _unparameterized_worker_definitions(definition, classified)
+        if self.environment is None:
+            names, _ = observed_definition_sources(
+                definitions,
+                self._trusted_code_roots(),
+                application_modules=application_modules,
+            )
+            qualify_observed_worker(names)
+        else:
+            worker = lookup_native_environment(
+                self.environment, cache_root=self.cache_root
+            )
+            names, _ = controller_definition_sources(
+                definitions,
+                self._trusted_code_roots(),
+                self.environment,
+                worker,
+                application_modules=application_modules,
+            )
+            lookup_worker_qualification(worker, names)
+        for declaration in declarations:
+            if self.tool_backend == "pixi":
+                lookup_native_environment(declaration, cache_root=self.cache_root)
 
     def _validate_container_preparation(self) -> None:
         if self.docker is None or self.base_image is None:
@@ -236,6 +379,7 @@ class LocalRunner:
     def _prepare_tool(self, declaration: Environment) -> None:
         if self.tool_backend == "pixi":
             if declaration != self.environment:
+                logger.info("Preparing tool environment %r (pixi)", declaration.name)
                 prepare_native_environment(
                     declaration,
                     cache_root=self.cache_root,
@@ -243,6 +387,9 @@ class LocalRunner:
                     system_env=self.system_env,
                 )
             return
+        logger.info(
+            "Preparing tool environment %r (%s)", declaration.name, self.tool_backend
+        )
         assert self.docker is not None
         assert self.base_image is not None
         oci = prepare_oci_environment(
@@ -383,6 +530,81 @@ class LocalRunner:
                 cancellation=_startup_cancellation(error),
                 worker_owners=error.worker_owners,
             ) from error
+
+
+def _can_prepare_without_params(
+    definition: object,
+    params: Parameters,
+    exc: ValidationError,
+) -> bool:
+    """Return whether a non-composite operation can be prepared without runtime params."""
+    if (
+        params is not None
+        or not isinstance(definition, type)
+        or not issubclass(definition, OperationDefinition)
+    ):
+        return False
+    if not all(err["type"] == "missing" for err in exc.errors()):
+        return False
+    if parameter_class(definition) is None:
+        return False
+    if isinstance(getattr(definition, "environment", None), property):
+        return False
+    if definition.__pydantic_decorators__.model_validators:
+        return False
+    for field_name, allowed in (
+        ("environment", (Environment, type(None))),
+        ("tool", (ToolSpec, type(None))),
+    ):
+        info = definition.model_fields[field_name]
+        if (
+            info.is_required()
+            or info.default_factory is not None
+            or not isinstance(info.default, allowed)
+        ):
+            return False
+    resources_info = definition.model_fields["runner_resources"]
+    return not (resources_info.is_required() and resources_info.default_factory is None)
+
+
+def _static_runner_resources(definition: type[OperationDefinition]) -> RunnerResources:
+    info = definition.model_fields["runner_resources"]
+    raw = info.get_default(call_default_factory=True)
+    if isinstance(raw, RunnerResources):
+        return RunnerResources.model_validate(deepcopy(raw.model_dump()))
+    return RunnerResources.model_validate(deepcopy(raw))
+
+
+def _static_tool_environments(
+    definition: type[OperationDefinition],
+) -> tuple[ToolEnvironmentSelection, ...]:
+    declaration = cast(
+        "Environment | None", definition.model_fields["environment"].default
+    )
+    if not definition.declares_command_execute():
+        if declaration is not None:
+            msg = "Native operations cannot declare command environments; use the explicit command adapter"
+            raise ValueError(msg)
+        return ()
+    mode: Literal["command", "python_adapter"] = (
+        "python_adapter" if definition.run_function_as_command else "command"
+    )
+    return (ToolEnvironmentSelection(call_path=(), mode=mode, declaration=declaration),)
+
+
+def _unparameterized_worker_definitions(
+    definition: Definition,
+    classified: Sequence[ClassifiedCalledOperation],
+) -> tuple[Definition, ...]:
+    return (
+        definition,
+        *(
+            callee_def
+            for item in classified
+            if item.route == "in_process"
+            for callee_def in callee_definitions(item.captured)
+        ),
+    )
 
 
 def _validate_resources(resources: RunnerResources) -> None:

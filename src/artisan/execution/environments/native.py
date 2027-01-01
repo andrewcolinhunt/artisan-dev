@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import tempfile
 from dataclasses import dataclass
@@ -63,6 +64,7 @@ from artisan.schemas.operation_config.environment import Environment
 from artisan.utils.hashing import canonical_json_bytes
 
 BINDING_FILENAME = NATIVE_BINDING_FILENAME
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -103,11 +105,22 @@ def prepare_native_environment(
         system_env=system_env,
     )
     if reused is not None:
+        logger.info(
+            "Reusing prepared native environment %r (%s)",
+            declaration.name,
+            selected_platform,
+        )
         return reused
 
     with tempfile.TemporaryDirectory(
         prefix="artisan-wheels-", dir=cache_root
     ) as wheel_dir:
+        if inputs.packages:
+            logger.info(
+                "Building %d local wheel(s) for environment %r",
+                len(inputs.packages),
+                declaration.name,
+            )
         built = build_local_packages(inputs, output_dir=Path(wheel_dir))
         captured = capture_environment_source(inputs, built.sources)
         source = captured.source
@@ -127,6 +140,11 @@ def prepare_native_environment(
                 with new_entry(code):
                     code.mkdir()
                     if built.wheel_paths:
+                        logger.info(
+                            "Creating code layer with %d wheel(s) for environment %r",
+                            len(built.wheel_paths),
+                            source.name,
+                        )
                         create_code_layer(
                             code,
                             prefix=dependencies.prefix,
@@ -223,6 +241,11 @@ def _prepare_dependencies(
     with preparation_lock(entry) as lock:
         use_entry(entry)
         if not (entry / NATIVE_DEPENDENCIES_FILENAME).exists():
+            logger.info(
+                "Installing locked Pixi dependencies for environment %r (%s)",
+                source.name,
+                selected_platform,
+            )
             with new_entry(entry):
                 captured.write(
                     entry, only=selected.paths, placeholders=selected.placeholders

@@ -81,6 +81,28 @@ class InvocationDiagnostic(_DiagnosticModel):
         return self
 
 
+class CallbackDiagnostic(_DiagnosticModel):
+    """One observed in-process configured callback invocation."""
+
+    call_id: str
+    selection_key: str
+    operation_name: str
+    operation_version: str
+    succeeded: bool = Field(strict=True)
+    duration_seconds: Seconds
+    timings: dict[str, Seconds] = Field(default_factory=dict)
+    error: str | None = Field(default=None, max_length=MAX_DIAGNOSTIC_MESSAGE)
+
+    @model_validator(mode="after")
+    def _consistent_outcome(self) -> Self:
+        if self.succeeded and (
+            self.error is not None or self.error_envelope is not None
+        ):
+            msg = "Successful callback diagnostics cannot carry an error"
+            raise ValueError(msg)
+        return self
+
+
 class ExecutionResourcesObservation(BaseModel):
     """Observed provider execution placement, excluded from scientific identity."""
 
@@ -113,6 +135,7 @@ class DeliveryDiagnostics(_DiagnosticModel):
     error: str | None = Field(max_length=MAX_DIAGNOSTIC_MESSAGE)
     gpu_host: ObservedGPUHost | None = None
     execution_resources: ExecutionResourcesObservation | None = None
+    callbacks: tuple[CallbackDiagnostic, ...] = ()
 
     @model_validator(mode="after")
     def _consistent_outcome(self) -> Self:
@@ -134,5 +157,9 @@ class DeliveryDiagnostics(_DiagnosticModel):
         identifiers = [item.invocation_id for item in self.invocations]
         if len(identifiers) != len(set(identifiers)):
             msg = "Invocation diagnostics repeat an observed lifecycle partition"
+            raise ValueError(msg)
+        callback_ids = [item.call_id for item in self.callbacks]
+        if len(callback_ids) != len(set(callback_ids)):
+            msg = "Callback diagnostics repeat an observed callback call"
             raise ValueError(msg)
         return self

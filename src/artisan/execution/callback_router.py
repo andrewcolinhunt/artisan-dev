@@ -94,6 +94,7 @@ from artisan.utils.external_tools import redact_values
 
 if TYPE_CHECKING:
     from artisan.execution.compute.prepared import PreparedExecuteRouter
+    from artisan.execution.recording.delivery_diagnostics import DeliveryRecorder
 
 _inside_callback: ContextVar[bool] = ContextVar(
     "artisan_inside_callback", default=False
@@ -221,6 +222,7 @@ def _invoke_callback_creator_partition(
     step_number: int | None = None,
     fs: AbstractFileSystem | None = None,
     call_path: tuple[str, ...] = (),
+    timings: dict[str, float] | None = None,
 ) -> ArtifactResult:
     del call_path
     scope = (
@@ -228,18 +230,25 @@ def _invoke_callback_creator_partition(
         if has_command_scope() or operation.is_command_op()
         else nullcontext()
     )
+    partition_timings: dict[str, float] = {}
     with operation_command_scope(operation), scope:
         paths = InvocationPaths.create(root / uuid4().hex, files_enabled=True)
-        return invoke_operation(
-            operation,
-            context,
-            paths=paths,
-            execute_router=execute_router,
-            batch_size=batch_size,
-            materialization_references=materialization_references,
-            step_number=step_number,
-            fs=fs,
-        )
+        try:
+            return invoke_operation(
+                operation,
+                context,
+                paths=paths,
+                execute_router=execute_router,
+                batch_size=batch_size,
+                materialization_references=materialization_references,
+                step_number=step_number,
+                fs=fs,
+                timings=partition_timings,
+            )
+        finally:
+            if timings is not None:
+                for phase, elapsed in partition_timings.items():
+                    timings[phase] = timings.get(phase, 0.0) + elapsed
 
 
 def _relocate_file_outputs(
@@ -422,6 +431,9 @@ class CallbackRouter:
     preserve_working: bool = False
     parent_artifacts: Mapping[str, Artifact] = field(default_factory=dict)
     isolated_dispatcher: IsolatedCallbackDispatcher | None = None
+    diagnostics: DeliveryRecorder | None = field(
+        default=None, repr=False, compare=False
+    )
     _progress_lock: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False, compare=False
     )
@@ -434,25 +446,71 @@ class CallbackRouter:
         report_progress(
             f"callback_running:{selection_key}",
             message=f"Running callback {selection_key}",
+            current=completed,
+            unit="callbacks",
             metrics={
                 "callback_key": selection_key,
                 "callbacks_completed": completed,
             },
         )
+        succeeded = False
         try:
             yield
+            succeeded = True
         finally:
             with self._progress_lock:
-                self._callbacks_completed += 1
+                if succeeded:
+                    self._callbacks_completed += 1
                 completed = self._callbacks_completed
-            report_progress(
-                "callbacks_completed",
-                message=f"Completed callback {selection_key}",
-                metrics={
-                    "callback_key": selection_key,
-                    "callbacks_completed": completed,
-                },
-            )
+            if succeeded:
+                report_progress(
+                    "callbacks_completed",
+                    message=f"Completed callback {selection_key}",
+                    current=completed,
+                    unit="callbacks",
+                    metrics={
+                        "callback_key": selection_key,
+                        "callbacks_completed": completed,
+                    },
+                )
+            else:
+                report_progress(
+                    f"callback_failed:{selection_key}",
+                    message=f"Callback {selection_key} failed",
+                    current=completed,
+                    unit="callbacks",
+                    metrics={
+                        "callback_key": selection_key,
+                        "callbacks_completed": completed,
+                    },
+                )
+
+    @contextmanager
+    def _record_in_process_callback(
+        self,
+        call_id: str,
+        selection_key: str,
+        entry: PreparedCalledOperation,
+    ) -> Iterator[dict[str, float]]:
+        timings: dict[str, float] = {}
+        started = time.perf_counter()
+        failure: BaseException | None = None
+        try:
+            yield timings
+        except BaseException as error:
+            failure = error
+            raise
+        finally:
+            if self.diagnostics is not None:
+                self.diagnostics.record_callback(
+                    call_id=call_id,
+                    selection_key=selection_key,
+                    operation_name=entry.contract.definition.name,
+                    operation_version=entry.contract.definition.version,
+                    duration_seconds=time.perf_counter() - started,
+                    timings=timings,
+                    failure=failure,
+                )
 
     def _lookup_entry(
         self,
@@ -505,6 +563,7 @@ class CallbackRouter:
         config_references: Mapping[tuple[str, int], Mapping[str, Artifact]],
         external_files: Mapping[str, PreparedExternalFiles] | None,
         work_root: Path,
+        timings: dict[str, float] | None = None,
     ) -> ArtifactResult:
         from artisan.execution.local_execution import execute_local_call, local_inputs
 
@@ -530,7 +589,11 @@ class CallbackRouter:
             return execute_local_call(
                 plan,
                 context.artifacts,
-                partial(_invoke_callback_creator_partition, root=work_root),
+                partial(
+                    _invoke_callback_creator_partition,
+                    root=work_root,
+                    timings=timings,
+                ),
                 work_root,
                 identity=identity,
                 context=frozen_context,
@@ -564,7 +627,12 @@ class CallbackRouter:
         if entry.route == "in_process":
             work_root = call_dir / "work"
             uncertain = False
-            with self._callback_progress_scope(selection_key):
+            with (
+                self._callback_progress_scope(selection_key),
+                self._record_in_process_callback(
+                    call_id, selection_key, entry
+                ) as cb_timings,
+            ):
                 try:
                     result = self._execute_in_process(
                         selection_key,
@@ -574,6 +642,7 @@ class CallbackRouter:
                         config_references=config_references or {},
                         external_files=external_files,
                         work_root=work_root,
+                        timings=cb_timings,
                     )
                     return _relocate_file_outputs(
                         result, work_root=work_root, out_dir=call_dir / "out"
@@ -641,7 +710,12 @@ class CallbackRouter:
             )
             work_root = call_dir / "work"
             uncertain = False
-            with self._callback_progress_scope(request.selection_key):
+            with (
+                self._callback_progress_scope(request.selection_key),
+                self._record_in_process_callback(
+                    request.call_id, request.selection_key, entry
+                ) as cb_timings,
+            ):
                 try:
                     result = self._execute_in_process(
                         request.selection_key,
@@ -651,6 +725,7 @@ class CallbackRouter:
                         config_references=live_refs,
                         external_files=None,
                         work_root=work_root,
+                        timings=cb_timings,
                     )
                     return serialize_result_to_response(
                         request.call_id, result, call_dir=call_dir

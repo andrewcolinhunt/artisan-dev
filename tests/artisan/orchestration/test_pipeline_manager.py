@@ -272,3 +272,42 @@ def test_pipeline_run_accepts_string_failure_policy(
             failure_policy="continue",
         )
         assert result.status == StepStatus.SUCCEEDED
+
+
+def test_pipeline_run_id_property_and_finalize_summary(tmp_path: Path) -> None:
+    pipeline, _ = _pipeline(tmp_path)
+    assert pipeline.pipeline_run_id == pipeline.config.pipeline_run_id
+    with pipeline:
+        pipeline.run(Transform, inputs={"structure": [structure(0)]})
+    summary = pipeline.finalize()
+    assert summary["pipeline_run_id"] == pipeline.pipeline_run_id
+
+
+def test_exit_after_finalize_with_exception_does_not_cancel_or_warn(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import logging
+
+    monkeypatch.setattr(logging.getLogger("artisan"), "propagate", True)
+    pipeline, _ = _pipeline(tmp_path)
+    cancelled = False
+
+    def fail_if_called() -> tuple[object, ...]:
+        nonlocal cancelled
+        cancelled = True
+        msg = "cancel() must not be called after finalize()"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(pipeline, "cancel", fail_if_called)
+    with (
+        caplog.at_level(logging.WARNING),
+        pytest.raises(RuntimeError, match="post-finalize boom"),
+        pipeline,
+    ):
+        pipeline.run(Transform, inputs={"structure": [structure(0)]})
+        summary = pipeline.finalize()
+        assert summary["pipeline_run_id"] == pipeline.pipeline_run_id
+        msg = "post-finalize boom"
+        raise RuntimeError(msg)
+    assert not cancelled
+    assert "cancellation requested" not in caplog.text

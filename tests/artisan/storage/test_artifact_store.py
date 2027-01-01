@@ -169,3 +169,29 @@ def test_empty_store_returns_typed_empty_queries(
     }
     assert store.load_original_names(["a" * 32]) == {}
     assert store.load_type_map([]) == {}
+
+
+def test_artifact_store_accepts_pathlike_roots(tmp_path) -> None:
+    from fixtures.retained_inspection import inspection_store
+
+    delta_root = tmp_path / "delta"
+    committer = inspection_store(delta_root)
+    metric = MetricArtifact.draft({"score": 1.0}, "m.json", 0).finalize()
+    commit_inspection_attempt(
+        delta_root, committer=committer, outputs={"metrics": [metric]}
+    )
+
+    store = ArtifactStore(delta_root, files_root=tmp_path / "files")
+    assert store.base_path == str(delta_root)
+    assert store.files_root == str(tmp_path / "files")
+    loaded = store.get_artifact(metric.artifact_id)
+    assert loaded is not None
+    assert loaded.artifact_id == metric.artifact_id
+
+
+def test_storage_package_dir_lists_public_exports() -> None:
+    import artisan.storage
+
+    assert dir(artisan.storage) == sorted(artisan.storage.__all__)
+    assert "ArtifactStore" in dir(artisan.storage)
+    assert "PublicationExport" in dir(artisan.storage)

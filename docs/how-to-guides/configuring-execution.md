@@ -282,8 +282,10 @@ curator step has one unit.
 
 A step reused as a whole has no counts, because its `cache_hit` disposition
 says that everything was reused. A step that stopped before looking for earlier
-results has no counts either. `Filter` always runs, because it searches the store for
-metrics. See
+results has no counts either. `Filter` declares `cacheable = False` because
+earlier steps outside its inputs can add metrics, so its units report
+`operation_not_cacheable` (whereas `searched_store` applies to cacheable
+curators that query the store beyond their declared inputs). See
 [when a curator is reused](writing-curator-operations.md#when-a-curator-is-reused).
 At the end of a run, one line says how many steps cannot be reused later because
 their runner does not record its software.

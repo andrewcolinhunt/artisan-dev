@@ -53,6 +53,9 @@ inspection does not make internal helpers public: authoring imports come from
   without eagerly importing operations. List operation modules separately as
   plain strings in `__artisan_operations__` so store readers and workers can
   load artifact types without importing heavy operation dependencies.
+  To load a local pure-Python custom artifact package into pipeline workers
+  without mutating the base environment or `pixi.lock`, layer it with
+  `Environment.from_pixi(..., extra_packages=(pkg_dir,))`.
   Workers, inspection, repair, and replay need these trusted definitions (see
   [contracts and examples](references/contracts-and-examples.md)).
 - **Reference state:** Construction with only `artifact_id` and `artifact_type`
@@ -74,7 +77,12 @@ inspection does not make internal helpers public: authoring imports come from
   and step number, derives descriptors, and returns an unfinalized `cls`.
   Operations choose names and declare exact parents, then return drafts for finalization.
   Inherit `finalize()`; never assign an ID or hash directly into `artifact_id`.
-  Embedded `content` bytes use the default `_identity_payload()`. Additional
+  Embedded `content` bytes use the default `_identity_payload()`. Structured
+  embedded types without a `content: bytes` field must override
+  `_identity_payload()` to return canonical bytes when hydrated and `None` when
+  required fields are unset (`is_hydrated` delegates to
+  `_identity_payload() is not None`); see
+  [contracts and examples](references/contracts-and-examples.md). Additional
   independently meaningful fields must enter a deterministic type-owned
   payload. Validate content-derived fields in `_validate_identity_descriptors()`.
   The framework adds the concrete type, declared name/extension, and metadata

@@ -99,6 +99,86 @@ class ScaleData(OperationDefinition):
         return result
 ```
 
+### Command creator example (`execute_command` + `ToolSpec`)
+
+Command creators declare `tool: ToolSpec` and override `execute_command(self, inputs)` instead of `execute_function`. For authored commands, Artisan unwraps single-element lists produced by `PerArtifact` slicing before calling `execute_command`, runs the command with `execute_dir` as its working directory, and collects files written there into `PostprocessInput.file_outputs`:
+
+```python
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, ClassVar
+
+from artisan.operations.base import OperationDefinition, PerArtifact
+from artisan.schemas import (
+    ArtifactResult,
+    CSVArtifact,
+    InputSpec,
+    OutputSpec,
+    PostprocessInput,
+    PreprocessInput,
+    ToolSpec,
+)
+
+
+class HeadCSV(OperationDefinition):
+    name = "head_csv"
+
+    inputs: ClassVar[dict[str, InputSpec]] = {
+        "dataset": InputSpec(artifact_type="csv", materialize=True),
+    }
+    outputs: ClassVar[dict[str, OutputSpec]] = {
+        "dataset": OutputSpec(
+            artifact_type="csv",
+            derives_from={"inputs": ["dataset"]},
+        ),
+    }
+
+    tool: ToolSpec = ToolSpec(executable="python", subcommand="-c")
+
+    def preprocess(self, inputs: PreprocessInput) -> dict[str, Any]:
+        return {
+            "item": PerArtifact(
+                [
+                    {
+                        "path": str(artifact.materialized_path),
+                        "out_name": f"{artifact.artifact_id}_head.csv",
+                    }
+                    for artifact in inputs.input_artifacts["dataset"]
+                ]
+            )
+        }
+
+    def execute_command(self, inputs: dict[str, Any]) -> list[str]:
+        item = inputs[
+            "item"
+        ]  # Single-element PerArtifact slice is unwrapped to a dict.
+        script = (
+            "from pathlib import Path; import sys; "
+            "lines = Path(sys.argv[1]).read_text().splitlines()[:5]; "
+            "Path(sys.argv[2]).write_text('\\n'.join(lines) + '\\n')"
+        )
+        # Relative output path writes inside execute_dir (the command cwd).
+        return [*self.tool.parts(), script, item["path"], item["out_name"]]
+
+    def postprocess(self, inputs: PostprocessInput) -> ArtifactResult:
+        files = {Path(p).name: Path(p) for p in inputs.file_outputs}
+        result = ArtifactResult(artifacts={"dataset": []}, lineage={"dataset": []})
+        for index, artifact in enumerate(inputs.input_artifacts["dataset"]):
+            out_path = files[f"{artifact.artifact_id}_head.csv"]
+            draft = CSVArtifact.draft(
+                content=out_path.read_bytes(),
+                original_name=f"{artifact.original_name}_head.csv",
+                step_number=inputs.step_number,
+            )
+            result.add_artifact(
+                "dataset",
+                draft,
+                sources={"dataset": [inputs.ref("dataset", index=index)]},
+            )
+        return result
+```
+
 ### Exact lineage declaration patterns
 
 | Pattern | `OutputSpec.derives_from` | Notes |
@@ -211,7 +291,7 @@ runner = LocalRunner()
 runner.prepare(ConfiguredGenerator, called_operations=selected)
 ```
 
-Inside the parent operation, call `run_operation(DataGenerator, selection_key="generator", params={"seed": seed}, work_dir=work_dir)` (`definition` is optional when `selection_key` is passed).
+Inside the parent operation, call `run_operation(selection_key="generator", params={"seed": seed})` (`definition` is optional when `selection_key` is passed, and callback contexts manage scratch directories automatically — do not manually construct a `work_dir` for callback calls; `work_dir` is only needed for standalone file-producing or command calls outside a callback). `run_operation` returns an `ArtifactResult` whose finalized outputs are in `result.artifacts[role]` (`dict[str, list[Artifact]]`).
 
 - Command parents (including `run_function_as_command = True`) must set
   `calls_operations = True` so the parent worker opens a Unix-socket callback

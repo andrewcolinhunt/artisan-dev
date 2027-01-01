@@ -286,6 +286,24 @@ class TestOpDescribe:
         envelope = json.loads(capsys.readouterr().out)
         assert envelope["code"] == "unknown_operation"
         assert "cli_runner_op_test" in envelope["suggestions"]
+        assert "--load-module" in envelope["hint"]
+        assert "artisan.operations.examples" in envelope["hint"]
+
+    def test_describe_supports_class_name_and_enriched_fields(self, capsys):
+        rc = main(["op", "describe", "IngestCSV", "--json"])
+
+        assert rc == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["name"] == "ingest_csv"
+        assert payload["class_name"] == "IngestCSV"
+        assert payload["import_path"] == "artisan.operations.curator:IngestCSV"
+        assert payload["group_by"] is None
+        assert payload["independent_input_streams"] is False
+        assert payload["has_command_environment"] is False
+        assert (
+            'pipeline.run(IngestCSV, inputs=["/path/to/file.csv", ...])'
+            in (payload["inputs"]["file"]["description"])
+        )
 
     def test_unknown_op_human_mode_uses_stderr(self, capsys):
         rc = main(["op", "describe", "no_such_op_anywhere"])
@@ -326,6 +344,9 @@ class TestOpDescribe:
         recompiled = json.loads(capsys.readouterr().out)
         assert recompiled["composition"]["status"] == "compiled_params"
         assert len(recompiled["composition"]["ephemeral_outputs"]) == 1
+        gen_call = recompiled["composition"]["calls"][0]
+        assert gen_call["operation"] == "data_generator"
+        assert gen_call["params"]["count"] == 3
 
     def test_describe_params_errors_emit_structured_envelopes(self, capsys):
         from artisan.composites.examples import GenerateAndScore
@@ -430,6 +451,43 @@ class TestFailures:
         table = capsys.readouterr().out
         assert all(name in table for name in ("scope", "units", "error", "Packed"))
 
+    def test_human_table_does_not_truncate_triage_columns(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        import polars as pl
+
+        exec_id = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"
+        long_error = (
+            "RuntimeError: input dataset failed validation because column "
+            "'coordinate_z' contained NaN values at row 128"
+        )
+        log_fragment = f"20260101/20260101T120000123456Z_{exec_id}.log"
+        frame = pl.DataFrame(
+            {
+                "step": [1],
+                "operation": ["data_transformer"],
+                "scope": ["execution"],
+                "execution_run_id": [exec_id],
+                "timestamp_start": ["2026-01-01T12:00:00Z"],
+                "code": ["op_execute_failed"],
+                "field": [None],
+                "suggestions": [None],
+                "units": [None],
+                "error": [long_error],
+                "log": [log_fragment],
+            }
+        )
+        monkeypatch.setattr(
+            "artisan.visualization.inspect.inspect_failures",
+            MagicMock(return_value=frame),
+        )
+
+        assert main(["failures", "--delta-root", str(tmp_path)]) == 0
+        table = capsys.readouterr().out
+        assert exec_id in table
+        assert long_error in table
+        assert log_fragment in table
+
 
 class TestProvenance:
     """CLI formatting and routing; retained-reader traversal is tested separately."""
@@ -452,6 +510,12 @@ class TestProvenance:
                 edges=edges,
                 truncated=truncated,
             )
+        )
+        store = MagicMock()
+        store.load_type_map.return_value = {"b" * 32: "csv"}
+        monkeypatch.setattr(
+            "artisan.storage.core.provenance_store.ProvenanceStore",
+            MagicMock(return_value=store),
         )
         monkeypatch.setattr("artisan.provenance.provenance_edges", read)
         assert (
@@ -476,12 +540,76 @@ class TestProvenance:
         assert read.call_args.kwargs["direction"] == direction
         assert read.call_args.kwargs["depth"] == depth
 
-    def test_empty_supported_store_has_no_edges(self, tmp_path, capsys):
+    @pytest.mark.parametrize("bad_id", ["a" * 32, "a" * 8])
+    def test_unknown_or_truncated_artifact_id_fails_fast(
+        self, tmp_path, capsys, bad_id
+    ):
         _seed_steps(tmp_path, [])
         assert (
-            main(["provenance", "a" * 32, "--delta-root", str(tmp_path), "--json"]) == 0
+            main(["provenance", bad_id, "--delta-root", str(tmp_path), "--json"]) == 1
         )
-        assert json.loads(capsys.readouterr().out)["edges"] == []
+        envelope = json.loads(capsys.readouterr().out)
+        assert envelope["code"] == "outcome_selection_invalid"
+        assert envelope["field"] == "artifact_id"
+        assert bad_id in envelope["message"]
+        assert "truncated" in envelope["hint"].lower()
+
+        assert main(["provenance", bad_id, "--delta-root", str(tmp_path)]) == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert bad_id in captured.err
+        assert "truncated" in captured.err.lower()
+
+    def test_committed_root_artifact_succeeds_with_empty_backward_edges(
+        self, tmp_path, capsys
+    ):
+        from artisan.operations.examples.data_generator import DataGenerator
+        from artisan.orchestration import PipelineManager
+        from artisan.visualization.inspect import inspect_membership
+
+        delta_root = tmp_path / "delta"
+        staging_root = tmp_path / "staging"
+        with PipelineManager.create(
+            name="prov_root",
+            delta_root=str(delta_root),
+            staging_root=str(staging_root),
+            display=False,
+        ) as pipeline:
+            pipeline.run(DataGenerator, params={"count": 1})
+        artifact_id = str(inspect_membership(str(delta_root))["artifact_id"][0])
+
+        assert (
+            main(
+                [
+                    "provenance",
+                    artifact_id,
+                    "--delta-root",
+                    str(delta_root),
+                    "--direction",
+                    "backward",
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["artifact_id"] == artifact_id
+        assert payload["edges"] == []
+
+        assert (
+            main(
+                [
+                    "provenance",
+                    artifact_id[:8],
+                    "--delta-root",
+                    str(delta_root),
+                    "--json",
+                ]
+            )
+            == 1
+        )
+        envelope = json.loads(capsys.readouterr().out)
+        assert envelope["code"] == "outcome_selection_invalid"
 
 
 @pytest.mark.parametrize("apply", [False, True])
@@ -606,6 +734,43 @@ def test_store_gc_forwards_vacuum_and_files_root(
     assert kwargs["delta_root"] == str(tmp_path / "delta")
     assert kwargs["files_root"] == str(tmp_path / "files")
     assert kwargs["vacuum"] is vacuum
+    assert kwargs["dry_run"] is False
+
+
+def test_store_gc_forwards_dry_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from artisan.storage.io import repair
+    from artisan.storage.io.repair import GCReport
+
+    expected = GCReport(
+        removed_provenance_rows=1,
+        removed_artifact_rows=2,
+        removed_carrier_files=0,
+        removed_temp_files=0,
+        vacuumed_tables=(),
+    )
+    gc_mock = MagicMock(return_value=expected)
+    monkeypatch.setattr(repair, "gc_store", gc_mock)
+    assert (
+        main(
+            [
+                "store",
+                "gc",
+                "--delta-root",
+                str(tmp_path / "delta"),
+                "--dry-run",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["removed_artifact_rows"] == 2
+    assert gc_mock.call_args.kwargs["dry_run"] is True
+    assert gc_mock.call_args.kwargs["vacuum"] is False
 
 
 def test_store_gc_on_empty_store_returns_zero_counts(
@@ -897,17 +1062,27 @@ class TestReuse:
         assert rc == 0
         human = capsys.readouterr().out
         assert '"params.scale_factor"' in human
+        assert "Showing latest step by default" not in human
         assert reader.call_args.kwargs["step_name"] == "transform"
         assert reader.call_args.kwargs["step_number"] == 1
         assert reader.call_args.kwargs["step_run_id"] == "2" * 32
 
-        # default (no step selector) passes None
+        # default (no step selector) passes None and remains pure JSON under --json
         rc = main(["reuse", "run-2", "--delta-root", str(tmp_path), "--json"])
         assert rc == 0
-        capsys.readouterr()
+        default_json = json.loads(capsys.readouterr().out)
+        assert default_json["step_name"] == "transform"
         assert reader.call_args.kwargs["step_name"] is None
         assert reader.call_args.kwargs["step_number"] is None
         assert reader.call_args.kwargs["step_run_id"] is None
+
+        # default (no step selector) in human mode explicitly names the selected step
+        rc = main(["reuse", "run-2", "--delta-root", str(tmp_path)])
+        assert rc == 0
+        default_human = capsys.readouterr().out
+        assert "Showing latest step by default: step 1 (transform)" in default_human
+        assert "--step" in default_human
+        assert '"params.scale_factor"' in default_human
 
     def test_reuse_rejects_conflicting_step_flags(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]

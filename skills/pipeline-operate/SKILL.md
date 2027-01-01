@@ -50,7 +50,7 @@ store contains custom domain artifact types):
 | Discover / inspect operations | `artisan op list [--kind ...] [--query ...] [--json]` / `artisan op describe <name> [--params '{...}'] [--json]` |
 | Replay one execution locally | `artisan execution replay <exec_id> --delta-root <root> --debug-root <dir> [--operation MODULE:CLASS] [--allow-code-change] [--json]` |
 | Modal remote call control | `artisan modal status --delta-root <root> [--run <run_id>]` / `artisan modal cancel --delta-root <root> --run <run_id>` |
-| Store recovery / repair | `artisan store repair --delta-root <root> --staging-root <dir> [--apply]` / `artisan store abandon-step --delta-root <root> --staging-root <dir> --step-run-id <id> --confirm-terminated --reason <text>` |
+| Store recovery / repair / GC | `artisan store repair --delta-root <root> --staging-root <dir> [--apply]` / `artisan store abandon-step --delta-root <root> --staging-root <dir> --step-run-id <id> --confirm-terminated --reason <text>` / `artisan store gc --delta-root <root> [--dry-run] [--vacuum] [--json]` |
 
 ---
 
@@ -65,7 +65,8 @@ from artisan.visualization import inspect_pipeline, read_history
 # pipeline_run_id, run_name, step_count, last_status, started_at, ended_at
 runs = list_runs(delta_root)
 
-# RunStatus with .steps (status, step_run_id, reused_units, cache_reuse)
+# RunStatus: .last_status, .steps (list of RunStepStatus with
+# .name, .step_number, .status, .skip_reason, .step_run_id, .reused_units, .cache_reuse)
 status = run_status(delta_root, run_id)
 overview = inspect_pipeline(delta_root, pipeline_run_id=run_id)
 
@@ -106,14 +107,15 @@ CLI equivalent: `artisan reuse <run_id> --delta-root <root> --step score --json`
 ```python
 from artisan.visualization import (
     inspect_commands,
+    inspect_delivery_diagnostics,
     inspect_executions,
     inspect_failures,
     inspect_step_logs,
     inspect_worker_log,
 )
 
-# Columns: step, operation, scope, execution_run_id, timestamp_start,
-# code, field, suggestions, units, error, log
+# Columns: step, operation, scope, pipeline_run_id, step_name, execution_run_id,
+# timestamp_start, code, field, suggestions, units, error, log
 failures = inspect_failures(delta_root, pipeline_run_id=run_id)
 
 # All outer executions (succeeded, failed, cached) with unit_index & resources:
@@ -126,13 +128,23 @@ logs = inspect_step_logs(delta_root, run_id, step_name="transform_script")
 
 # For one execution_run_id (from failures or execs):
 # invocations[*].call_path, operation_name,
-# recording.commands[*].requested_argv / argv / returncode
+# recording.commands[*].requested_argv / argv / returncode (omits tool_output)
 commands = inspect_commands(delta_root, exec_id)
-worker_log = inspect_worker_log(delta_root, exec_id)  # text or None
+
+# Full DeliveryDiagnostics (includes tool_output and in-process callbacks):
+diag = inspect_delivery_diagnostics(delta_root, exec_id)
+tool_output = diag.invocations[0].tool_output if diag and diag.invocations else None
+callbacks = diag.callbacks if diag else ()
+
+# Separate provider log only (returns None for normal local runs):
+worker_log = inspect_worker_log(delta_root, exec_id)
 ```
 
 Rows with `scope="unit"` or `scope="step"` have `execution_run_id=None` and no
-log file; report their `units` and `error` directly.
+log file; report their `units` and `error` directly. Use
+`inspect_delivery_diagnostics()` when you need captured command `stdout`/`stderr`
+(`diag.invocations[i].tool_output`); `inspect_commands()` omits `tool_output`,
+and `inspect_worker_log()` returns `None` for normal local runs.
 
 ### 4. Accepted Cohort Filtering and Exact Unrounded Metrics
 
@@ -167,6 +179,8 @@ metrics = inspect_metrics(
 sel = OutcomeSelection(
     pipeline_run_id=run_id, step_name="score_accepted", role="metrics"
 )
+# read_metric_schema accepts OutcomeSelection directly, or (delta_root, run_id, step_name=...)
+# when discovering available roles:
 schema = read_metric_schema(delta_root, sel)
 obs = read_metric_observations(
     delta_root,
@@ -180,6 +194,11 @@ passing = obs.filter(
 )
 pass_rate = passing.height / obs.height
 ```
+
+`read_metric_observations` expects numeric (`Float64`/`Int64`) values for
+`metric_paths` (string or non-numeric leaves are marked `unassessed` and become
+`null` in the DataFrame); use `metadata_keys` or `inspect_metrics()` when you
+need string fields.
 
 ### 5. Paired Run Comparison in Polars
 
@@ -255,13 +274,33 @@ with_settings = proj.join(
 )
 ```
 
+`project_lineage` emits unprefixed anchor columns (`artifact_id`,
+`artifact_type`, `original_name`, `role`, `step_number`, `step_name`,
+`origin_step_number`, and `meta::<key>` for `anchor.metadata_keys`) alongside
+prefixed hop columns (`<alias>::artifact_id`, `<alias>::original_name` when
+`include_name=True`, `<alias>::step_number` / `<alias>::step_name` when
+`include_step=True`, `<alias>::meta::<key>`, and flattened metric columns).
+Note two provenance subtleties:
+
+- **Passthrough curators** (`Filter`, `Merge`) preserve `artifact_id` and
+  `origin_step_number` without creating a new artifact or self-edge, so
+  targeting the passthrough's producing step as an `AncestorSpec` from the
+  passthrough anchor returns `null`.
+- **Pre-admission `file_ref`s** (created when passing raw file paths to
+  `IngestCSV` or another `IngestFiles` subclass) have no step output row, so
+  targeting a step on `AncestorSpec` returns `null`; omit step selectors
+  (`AncestorSpec(artifact_type="file_ref")`) or use
+  `store.provenance.get_direct_ancestors` / `artisan provenance`. When inspecting
+  a `FileRefArtifact`, `fref.path` holds the managed `.bin` carrier path while
+  the original filename is `f"{fref.original_name}{fref.extension or ''}"`.
+
 ### 7. Inspect Arrays (Without Hydrating Payloads) and Composite Inner Commands
 
 ```python
 from artisan.visualization import inspect_arrays, inspect_commands, inspect_executions
 
-# Array descriptors (shape, dtype, axis_types, layout, units) without payloads:
-arrays = inspect_arrays(delta_root, pipeline_run_id=run_id, step_number=1)
+# Array descriptors (shape, dtype, axis_types, axis_names, layout, units) without payloads:
+arrays = inspect_arrays(delta_root, pipeline_run_id=run_id, step_name="embed")
 
 # Composite step outer execution(s) and inner command invocations:
 comp_execs = inspect_executions(
@@ -282,14 +321,17 @@ import json
 import polars as pl
 from artisan.orchestration import list_runs, run_status
 from artisan.storage import PublicationExport, is_publication_export
-from artisan.visualization import inspect_membership
+from artisan.visualization import inspect_membership, inspect_metrics
 
 assert is_publication_export(bundle_dir)
 runs = list_runs(bundle_dir)
 status = run_status(bundle_dir, run_id)
 mem = inspect_membership(bundle_dir, pipeline_run_id=run_id, include_metadata=True)
+metrics = inspect_metrics(
+    bundle_dir, pipeline_run_id=run_id, step_name="score_accepted"
+)
 
-# Read metric values or trace lineage via PublicationExport.open_store():
+# Or read raw metric JSON / trace lineage via PublicationExport.open_store():
 store = PublicationExport(bundle_dir).open_store()
 metric_ids = mem.filter(pl.col("step_name") == "score_accepted")[
     "artifact_id"
@@ -301,7 +343,18 @@ parsed = {
 }
 ```
 
-### 9. Replay One Committed Execution Locally
+### 9. Step and Execution Timings
+
+```python
+from artisan.visualization import PipelineTimings
+
+timings = PipelineTimings.from_delta(delta_root, pipeline_run_id=run_id)
+step_df = timings.step_timings()
+exec_df = timings.execution_timings()  # all steps, or pass step_number=1
+stats_df = timings.execution_stats()  # all steps, or pass step_number=1
+```
+
+### 10. Replay One Committed Execution Locally
 
 Replay runs a single committed execution in a fresh diagnostic scratch directory
 without altering ordinary cache entries. `--operation` / `operation=` is

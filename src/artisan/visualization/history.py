@@ -50,16 +50,71 @@ def read_history(
     artifact_type: str | None = None,
     artifact_ids: list[str] | None = None,
     params: Mapping[str, Any] | None = None,
-    files_root: str | None = None,
+    files_root: str | os.PathLike[str] | None = None,
     storage: StorageConfig | None = None,
 ) -> pl.DataFrame:
-    """List the accepted outputs of every run with the settings behind them."""
+    """List the accepted outputs of every run with the settings behind them.
+
+    Reads the latest attempt at each logical step position across all runs (or
+    a filtered subset) and returns one row per accepted ``(pipeline_run_id,
+    step_number, role, artifact_id)`` export.
+
+    Args:
+        store: Path to the store's Delta Lake root directory.
+        pipeline_run_id: Restrict rows to this exact pipeline run ID.
+        run_name: Restrict rows to runs recorded with this pipeline name.
+        operation: Restrict rows to steps matching this operation identifier.
+            Accepts the CamelCase class name (e.g. ``"DataTransformer"``),
+            the registered snake_case name (e.g. ``"data_transformer"``), or
+            the full ``module.ClassName`` path.
+        step_name: Restrict rows to steps with this step name.
+        artifact_type: Restrict rows to exported artifacts of this type.
+        artifact_ids: Restrict rows to these artifact IDs.
+        params: Restrict rows to steps whose recorded parameters match every
+            key/value pair in this mapping.
+        files_root: Managed carrier root; required for nonlocal/custom storage.
+        storage: Filesystem and storage options; local by default.
+
+    Returns:
+        Polars DataFrame sorted by ``("pipeline_run_id", "step_number", "role",
+        "artifact_id")`` with columns:
+
+        - ``pipeline_run_id`` (``String``): Pipeline run identifier.
+        - ``run_name`` (``String``): Pipeline name recorded for the run, if any.
+        - ``step_number`` (``Int32``): Logical step position in the run.
+        - ``step_name`` (``String``): Human-readable step name.
+        - ``step_run_id`` (``String``): Accepted step attempt identifier.
+        - ``operation`` (``String``): Full ``module.ClassName`` of the step's
+          operation or composite.
+        - ``params`` (``String``): JSON-encoded top-level step parameters.
+        - ``called_params`` (``String``): JSON-encoded parameters of nested
+          composite or configured child calls, or null if none.
+        - ``other_settings`` (``String``): JSON-encoded non-parameter recipe
+          settings included in cache identity.
+        - ``role`` (``String``): Output role under which the artifact was
+          exported.
+        - ``artifact_type`` (``String``): Artifact type key.
+        - ``artifact_id`` (``String``): Content-addressed artifact identifier.
+        - ``produced`` (``Boolean``): True if the step created the artifact,
+          False if it passed through an existing boundary artifact.
+        - ``reused_from`` (``String``): Origin ``pipeline_run_id`` when the
+          unit was reused from another run, or null otherwise.
+        - ``finished_at`` (``Datetime("us", "UTC")``): Step completion
+          timestamp.
+
+    Raises:
+        ArtisanError: If ``params`` names a parameter not recorded by any step
+            matching the other filters.
+        StoreIntegrityError: If a completed step lacks a persisted recipe.
+    """
     from artisan.storage.core.fixed_store_view import FixedStoreView
     from artisan.storage.core.step_history import read_step_history
     from artisan.storage.io.retained_store import open_configured_store
 
     committer = open_configured_store(
-        os.fspath(store), files_root=files_root, storage=storage
+        os.fspath(store),
+        files_root=None if files_root is None else os.fspath(files_root),
+        storage=storage,
     )
     view = FixedStoreView(committer, committer.capture_snapshot())
     _, attempts = read_step_history(view)
@@ -74,8 +129,7 @@ def read_history(
         if pipeline_run_id in (None, state.pipeline_run_id)
         and run_name in (None, names.get(state.pipeline_run_id))
         and step_name in (None, state.step_name)
-        and operation
-        in (None, state.operation_class, state.operation_class.rsplit(".", 1)[-1])
+        and _matches_operation(state, operation)
     ]
     if params:
         steps = _steps_with_params(steps, to_jsonable_python(dict(params)))
@@ -96,6 +150,25 @@ def read_history(
     if artifact_ids is not None:
         frame = frame.filter(pl.col("artifact_id").is_in(artifact_ids))
     return frame.sort("pipeline_run_id", "step_number", "role", "artifact_id")
+
+
+def _matches_operation(state: StepState, operation: str | None) -> bool:
+    """Match an operation filter against full path, class name, or registered name."""
+    if operation is None:
+        return True
+    if operation in (
+        state.operation_class,
+        state.operation_class.rsplit(".", 1)[-1],
+    ):
+        return True
+    if state.recipe_json:
+        try:
+            definition = json.loads(state.recipe_json).get("definition")
+        except (ValueError, TypeError):
+            definition = None
+        if isinstance(definition, dict) and definition.get("name") == operation:
+            return True
+    return False
 
 
 def _current_steps(attempts: list[StepState]) -> list[StepState]:

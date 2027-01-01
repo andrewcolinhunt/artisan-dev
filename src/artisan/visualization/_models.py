@@ -26,6 +26,8 @@ class FailureIdentity(_StrictModel):
     step: int
     operation: str
     scope: Literal["execution", "unit", "step"]
+    pipeline_run_id: str
+    step_name: str
     execution_run_id: str | None
     timestamp_start: datetime | None
     code: str | None

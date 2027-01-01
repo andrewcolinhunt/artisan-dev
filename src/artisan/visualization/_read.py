@@ -138,6 +138,8 @@ def artifact_membership(
     pipeline_run_id: str | None = None,
     step_run_id: str | None = None,
     step_number: int | None = None,
+    step_name: str | None = None,
+    role: str | None = None,
     artifact_type: str | None = None,
 ) -> pl.DataFrame:
     """Select output metadata or global committed origins without content reads."""
@@ -160,13 +162,49 @@ def artifact_membership(
         step_run_id=step_run_id,
         step_number=step_number,
     )
-    references = _references_for_states(
-        view,
-        states,
-        pipeline_run_id=pipeline_run_id
-        or (states[0].pipeline_run_id if states else ""),
-        artifact_type=artifact_type,
-    )
+    if step_name is not None:
+        if step_run_id is not None and states and states[0].step_name != step_name:
+            msg = "Step attempt does not match the selected step name"
+            raise ValueError(msg)
+        states = [state for state in states if state.step_name == step_name]
+    resolved_run_id = pipeline_run_id or (states[0].pipeline_run_id if states else "")
+    if role is None:
+        references = _references_for_states(
+            view,
+            states,
+            pipeline_run_id=resolved_run_id,
+            artifact_type=artifact_type,
+        )
+    else:
+        from artisan.orchestration.engine.retained_artifact_query import (
+            _references,
+            _step_output_rows,
+        )
+        from artisan.schemas.orchestration.step_lifecycle import StepStatus
+
+        usable = [
+            state
+            for state in states
+            if state.status in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}
+        ]
+        if not usable:
+            references = []
+        else:
+            step_num_by_run = {state.step_run_id: state.step_number for state in usable}
+            exports = _step_output_rows(
+                view, list(step_num_by_run), role=role, artifact_type=artifact_type
+            )
+            if exports.is_empty():
+                references = []
+            else:
+                selected: dict[tuple[int, str], str] = {}
+                for srid, _export_role, artifact_id, kind in exports.iter_rows():
+                    key = (step_num_by_run[srid], artifact_id)
+                    if key in selected and selected[key] != kind:
+                        msg = "Exported content has conflicting artifact types"
+                        raise StoreIntegrityError(msg)
+                    selected[key] = kind
+                references = _references(view, selected, resolved_run_id)
     return pl.DataFrame(
         [
             reference.model_dump(

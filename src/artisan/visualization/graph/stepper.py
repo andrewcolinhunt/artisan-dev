@@ -19,12 +19,12 @@ if TYPE_CHECKING:
 
 
 def display_provenance_stepper(
-    delta_root: str,
-    output_dir: str | None = None,
+    delta_root: str | os.PathLike[str],
+    output_dir: str | os.PathLike[str] | None = None,
     storage_options: dict[str, str] | None = None,
     fs: AbstractFileSystem | None = None,
     *,
-    files_root: str | None = None,
+    files_root: str | os.PathLike[str] | None = None,
 ) -> ipywidgets.VBox:
     """Display an interactive widget to step through provenance graph evolution.
 
@@ -55,15 +55,16 @@ def display_provenance_stepper(
         )
         raise ImportError(msg) from e
 
+    resolved_delta_root = os.fspath(delta_root)
     if output_dir is None:
-        output_dir = uri_join(uri_parent(delta_root), "images")
+        resolved_output_dir = uri_join(uri_parent(resolved_delta_root), "images")
     else:
-        output_dir = str(output_dir)
-    os.makedirs(output_dir, exist_ok=True)
+        resolved_output_dir = os.fspath(output_dir)
+    os.makedirs(resolved_output_dir, exist_ok=True)
 
     rendered_paths = render_micro_graph_steps(
-        delta_root,
-        output_dir,
+        resolved_delta_root,
+        resolved_output_dir,
         format="svg",
         storage_options=storage_options,
         fs=fs,

@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from artisan.execution.environments.cache_entries import (
     DEPENDENCY_ENTRIES,
@@ -36,7 +36,10 @@ from artisan.execution.environments.cache_entries import (
 )
 from artisan.execution.environments.container_runtime import DockerRuntime
 from artisan.schemas.execution.container_environment import PreparedOCIEnvironment
-from artisan.schemas.execution.prepared_environment import NATIVE_BINDING_FILENAME
+from artisan.schemas.execution.prepared_environment import (
+    NATIVE_BINDING_FILENAME,
+    NATIVE_DEPENDENCIES_FILENAME,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +107,8 @@ class PruneResult(_ResultModel):
         untraced_images: Environment images without a receipt in this cache.
         freed_bytes: Disk space of the removed entries, excluding files that have
             hard links elsewhere. None when it was not measured.
+        entry_labels: Optional ``manifest:env`` labels read from metadata files
+            of removed cache entries, keyed by relative entry path.
     """
 
     cache_root: Path
@@ -117,6 +122,11 @@ class PruneResult(_ResultModel):
     removed_images: tuple[str, ...] = ()
     untraced_images: tuple[EnvironmentImage, ...] = ()
     freed_bytes: int | None = None
+    entry_labels: dict[str, str] = Field(default_factory=dict)
+
+    def _format_entry(self, name: str) -> str:
+        label = self.entry_labels.get(name)
+        return f"  {name} ({label})" if label else f"  {name}"
 
     def format_text(self) -> str:
         """Describe the result for a terminal."""
@@ -124,7 +134,7 @@ class PruneResult(_ResultModel):
         lines = [
             f"{verb} from {self.cache_root}: {len(self.removed)} "
             f"({_format_size(self.freed_bytes)})",
-            *(f"  {name}" for name in self.removed),
+            *(self._format_entry(name) for name in self.removed),
             f"Kept: {len(self.in_use)} in use, {len(self.kept)} recent or still needed",
         ]
         if self.removed_images:
@@ -214,6 +224,7 @@ def prune_environments(
         removed_images=tuple(cleanup.removed_images),
         untraced_images=untraced,
         freed_bytes=freed,
+        entry_labels=dict(cleanup.entry_labels),
     )
 
 
@@ -252,6 +263,7 @@ class _Cleanup:
     failures: list[str] = field(default_factory=list)
     removed_images: list[str] = field(default_factory=list)
     doomed: list[Path] = field(default_factory=list)
+    entry_labels: dict[str, str] = field(default_factory=dict)
 
     def names(self, entries: Iterable[Path]) -> tuple[str, ...]:
         """Name entries relative to the cache root."""
@@ -260,6 +272,10 @@ class _Cleanup:
     def adopt_leftovers(self) -> None:
         """Take over what interrupted cleanups left in the trash."""
         leftovers = _entries(self.root / TRASH, _TRASHED)
+        for leftover in leftovers:
+            label = _entry_label(leftover)
+            if label is not None:
+                self.entry_labels[str(leftover.relative_to(self.root))] = label
         self.removed += leftovers
         self.doomed += leftovers
 
@@ -336,8 +352,11 @@ class _Cleanup:
                 delete_from_trash(path)
 
     def _take(self, entry: Path) -> None:
+        label = _entry_label(entry)
         self.doomed.append(entry if self.dry_run else move_to_trash(entry))
         self.removed.append(entry)
+        if label is not None:
+            self.entry_labels[str(entry.relative_to(self.root))] = label
 
     def _is_recent(self, lock: int) -> bool:
         last_use = read_last_use(lock)
@@ -492,6 +511,51 @@ def _statuses(folders: Iterable[Path]) -> Iterator[os.stat_result]:
                         pending.append(child.path)
                     else:
                         yield child.stat(follow_symlinks=False)
+
+
+def _entry_label(entry: Path) -> str | None:
+    """Return a concise ``manifest:env`` label from an entry's metadata, if readable."""
+    for filename in (
+        NATIVE_BINDING_FILENAME,
+        NATIVE_DEPENDENCIES_FILENAME,
+        "binding.json",
+    ):
+        record_path = entry / filename
+        if record_path.is_symlink() or not record_path.is_file():
+            continue
+        try:
+            data = json.loads(record_path.read_bytes())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        label = _label_from_metadata(data)
+        if label is not None:
+            return label
+    return None
+
+
+def _label_from_metadata(data: dict[str, object]) -> str | None:
+    """Extract ``manifest_name:name`` from native, dependency, OCI, or SIF records."""
+    candidate: object = data
+    if isinstance(data.get("oci"), dict):
+        candidate = data["oci"]
+    if isinstance(candidate, dict) and isinstance(candidate.get("native"), dict):
+        candidate = candidate["native"]
+    if isinstance(candidate, dict) and isinstance(candidate.get("source"), dict):
+        candidate = candidate["source"]
+    if not isinstance(candidate, dict):
+        return None
+    manifest = candidate.get("manifest_name")
+    env_name = candidate.get("name")
+    if (
+        isinstance(manifest, str)
+        and manifest
+        and isinstance(env_name, str)
+        and env_name
+    ):
+        return f"{Path(manifest).name}:{env_name}"
+    return None
 
 
 def _format_size(size_bytes: int | None) -> str:

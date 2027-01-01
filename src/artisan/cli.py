@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -29,7 +31,7 @@ from typing import TYPE_CHECKING, Any, cast
 from artisan._cli_output import _diagnostics_to_stderr
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
     from artisan.errors import ArtisanError
     from artisan.execution.environments.container_runtime import DockerRuntime
@@ -70,7 +72,10 @@ def _build_parser() -> argparse.ArgumentParser:
     op_list.set_defaults(func=_op_list)
 
     describe = op_sub.add_parser("describe", help="Full metadata for one operation")
-    describe.add_argument("operation", help="Registered operation or composite name")
+    describe.add_argument(
+        "operation",
+        help="Registered operation/composite name or Python class name",
+    )
     describe.add_argument(
         "--params",
         default=None,
@@ -145,7 +150,7 @@ def _build_parser() -> argparse.ArgumentParser:
     reuse.add_argument(
         "--step",
         default=None,
-        help="Step name or step number (defaults to the most recent step in the run)",
+        help="Step name or step number (defaults to the most recent step in the run; only one step is shown)",
     )
     reuse.add_argument("--step-name", default=None, help="Filter by exact step name")
     reuse.add_argument(
@@ -241,6 +246,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Garbage-collect orphaned rows and unreferenced carrier files from a quiescent store",
     )
     _add_store_args(gc_cmd)
+    gc_cmd.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report orphaned rows and files that would be removed without mutating the store",
+    )
     gc_cmd.add_argument(
         "--vacuum",
         action="store_true",
@@ -349,7 +359,12 @@ def _add_skills_commands(sub: Any) -> None:
         "--target-dir",
         type=Path,
         default=None,
-        help="Workspace skill directory to check sync status against (default: .agents/skills)",
+        help=(
+            "Workspace skill directory to check sync status against "
+            "(default: .agents/skills); --claude and --windsurf projections "
+            "are resolved relative to the workspace root containing "
+            "--target-dir, not cwd"
+        ),
     )
     skills_list.add_argument("--json", action="store_true", help="Emit JSON")
     skills_list.set_defaults(func=_skills_command)
@@ -373,7 +388,11 @@ def _add_skills_commands(sub: Any) -> None:
         "--target-dir",
         type=Path,
         default=None,
-        help="Canonical managed directory (default: .agents/skills)",
+        help=(
+            "Canonical managed directory (default: .agents/skills); "
+            "--claude and --windsurf projections are anchored relative to "
+            "the workspace root containing --target-dir, not cwd"
+        ),
     )
     skills_sync.add_argument(
         "--claude",
@@ -469,6 +488,7 @@ def _emit(
     payload_fn: Callable[[], Any],
     *,
     bootstrap_store: bool = True,
+    format_human: Callable[[Any], str] | None = None,
 ) -> int:
     """Run a command body; serialize the result, or the error envelope.
 
@@ -492,7 +512,11 @@ def _emit(
                     args.application_modules, purpose="CLI store access"
                 )
             payload = payload_fn()
-            rendered = _render(payload, json_mode=args.json)
+            rendered = (
+                format_human(payload)
+                if not args.json and format_human is not None
+                else _render(payload, json_mode=args.json)
+            )
     except FileNotFoundError as exc:
         err = ArtisanError(
             ErrorCode.STORE_NOT_FOUND,
@@ -595,7 +619,19 @@ def _op_describe(args: argparse.Namespace) -> int:
             if parsed_params is not None:
                 return registry.describe(args.operation, params=parsed_params)
             return registry.describe(args.operation)
-        except ArtisanError:
+        except ArtisanError as exc:
+            if (
+                not modules
+                and exc.code == ErrorCode.UNKNOWN_OPERATION
+                and exc.envelope.hint
+                and "--load-module" in exc.envelope.hint
+                and "artisan.operations.examples" not in exc.envelope.hint
+            ):
+                exc.envelope.hint = (
+                    "If this operation lives in an unloaded module, pass "
+                    "--load-module <module> (e.g. --load-module "
+                    "artisan.operations.examples for built-in examples)."
+                )
             raise
         except (ValidationError, ValueError, TypeError) as exc:
             raise ArtisanError(
@@ -682,6 +718,14 @@ def _status(args: argparse.Namespace) -> int:
     return _emit(args, payload)
 
 
+def _format_failures_table(frame: Any) -> str:
+    """Render failure triage tables without truncating IDs, errors, or log paths."""
+    import polars as pl
+
+    with pl.Config(fmt_str_lengths=200, tbl_cols=-1, tbl_width_chars=1000):
+        return str(frame)
+
+
 def _failures(args: argparse.Namespace) -> int:
     """Failure report with deserialized envelope columns."""
 
@@ -697,18 +741,38 @@ def _failures(args: argparse.Namespace) -> int:
             storage_options=storage.delta_storage_options(),
         )
 
-    return _emit(args, payload)
+    return _emit(args, payload, format_human=_format_failures_table)
 
 
 def _provenance(args: argparse.Namespace) -> int:
     """Bounded provenance edge list around one artifact."""
 
     def payload() -> Any:
+        from artisan.errors import ArtisanError, ErrorCode
         from artisan.provenance import provenance_edges
+        from artisan.storage.core.provenance_store import ProvenanceStore
 
+        delta_root = _require_delta_root(args)
         storage = _storage_config(args)
+        store = ProvenanceStore(
+            delta_root,
+            fs=storage.filesystem(),
+            storage_options=storage.delta_storage_options(),
+            files_root=args.files_root,
+        )
+        if args.artifact_id not in store.load_type_map([args.artifact_id]):
+            raise ArtisanError(
+                ErrorCode.OUTCOME_SELECTION_INVALID,
+                f"Artifact {args.artifact_id!r} was not found in committed store outputs",
+                error_type="validation",
+                field="artifact_id",
+                hint=(
+                    "Verify the artifact ID exists in this store and check for "
+                    "truncated IDs."
+                ),
+            )
         return provenance_edges(
-            _require_delta_root(args),
+            delta_root,
             args.artifact_id,
             direction=args.direction,
             depth=args.depth,
@@ -719,8 +783,23 @@ def _provenance(args: argparse.Namespace) -> int:
     return _emit(args, payload)
 
 
+def _format_default_reuse(explanation: Any) -> str:
+    """Note which step was selected when ``artisan reuse`` defaulted to the latest step."""
+    header = (
+        f"Showing latest step by default: step {explanation.step_number} "
+        f"({explanation.step_name}). Pass --step to inspect another step."
+    )
+    return f"{header}\n{_render(explanation, json_mode=False)}"
+
+
 def _reuse(args: argparse.Namespace) -> int:
     """Explain why a step's units did not reuse an earlier attempt."""
+    defaulted_step = (
+        args.step is None
+        and args.step_name is None
+        and args.step_number is None
+        and args.step_run_id is None
+    )
 
     def payload() -> Any:
         from artisan.errors import ArtisanError, ErrorCode
@@ -751,7 +830,23 @@ def _reuse(args: argparse.Namespace) -> int:
             storage=storage,
         )
 
-    return _emit(args, payload)
+    return _emit(
+        args,
+        payload,
+        format_human=_format_default_reuse if defaulted_step else None,
+    )
+
+
+@contextmanager
+def _suppress_replay_display() -> Iterator[None]:
+    """Suppress PipelineManager terminal progress during ``--json`` replay."""
+    artisan_logger = logging.getLogger("artisan")
+    null_handler = logging.NullHandler()
+    artisan_logger.addHandler(null_handler)
+    try:
+        yield
+    finally:
+        artisan_logger.removeHandler(null_handler)
 
 
 def _execution_replay(args: argparse.Namespace) -> int:
@@ -781,20 +876,22 @@ def _execution_replay(args: argparse.Namespace) -> int:
                 "Explicit replay definitions could not be loaded",
                 error_type="config",
             ) from None
-        outcome = replay_execution(
-            args.execution_run_id,
-            delta_root=_require_delta_root(args),
-            files_root=args.files_root,
-            storage=storage,
-            operation=operation,
-            definitions=definitions,
-            application_modules=args.application_modules,
-            step_runner=LocalRunner() if args.local_runner else None,
-            runtime_replacements=runtime,
-            allow_code_change=args.allow_code_change,
-            working_root=Path(args.debug_root).resolve(),
-            staging_root=args.staging_root,
-        )
+        display_guard = _suppress_replay_display() if args.json else nullcontext()
+        with display_guard:
+            outcome = replay_execution(
+                args.execution_run_id,
+                delta_root=_require_delta_root(args),
+                files_root=args.files_root,
+                storage=storage,
+                operation=operation,
+                definitions=definitions,
+                application_modules=args.application_modules,
+                step_runner=LocalRunner() if args.local_runner else None,
+                runtime_replacements=runtime,
+                allow_code_change=args.allow_code_change,
+                working_root=Path(args.debug_root).resolve(),
+                staging_root=args.staging_root,
+            )
         return outcome
 
     code = _emit(args, payload)
@@ -933,6 +1030,7 @@ def _store_gc(args: argparse.Namespace) -> int:
             fs=storage.filesystem(),
             storage_options=storage.delta_storage_options(),
             vacuum=bool(args.vacuum),
+            dry_run=bool(args.dry_run),
         )
         return asdict(report)
 

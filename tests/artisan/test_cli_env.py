@@ -142,3 +142,59 @@ def test_env_prune_images_selects_docker_on_path(
     (programs / "docker").symlink_to("/usr/bin/true")
     assert main(arguments) == 0
     assert _remaining(root) == ["b"]
+
+
+def test_env_prune_text_shows_manifest_env_labels_without_breaking_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from artisan.schemas.execution.prepared_environment import (
+        NATIVE_BINDING_FILENAME,
+        NATIVE_DEPENDENCIES_FILENAME,
+        EnvironmentSource,
+        PreparedDependencies,
+        PreparedNativeEnvironment,
+    )
+
+    cache_root = tmp_path / "cache"
+    deps = cache_root / "deps" / ("a" * 64)
+    target = cache_root / "targets" / ("b" * 64)
+    for entry in (deps, target):
+        entry.mkdir(parents=True)
+        used = int(time.time() - 20 * DAY)
+        entry.with_name(f".{entry.name}.used").write_text(f"{used:010d}\n")
+
+    deps_record = PreparedDependencies(
+        name="gpu",
+        manifest_name="pyproject.toml",
+        platform="linux-64",
+        workspace=deps,
+        prefix=deps / ".pixi/envs/gpu",
+    )
+    (deps / NATIVE_DEPENDENCIES_FILENAME).write_text(deps_record.model_dump_json())
+
+    target_record = PreparedNativeEnvironment(
+        source=EnvironmentSource(
+            manifest_name="pyproject.toml",
+            name="gpu",
+            selected_manifest_sha256="c" * 64,
+            selected_lock_sha256="d" * 64,
+        ),
+        platform="linux-64",
+        workspace=deps,
+        prefix=deps / ".pixi/envs/gpu",
+        code=target,
+    )
+    (target / NATIVE_BINDING_FILENAME).write_text(target_record.model_dump_json())
+
+    assert main(["env", "prune", "--cache-root", str(cache_root), "--dry-run"]) == 0
+    text = capsys.readouterr().out
+    assert f"  targets/{'b' * 64} (pyproject.toml:gpu)\n" in text
+    assert f"  deps/{'a' * 64} (pyproject.toml:gpu)\n" in text
+
+    assert main(["env", "prune", "--cache-root", str(cache_root), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["removed"] == [f"targets/{'b' * 64}", f"deps/{'a' * 64}"]
+    assert payload["entry_labels"] == {
+        f"targets/{'b' * 64}": "pyproject.toml:gpu",
+        f"deps/{'a' * 64}": "pyproject.toml:gpu",
+    }
