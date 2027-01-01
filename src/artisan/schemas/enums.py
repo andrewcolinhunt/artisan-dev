@@ -40,8 +40,11 @@ class GroupByStrategy(Enum):
     Set via ``OperationDefinition.group_by`` to control how artifacts
     from different input roles are matched before dispatch.
 
-    - LINEAGE: Pairs an artifact with its nearest ancestor in the other role.
-      Fails when nothing matches.
+    - ANCESTOR_DESCENDANT: Pairs an artifact with its nearest ancestor in the
+      other role along directed provenance edges. Fails when nothing matches.
+    - COMMON_ANCESTOR: Pairs artifacts from parallel branches that descend
+      from shared ancestors, allowing 1:1 and 1:N fan-out while rejecting N:M
+      fan-out and directed parent-child streams. Fails when nothing matches.
     - CROSS_PRODUCT: Pairs every combination.
     - ZIP: Pairs by position. A pipeline step fails when recorded ancestry shows
       that an artifact belongs with another partner.
@@ -49,7 +52,8 @@ class GroupByStrategy(Enum):
       nothing matches.
     """
 
-    LINEAGE = "lineage"
+    ANCESTOR_DESCENDANT = "ancestor_descendant"
+    COMMON_ANCESTOR = "common_ancestor"
     CROSS_PRODUCT = "cross_product"
     ZIP = "zip"
     NAME = "name"

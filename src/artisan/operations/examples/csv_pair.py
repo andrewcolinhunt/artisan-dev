@@ -38,8 +38,9 @@ class _Joined:
 class CsvPair(OperationDefinition):
     """Concatenate each aligned pair, separating its two source payloads visibly.
 
-    The caller selects NAME, ZIP or CROSS_PRODUCT grouping. This example keeps
-    both original byte streams, including their headers, with a separator row.
+    The caller selects the grouping strategy (such as ZIP, COMMON_ANCESTOR,
+    NAME, or CROSS_PRODUCT). This example keeps both original byte streams,
+    including their headers, with a separator row.
     """
 
     name = "csv_pair"

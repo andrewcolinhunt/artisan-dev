@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from collections import deque
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 
 import polars as pl
 
+from artisan.execution.inputs.common_ancestor_matching import match_by_common_ancestor
 from artisan.execution.inputs.grouping import (
     names_in_every_role,
     validate_stem_match_uniqueness,
@@ -21,6 +23,8 @@ from artisan.schemas.enums import GroupByStrategy
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.schemas.provenance.projection import AcceptedOccurrence
 from artisan.utils.filename import strip_extensions
+
+logger = logging.getLogger(__name__)
 
 type SelectionKey = AcceptedOccurrence | OccurrenceAddress
 
@@ -36,11 +40,18 @@ class InputSelection:
     def producer(self) -> AcceptedOccurrence | None:
         return None if isinstance(self.key, OccurrenceAddress) else self.key
 
-    def accepted_producer(self) -> AcceptedOccurrence:
+    def accepted_producer(
+        self,
+        *,
+        strategy: GroupByStrategy = GroupByStrategy.ANCESTOR_DESCENDANT,
+    ) -> AcceptedOccurrence:
         """Require qualified provenance for ancestry pairing."""
         producer = self.producer
         if producer is None:
-            msg = "LINEAGE grouping requires accepted producer scope for every input"
+            msg = (
+                f"{strategy.name} grouping requires accepted producer scope "
+                "for every input"
+            )
             raise ValueError(msg)
         return producer
 
@@ -62,8 +73,9 @@ def partition_occurrence_inputs(
     """Pair once at the boundary and reuse local scientific partition semantics.
 
     Raises:
-        ValueError: If the streams cannot be paired as the policy asks. NAME and
-            LINEAGE must find at least one pair among nonempty streams.
+        ValueError: If the streams cannot be paired as the policy asks. NAME,
+            ANCESTOR_DESCENDANT, and COMMON_ANCESTOR must find at least one
+            match among nonempty streams.
     """
     paired, shared = split_shared_inputs(inputs, policy.shared_input_roles)
     if shared:
@@ -83,12 +95,25 @@ def partition_occurrence_inputs(
         if len(inputs) > 1:
             inputs = _by_name(inputs)
         policy = policy.model_copy(update={"group_by": GroupByStrategy.ZIP})
-    elif policy.group_by == GroupByStrategy.LINEAGE:
+    elif policy.group_by == GroupByStrategy.ANCESTOR_DESCENDANT:
         if len(inputs) > 1:
             if lineage is None:
-                msg = "LINEAGE grouping requires verified accepted occurrence ancestry"
+                msg = (
+                    "ANCESTOR_DESCENDANT grouping requires verified accepted "
+                    "occurrence ancestry"
+                )
                 raise ValueError(msg)
-            inputs = _by_lineage(inputs, lineage)
+            inputs = _by_ancestor_descendant(inputs, lineage)
+        policy = policy.model_copy(update={"group_by": GroupByStrategy.ZIP})
+    elif policy.group_by == GroupByStrategy.COMMON_ANCESTOR:
+        if len(inputs) > 1:
+            if lineage is None:
+                msg = (
+                    "COMMON_ANCESTOR grouping requires verified accepted "
+                    "occurrence ancestry"
+                )
+                raise ValueError(msg)
+            inputs = _by_common_ancestor(inputs, lineage)
         policy = policy.model_copy(update={"group_by": GroupByStrategy.ZIP})
     yield from partition_local_inputs(inputs, policy)
 
@@ -130,6 +155,11 @@ def _strict_ancestors(
     return ancestors
 
 
+def _format_occurrence(node: AcceptedOccurrence) -> str:
+    """Format an accepted occurrence concisely for error messages and warnings."""
+    return f"unit {node.unit_id[:8]} ({node.address.role}[{node.address.index}])"
+
+
 def _resolve_lineage_roles(
     inputs: Mapping[str, Sequence[InputSelection]],
     snapshot: LineageSnapshot,
@@ -145,20 +175,30 @@ def _resolve_lineage_roles(
         return role_b, role_a
     if a_descends_from_b and b_descends_from_a:
         msg = (
-            "LINEAGE grouping: roles have bidirectional ancestry and cannot be ordered"
+            f"ANCESTOR_DESCENDANT grouping: roles {role_a!r} and {role_b!r} have "
+            "bidirectional ancestry and cannot be ordered. For same-round "
+            "iterative refinement loops, use GroupByStrategy.ZIP."
         )
         raise RuntimeError(msg)
     return role_a, role_b
 
 
-def _by_lineage(
+def _by_ancestor_descendant(
     inputs: Mapping[str, Sequence[InputSelection]], snapshot: LineageSnapshot
 ) -> dict[str, tuple[InputSelection, ...]]:
     if len(inputs) != 2:
-        msg = "LINEAGE grouping requires exactly two input roles"
+        roles = ", ".join(repr(role) for role in inputs)
+        msg = (
+            f"ANCESTOR_DESCENDANT grouping requires exactly two input roles "
+            f"(got {len(inputs)}: {roles}). For 3+ parallel branches sharing a "
+            "common ancestor, use GroupByStrategy.COMMON_ANCESTOR."
+        )
         raise ValueError(msg)
     if any(item.producer is None for items in inputs.values() for item in items):
-        msg = "LINEAGE grouping requires accepted producer scope for every input"
+        msg = (
+            "ANCESTOR_DESCENDANT grouping requires accepted producer scope "
+            "for every input"
+        )
         raise ValueError(msg)
     if any(not items for items in inputs.values()):
         return dict.fromkeys(inputs, ())
@@ -191,11 +231,76 @@ def _by_lineage(
                 paired[candidate].append(other)
     if not paired[target]:
         first, second = (f"{len(items)} {role!r}" for role, items in inputs.items())
-        msg = (
-            f"LINEAGE found no pairs between the {first} and {second} inputs, because "
-            f"no input of either role descends from an input of the other. Inputs that "
-            f"only share an ancestor are not paired. Run one of the operations on the "
-            f"other's output, or use ZIP or NAME if positions or names match."
-        )
+        shared_ancestors = _strict_ancestors(
+            set(targets), snapshot.parents
+        ) & _strict_ancestors(set(candidates), snapshot.parents)
+        if shared_ancestors:
+            msg = (
+                f"ANCESTOR_DESCENDANT found no pairs between the {first} and {second} "
+                "inputs, because neither role descends from the other. These streams "
+                "share common ancestors as parallel branches — use "
+                "group_by=GroupByStrategy.COMMON_ANCESTOR to pair them, or use ZIP "
+                "or NAME if positions or names match."
+            )
+        else:
+            msg = (
+                f"ANCESTOR_DESCENDANT found no pairs between the {first} and {second} "
+                "inputs, because no input of either role descends from an input of "
+                "the other and they share no common ancestor. Run one operation on "
+                "the other's output, or use ZIP, NAME, or CROSS_PRODUCT."
+            )
         raise ValueError(msg)
     return {role: tuple(items) for role, items in paired.items()}
+
+
+def _by_common_ancestor(
+    inputs: Mapping[str, Sequence[InputSelection]], snapshot: LineageSnapshot
+) -> dict[str, tuple[InputSelection, ...]]:
+    if any(item.producer is None for items in inputs.values() for item in items):
+        msg = (
+            "COMMON_ANCESTOR grouping requires accepted producer scope for every input"
+        )
+        raise ValueError(msg)
+    if any(not items for items in inputs.values()):
+        return dict.fromkeys(inputs, ())
+    canonical_streams = {
+        role: tuple(
+            snapshot.canonical[
+                item.accepted_producer(strategy=GroupByStrategy.COMMON_ANCESTOR)
+            ]
+            for item in items
+        )
+        for role, items in inputs.items()
+    }
+    result = match_by_common_ancestor(
+        canonical_streams,
+        snapshot.parents,
+        format_node=_format_occurrence,
+    )
+    if not result.tuples:
+        roles_with_counts = ", ".join(
+            f"{role!r} ({len(items)})" for role, items in inputs.items()
+        )
+        msg = (
+            f"COMMON_ANCESTOR found no matching groups across roles "
+            f"{roles_with_counts}. Ensure the streams descend from common "
+            "ancestors, or use ZIP, NAME, or CROSS_PRODUCT."
+        )
+        raise ValueError(msg)
+    for role, unmatched_positions in result.unmatched_by_role.items():
+        if unmatched_positions:
+            sample = [
+                _format_occurrence(canonical_streams[role][pos])
+                for pos in unmatched_positions[:5]
+            ]
+            logger.warning(
+                "COMMON_ANCESTOR matching: %d item(s) in role '%s' had no "
+                "matching partner in all roles; dropped (sample: %s)",
+                len(unmatched_positions),
+                role,
+                sample,
+            )
+    return {
+        role: tuple(inputs[role][tup[role_idx]] for tup in result.tuples)
+        for role_idx, role in enumerate(inputs)
+    }

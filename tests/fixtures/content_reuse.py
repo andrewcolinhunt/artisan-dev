@@ -161,7 +161,7 @@ class PairByLineage(OperationDefinition):
             artifact_type="metric", derives_from={"inputs": ["data", "metrics"]}
         )
     }
-    group_by: GroupByStrategy | None = GroupByStrategy.LINEAGE
+    group_by: GroupByStrategy | None = GroupByStrategy.ANCESTOR_DESCENDANT
 
     def preprocess(self, inputs: PreprocessInput) -> dict[str, Any]:
         return {}

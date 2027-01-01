@@ -65,7 +65,7 @@ class DataTransformerScript(OperationDefinition):
         ),
     }
 
-    group_by: GroupByStrategy | None = GroupByStrategy.LINEAGE
+    group_by: GroupByStrategy | None = GroupByStrategy.ANCESTOR_DESCENDANT
 
     tool: ToolSpec = ToolSpec(executable="python", subcommand="-m")
 

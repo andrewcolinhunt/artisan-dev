@@ -1,6 +1,6 @@
 """Integration tests for topology gaps requiring custom operations or complex setup.
 
-Tests: co-produced metrics filter, 1:N LINEAGE grouping, resume-and-extend.
+Tests: co-produced metrics filter, 1:N ANCESTOR_DESCENDANT grouping, resume-and-extend.
 """
 
 from __future__ import annotations
@@ -50,7 +50,7 @@ from .conftest import (
 
 
 class DualInputConfigConsumer(OperationDefinition):
-    """Consumes data + config inputs with LINEAGE grouping.
+    """Consumes data + config inputs with ANCESTOR_DESCENDANT grouping.
 
     Reads the primary CSV and writes a copy with a marker column.
     Config inputs are acknowledged but not materially used, since
@@ -58,7 +58,7 @@ class DualInputConfigConsumer(OperationDefinition):
     """
 
     name = "dual_input_config_consumer"
-    description = "Consume data and config inputs via LINEAGE grouping"
+    description = "Consume data and config inputs via ANCESTOR_DESCENDANT grouping"
 
     class InputRole(StrEnum):
         dataset = "dataset"
@@ -77,7 +77,7 @@ class DualInputConfigConsumer(OperationDefinition):
             derives_from={"inputs": ["dataset", "config"]},
         ),
     }
-    group_by: GroupByStrategy | None = GroupByStrategy.LINEAGE
+    group_by: GroupByStrategy | None = GroupByStrategy.ANCESTOR_DESCENDANT
 
     runner_resources: RunnerResources = RunnerResources(time_limit="00:10:00")
     batch_strategy: BatchStrategy = BatchStrategy(job_name="dual_input_config_consumer")
@@ -156,7 +156,7 @@ def test_co_produced_metrics_filter(pipeline_env: dict[str, str]) -> None:
 
 
 def test_lineage_grouping_one_to_many(pipeline_env: dict[str, str]) -> None:
-    """1:N LINEAGE expansion: one dataset fans out to multiple configs."""
+    """1:N ANCESTOR_DESCENDANT expansion: one dataset fans out to multiple configs."""
     delta_root = pipeline_env["delta_root"]
 
     pipeline = create_native_pipeline(

@@ -75,7 +75,7 @@ def _walk_to_target(
         hits = frontier & target_ids
         if len(hits) > 1:
             msg = (
-                f"LINEAGE matching: candidate {_format_node_id(candidate_id)} has "
+                f"ANCESTOR_DESCENDANT matching: candidate {_format_node_id(candidate_id)} has "
                 f"multiple targets at hop depth {depth}: "
                 f"{sorted(_format_node_id(hit) for hit in hits)}. The pipeline "
                 "graph is ambiguous at this candidate; either restructure "
@@ -146,7 +146,7 @@ def match_by_ancestry(
             result = _walk_to_target(candidate_id, target_ids, edges)
             if result is None:
                 logger.warning(
-                    "LINEAGE matching: candidate %s from role '%s' has "
+                    "ANCESTOR_DESCENDANT matching: candidate %s from role '%s' has "
                     "no directed path to any target",
                     _format_node_id(candidate_id),
                     role,

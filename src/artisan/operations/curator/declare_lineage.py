@@ -57,9 +57,10 @@ class DeclareLineage(OperationDefinition):
 
     If either stream is empty, no edges are declared.
 
-    ``GroupByStrategy.LINEAGE`` is not supported as a pairing strategy
-    — DeclareLineage *creates* lineage edges, so matching against
-    existing edges to declare new ones is circular.
+    ``GroupByStrategy.ANCESTOR_DESCENDANT`` and
+    ``GroupByStrategy.COMMON_ANCESTOR`` are not supported as pairing
+    strategies — DeclareLineage *creates* lineage edges rather than pairing
+    against existing ancestry.
 
     Each execution records all of its edges, even those that an earlier one
     already declared, because later steps read a child's parents from the
@@ -117,7 +118,8 @@ class DeclareLineage(OperationDefinition):
         pairing: GroupByStrategy = Field(
             description=(
                 "Strategy for matching parents to children. Required; "
-                "no default. ``LINEAGE`` is rejected at execute time."
+                "no default. ``ANCESTOR_DESCENDANT`` and ``COMMON_ANCESTOR`` "
+                "are rejected at execute time."
             ),
         )
 
@@ -180,15 +182,38 @@ class DeclareLineage(OperationDefinition):
         )
 
     def _validate_pairing_supported(self) -> None:
-        """Reject LINEAGE-as-pairing; DeclareLineage creates lineage."""
-        if self.params.pairing == GroupByStrategy.LINEAGE:
+        """Allow only ZIP, NAME, and CROSS_PRODUCT for declaring new edges."""
+        allowed = (
+            GroupByStrategy.ZIP,
+            GroupByStrategy.NAME,
+            GroupByStrategy.CROSS_PRODUCT,
+        )
+        if self.params.pairing in allowed:
+            return
+        if self.params.pairing == GroupByStrategy.ANCESTOR_DESCENDANT:
             msg = (
-                "DeclareLineage does not support pairing=LINEAGE. The op's "
-                "purpose is to create lineage edges; pairing against "
-                "existing edges to declare new ones is circular. Use "
-                "ZIP, NAME, or CROSS_PRODUCT."
+                "DeclareLineage does not support "
+                "pairing=GroupByStrategy.ANCESTOR_DESCENDANT. The op's purpose "
+                "is to create lineage edges; pairing against existing "
+                "ancestor-descendant edges to declare new ones is circular. "
+                "Use ZIP, NAME, or CROSS_PRODUCT."
             )
             raise ValueError(msg)
+        if self.params.pairing == GroupByStrategy.COMMON_ANCESTOR:
+            msg = (
+                "DeclareLineage does not support "
+                "pairing=GroupByStrategy.COMMON_ANCESTOR. Downstream steps can "
+                "pair parallel branches directly with "
+                "group_by=GroupByStrategy.COMMON_ANCESTOR without declaring "
+                "synthetic edges. Use ZIP, NAME, or CROSS_PRODUCT when "
+                "declaring new lineage edges."
+            )
+            raise ValueError(msg)
+        msg = (
+            f"DeclareLineage does not support pairing={self.params.pairing!r}. "
+            "Use ZIP, NAME, or CROSS_PRODUCT."
+        )
+        raise ValueError(msg)
 
     def _build_pairs(
         self,

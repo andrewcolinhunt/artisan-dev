@@ -155,7 +155,7 @@ class InvalidSharedOffset(SharedOffset):
 
 class OptionalLineageOffset(OperationDefinition):
     name = "contract_optional_lineage_offset"
-    group_by: GroupByStrategy | None = GroupByStrategy.LINEAGE
+    group_by: GroupByStrategy | None = GroupByStrategy.ANCESTOR_DESCENDANT
     shared_input_roles = ("offset",)
     per_artifact_dispatch = False
     batch_strategy: BatchStrategy = BatchStrategy(artifacts_per_unit=2)

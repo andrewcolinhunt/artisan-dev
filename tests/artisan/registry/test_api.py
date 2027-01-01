@@ -108,7 +108,7 @@ class TestDescribe:
         assert describe("IngestCSV").name == "ingest_csv"
         assert describe("DataGenerator").name == "data_generator"
         assert describe("Merge").independent_input_streams is True
-        assert describe("data_transformer_script").group_by == "lineage"
+        assert describe("data_transformer_script").group_by == "ancestor_descendant"
 
         class _EnvOp(OperationDefinition):
             name: ClassVar[str] = "_test_api_env_op"

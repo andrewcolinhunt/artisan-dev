@@ -359,7 +359,9 @@ def test_lineage_pairing_uses_occurrences_not_equal_content(
     first, other = _role(result, "structures")
     score = _role(result, "metrics")[0]
     recipe = _recipe(
-        "structure", "metric", policy=InvocationPolicy(group_by=GroupByStrategy.LINEAGE)
+        "structure",
+        "metric",
+        policy=InvocationPolicy(group_by=GroupByStrategy.ANCESTOR_DESCENDANT),
     )
     units = prepare_step_inputs(
         recipe,
@@ -751,7 +753,9 @@ def test_lineage_pairing_rejects_distinct_equal_content_ancestors_at_same_depth(
     commit_receipt(reader.committer, receipt)
     result = reader.read_unit(receipt.delivery.delivery_id)
     recipe = _recipe(
-        "data", "metric", policy=InvocationPolicy(group_by=GroupByStrategy.LINEAGE)
+        "data",
+        "metric",
+        policy=InvocationPolicy(group_by=GroupByStrategy.ANCESTOR_DESCENDANT),
     )
     with pytest.raises(RuntimeError, match="multiple targets"):
         prepare_step_inputs(
@@ -993,7 +997,9 @@ def test_lineage_grouping_follows_curator_authored_edges(
     selected = declared.outputs["children"][0]
     units = prepare_step_inputs(
         _recipe(
-            "parent", "child", policy=InvocationPolicy(group_by=GroupByStrategy.LINEAGE)
+            "parent",
+            "child",
+            policy=InvocationPolicy(group_by=GroupByStrategy.ANCESTOR_DESCENDANT),
         ),
         {"parent": [original_parent], "child": [selected]},
         step_run_id="c" * 32,
@@ -1068,7 +1074,7 @@ def test_shared_unscoped_dependency_is_excluded_from_lineage_selection(
     first, other = _role(result, "structures")
     score = _role(result, "metrics")[0]
     policy = InvocationPolicy(
-        group_by=GroupByStrategy.LINEAGE,
+        group_by=GroupByStrategy.ANCESTOR_DESCENDANT,
         shared_input_roles=("reference",),
         artifacts_per_unit=2,
     )
@@ -1103,7 +1109,14 @@ def test_shared_unscoped_dependency_is_excluded_from_lineage_selection(
         )
 
 
-@pytest.mark.parametrize("strategy", [GroupByStrategy.LINEAGE, GroupByStrategy.NAME])
+@pytest.mark.parametrize(
+    "strategy",
+    [
+        GroupByStrategy.ANCESTOR_DESCENDANT,
+        GroupByStrategy.COMMON_ANCESTOR,
+        GroupByStrategy.NAME,
+    ],
+)
 @pytest.mark.parametrize("artifacts_per_unit", [1, 2])
 @pytest.mark.parametrize("count", [1, 3])
 def test_single_non_shared_role_skips_pairing_for_lineage_and_name(
@@ -1242,7 +1255,7 @@ def test_lineage_pairing_handles_cross_run_step_number_inversion(
     )
     dependency = _csv(99, "ref.csv")
     policy = InvocationPolicy(
-        group_by=GroupByStrategy.LINEAGE,
+        group_by=GroupByStrategy.ANCESTOR_DESCENDANT,
         shared_input_roles=("reference",),
         artifacts_per_unit=2,
     )
@@ -1281,7 +1294,9 @@ def test_lineage_pairing_same_step_reversed_dict_key_order(
     first, other = _role(result, "structures")
     score = _role(result, "metrics")[0]
     recipe = _recipe(
-        "metric", "structure", policy=InvocationPolicy(group_by=GroupByStrategy.LINEAGE)
+        "metric",
+        "structure",
+        policy=InvocationPolicy(group_by=GroupByStrategy.ANCESTOR_DESCENDANT),
     )
     units = prepare_step_inputs(
         recipe,
@@ -1315,7 +1330,9 @@ def test_lineage_pairing_rejects_bidirectional_ancestry(
         step_number=1,
     )
     recipe = _recipe(
-        "left", "right", policy=InvocationPolicy(group_by=GroupByStrategy.LINEAGE)
+        "left",
+        "right",
+        policy=InvocationPolicy(group_by=GroupByStrategy.ANCESTOR_DESCENDANT),
     )
     with pytest.raises(RuntimeError, match="bidirectional ancestry"):
         prepare_step_inputs(
@@ -1340,7 +1357,7 @@ def test_lineage_pairing_empty_role_and_three_non_shared_roles(
     )
     dependency = _csv(99, "ref.csv")
     policy = InvocationPolicy(
-        group_by=GroupByStrategy.LINEAGE, shared_input_roles=("reference",)
+        group_by=GroupByStrategy.ANCESTOR_DESCENDANT, shared_input_roles=("reference",)
     )
 
     two_role_recipe = _recipe("source", "state", "reference", policy=policy)
@@ -1365,6 +1382,117 @@ def test_lineage_pairing_empty_role_and_three_non_shared_roles(
                 "reference": [dependency],
             },
             step_run_id="4" * 32,
+            reader=reader,
+        )
+
+
+def test_common_ancestor_through_filter_merge_and_declare_lineage_barriers(
+    reader: RetainedReader,
+) -> None:
+    """COMMON_ANCESTOR sees through Filter/Merge and respects DeclareLineage barriers."""
+    from artisan.operations.curator import Filter
+
+    designs = _admit_step_roots(
+        reader,
+        [_csv(1, "d0.csv"), _csv(2, "d1.csv")],
+        step_run_id="1" * 32,
+        step_number=0,
+    )
+    branch_a = _admit_step_children(
+        reader,
+        [(designs[0], _csv(10, "a0.csv")), (designs[1], _csv(11, "a1.csv"))],
+        step_run_id="2" * 32,
+        step_number=1,
+    )
+    branch_b = _admit_step_children(
+        reader,
+        [(designs[0], _csv(20, "b0.csv")), (designs[1], _csv(21, "b1.csv"))],
+        step_run_id="3" * 32,
+        step_number=2,
+    )
+    # Pass branch_a through Filter and branch_b through Merge in reversed order
+    filtered_a = run_curator(
+        reader.committer, Filter, {"passthrough": branch_a}, step_number=3
+    ).outputs["passthrough"]
+    merged_b = _merge(reader, (branch_b[1], branch_b[0]), number=4).outputs["merged"]
+
+    shared = _csv(99, "ref.csv")
+    policy = InvocationPolicy(
+        group_by=GroupByStrategy.COMMON_ANCESTOR,
+        shared_input_roles=("reference",),
+    )
+    units = prepare_step_inputs(
+        _recipe("left", "right", "reference", policy=policy),
+        {"left": filtered_a, "right": merged_b, "reference": [shared]},
+        step_run_id="5" * 32,
+        reader=reader,
+    )
+    assert len(units) == 2
+    paired_ids = [
+        (
+            unit.artifacts[unit.boundary.input_roles()["left"][0]].artifact_id,
+            unit.artifacts[unit.boundary.input_roles()["right"][0]].artifact_id,
+        )
+        for unit in units
+    ]
+    assert paired_ids == [
+        (branch_a[0].artifact.artifact_id, branch_b[0].artifact.artifact_id),
+        (branch_a[1].artifact.artifact_id, branch_b[1].artifact.artifact_id),
+    ]
+
+    # DeclareLineage barrier: link designs[0] -> unrelated c_raw => c_decl
+    c_raw = _admit_step_roots(
+        reader, [_csv(30, "c0.csv")], step_run_id="6" * 32, step_number=5
+    )
+    c_decl = run_curator(
+        reader.committer,
+        DeclareLineage,
+        {"parents": (designs[0],), "children": c_raw},
+        params={"pairing": GroupByStrategy.ZIP},
+        step_number=6,
+    ).outputs["children"][0]
+
+    ca_recipe = _recipe(
+        "left",
+        "right",
+        policy=InvocationPolicy(group_by=GroupByStrategy.COMMON_ANCESTOR),
+    )
+    # (other_from_p, c_decl) pairs via designs[0]
+    via_declared = prepare_step_inputs(
+        ca_recipe,
+        {"left": [branch_a[0]], "right": [c_decl]},
+        step_run_id="7" * 32,
+        reader=reader,
+    )
+    assert len(via_declared) == 1
+
+    # (p, c_decl) is directed -> rejected by Step 1
+    with pytest.raises(ValueError, match="ANCESTOR_DESCENDANT"):
+        prepare_step_inputs(
+            ca_recipe,
+            {"left": [designs[0]], "right": [c_decl]},
+            step_run_id="8" * 32,
+            reader=reader,
+        )
+
+    # (c_raw, c_decl) is directed (c_decl keeps supplier c_raw as parent) -> rejected
+    with pytest.raises(ValueError, match="ANCESTOR_DESCENDANT"):
+        prepare_step_inputs(
+            ca_recipe,
+            {"left": [c_raw[0]], "right": [c_decl]},
+            step_run_id="9" * 32,
+            reader=reader,
+        )
+
+    # Unscoped artifact in non-shared role names COMMON_ANCESTOR in the error
+    with pytest.raises(
+        ValueError,
+        match="COMMON_ANCESTOR grouping requires accepted producer scope for every input",
+    ):
+        prepare_step_inputs(
+            ca_recipe,
+            {"left": [branch_a[0]], "right": [_csv(77, "unscoped.csv")]},
+            step_run_id="a" * 32,
             reader=reader,
         )
 
