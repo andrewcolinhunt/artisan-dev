@@ -136,6 +136,7 @@ class LocalWorkerProfile:
                     base_prefix=worker.base_prefix,
                     compatibility=worker.compatibility,
                     environment=dict(worker.environment),
+                    extra_sys_path=worker.extra_sys_path,
                 )
                 if isinstance(worker, ObservedWorker)
                 else worker,
@@ -166,6 +167,7 @@ class LocalWorkerProfile:
                 worker.base_prefix,
                 worker.compatibility,
                 worker.environment,
+                extra_sys_path=worker.extra_sys_path,
             )
             if isinstance(worker, _ObservedPayload)
             else worker,
@@ -244,12 +246,18 @@ class _ObservedPayload(_ProfileModel):
     base_prefix: Path
     compatibility: RuntimeCompatibility
     environment: dict[str, str] = Field(repr=False)
+    extra_sys_path: tuple[Path, ...] = ()
 
     @model_validator(mode="after")
     def _absolute_paths(self) -> _ObservedPayload:
         if any(
             not path.is_absolute()
-            for path in (self.executable, self.prefix, self.base_prefix)
+            for path in (
+                self.executable,
+                self.prefix,
+                self.base_prefix,
+                *self.extra_sys_path,
+            )
         ):
             msg = "Observed worker locators must be absolute"
             raise ValueError(msg)

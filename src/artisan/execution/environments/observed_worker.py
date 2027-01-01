@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import platform
 import shutil
 import sys
+import sysconfig
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,11 +44,17 @@ class ObservedWorker:
     base_prefix: Path
     compatibility: RuntimeCompatibility
     environment: Mapping[str, str] = field(repr=False)
+    extra_sys_path: tuple[Path, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(
             self, "environment", MappingProxyType(dict(self.environment))
         )
+        normalized = tuple(Path(entry) for entry in self.extra_sys_path)
+        if any(not path.is_absolute() for path in normalized):
+            msg = "Observed worker extra_sys_path entries must be absolute"
+            raise ValueError(msg)
+        object.__setattr__(self, "extra_sys_path", normalized)
 
     @property
     def digest(self) -> str:
@@ -64,6 +72,7 @@ class ObservedWorker:
                     "environment_sha256": hashlib.sha256(
                         canonical_json_bytes(dict(self.environment))
                     ).hexdigest(),
+                    "extra_sys_path": [str(path) for path in self.extra_sys_path],
                 }
             )
         ).hexdigest()
@@ -96,7 +105,120 @@ class ObservedWorker:
         )
 
 
-def observe_current_worker(names: Sequence[str]) -> ObservedWorker:
+def capture_observed_sys_path(
+    extra_roots: Sequence[Path] = (),
+) -> tuple[Path, ...]:
+    """Capture non-baseline ``sys.path`` directories, excluding ``.pth`` editable roots.
+
+    Baseline paths that ``python -I`` already populates via ``site.py`` (stdlib,
+    platstdlib, ``lib-dynload``, ``purelib``, ``platlib``, and literal directory
+    entries added by ``.pth`` files inside site-packages) are excluded so packaged
+    editable runs keep ``extra_sys_path == ()``.
+    """
+    baseline = _baseline_isolated_sys_paths()
+    captured: list[Path] = []
+    seen: set[Path] = set()
+    for raw_entry in sys.path:
+        candidate = (
+            Path.cwd().resolve() if raw_entry == "" else Path(raw_entry).resolve()
+        )
+        if candidate in baseline or candidate in seen or not candidate.is_dir():
+            continue
+        seen.add(candidate)
+        captured.append(candidate)
+    for extra in extra_roots:
+        resolved = Path(extra).resolve()
+        if resolved in baseline or resolved in seen or not resolved.is_dir():
+            continue
+        seen.add(resolved)
+        captured.append(resolved)
+    return tuple(captured)
+
+
+def _baseline_isolated_sys_paths() -> frozenset[Path]:
+    paths: set[Path] = set()
+    site_dirs: list[Path] = []
+    for key in ("stdlib", "platstdlib", "purelib", "platlib"):
+        raw = sysconfig.get_path(key)
+        if not raw:
+            continue
+        resolved = Path(raw).resolve()
+        paths.add(resolved)
+        if key == "platstdlib":
+            paths.add((resolved / "lib-dynload").resolve())
+        if key in {"purelib", "platlib"} and resolved.is_dir():
+            site_dirs.append(resolved)
+    seen_site_dirs: set[Path] = set()
+    for site_dir in site_dirs:
+        if site_dir in seen_site_dirs:
+            continue
+        seen_site_dirs.add(site_dir)
+        for pth_file in sorted(site_dir.glob("*.pth")):
+            try:
+                lines = pth_file.read_text(
+                    encoding="utf-8", errors="ignore"
+                ).splitlines()
+            except OSError:
+                continue
+            for line in lines:
+                stripped = line.strip()
+                if not stripped or stripped.startswith(("#", "import ", "import\t")):
+                    continue
+                target = (
+                    Path(stripped) if os.path.isabs(stripped) else (site_dir / stripped)
+                ).resolve()
+                if target.is_dir():
+                    paths.add(target)
+    return frozenset(paths)
+
+
+def write_observed_worker_config(directory: Path, worker: object) -> Path | None:
+    """Write a private ``0o600`` observed-worker config when ``worker`` is observed."""
+    if not isinstance(worker, ObservedWorker):
+        return None
+    path = directory / "observed-config.json"
+    payload = json.dumps(
+        {
+            "observed": True,
+            "extra_sys_path": [str(entry) for entry in worker.extra_sys_path],
+        }
+    ).encode("utf-8")
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "wb") as stream:
+        stream.write(payload)
+    return path
+
+
+def apply_observed_worker_config(config_path: Path | None) -> bool:
+    """Apply an observed-worker config file after ``python -I`` startup.
+
+    Appends captured ``extra_sys_path`` entries after stdlib and site-packages so
+    unpackaged modules remain importable without shadowing installed distributions.
+
+    Returns:
+        ``True`` when observed unpackaged mode is active, ``False`` otherwise.
+    """
+    if config_path is None:
+        return False
+    data = json.loads(config_path.read_bytes())
+    if not isinstance(data, dict) or data.get("observed") is not True:
+        msg = "Observed worker configuration must explicitly enable observed mode"
+        raise ValueError(msg)
+    raw_paths = data.get("extra_sys_path", [])
+    if not isinstance(raw_paths, list) or any(
+        not isinstance(item, str) or not os.path.isabs(item) for item in raw_paths
+    ):
+        msg = "Observed worker extra_sys_path entries must be absolute path strings"
+        raise ValueError(msg)
+    for entry in raw_paths:
+        if entry not in sys.path:
+            sys.path.append(entry)
+    return True
+
+
+def observe_current_worker(
+    names: Sequence[str], *, extra_roots: Sequence[Path] = ()
+) -> ObservedWorker:
     """Measure this interpreter and selected packages without qualifying a child."""
     from artisan.execution.callback_client import CALLBACK_ENV
     from artisan.execution.local_software import LOCAL_SOFTWARE_ENV
@@ -114,14 +236,17 @@ def observe_current_worker(names: Sequence[str]) -> ObservedWorker:
         Path(sys.base_prefix),
         capture_runtime_compatibility(names),
         {key: value for key, value in os.environ.items() if key not in excluded},
+        extra_sys_path=capture_observed_sys_path(extra_roots),
     )
     worker.verify()
     return worker
 
 
-def qualify_observed_worker(names: Sequence[str]) -> ObservedWorker:
+def qualify_observed_worker(
+    names: Sequence[str], *, extra_roots: Sequence[Path] = ()
+) -> ObservedWorker:
     """Measure the current interpreter and selected packages without building."""
-    return observe_current_worker(names)
+    return observe_current_worker(names, extra_roots=extra_roots)
 
 
 @dataclass(frozen=True)
@@ -190,6 +315,17 @@ class ObservedCommandEnvironment:
         }
         for key in (*CALLBACK_ENV, PROGRESS_FILE_ENV):
             env.pop(key, None)
+        extra_sys_path = getattr(self.target, "extra_sys_path", ())
+        if extra_sys_path:
+            existing = [
+                part for part in env.get("PYTHONPATH", "").split(os.pathsep) if part
+            ]
+            merged = list(existing)
+            for entry in extra_sys_path:
+                entry_str = str(entry)
+                if entry_str not in merged:
+                    merged.append(entry_str)
+            env["PYTHONPATH"] = os.pathsep.join(merged)
         return env
 
     def classify_exit(self, return_code: int) -> ExitClass:

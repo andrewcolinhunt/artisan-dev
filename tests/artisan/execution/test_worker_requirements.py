@@ -630,8 +630,91 @@ def test_pythonpath_only_module_error_suggests_install_or_extra_packages(
             collect_definition_packages((module.LooseOp,), (LocalRunner,))
         message = str(raised.value)
         assert "no unique qualified distribution owner" in message
+        assert "LocalRunner()" in message
         assert "extra_packages" in message
         assert "PYTHONPATH" in message
+        # Bare LocalRunner opt-in (allow_unpackaged=True) accepts the live .py module.
+        allowed, _ = observed_definition_sources(
+            (module.LooseOp,), (LocalRunner,), allow_unpackaged=True
+        )
+        assert "dexterity-artisan" in allowed
     finally:
         sys.modules.pop("loose_pythonpath_pkg", None)
         OperationDefinition._registry.pop("loose_pythonpath_op", None)
+
+
+def test_allow_unpackaged_accepts_namespace_package_and_rejects_shadowing_and_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib
+
+    from artisan.operations.base import OperationDefinition
+    from artisan.orchestration.runners import LocalRunner
+
+    ns_dir = tmp_path / "ns_root" / "loose_ns_pkg" / "sub"
+    ns_dir.mkdir(parents=True)
+    (ns_dir / "ops.py").write_text(
+        "from artisan.operations.examples.data_generator import DataGenerator\n"
+        "class NamespaceOp(DataGenerator):\n"
+        "    name = 'loose_ns_op'\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path / "ns_root"))
+    ns_mod = importlib.import_module("loose_ns_pkg.sub.ops")
+    try:
+        names, _ = observed_definition_sources(
+            (ns_mod.NamespaceOp,),
+            (LocalRunner,),
+            application_modules=("loose_ns_pkg.sub.ops",),
+            allow_unpackaged=True,
+        )
+        assert "dexterity-artisan" in names
+        with pytest.raises(ValueError, match="no unique qualified distribution owner"):
+            observed_definition_sources(
+                (ns_mod.NamespaceOp,),
+                (LocalRunner,),
+                application_modules=("loose_ns_pkg.sub.ops",),
+                allow_unpackaged=False,
+            )
+    finally:
+        for mod in ("loose_ns_pkg.sub.ops", "loose_ns_pkg.sub", "loose_ns_pkg"):
+            sys.modules.pop(mod, None)
+        OperationDefinition._registry.pop("loose_ns_op", None)
+
+    # Shadowing an installed distribution (e.g. pydantic) is rejected even with allow_unpackaged=True.
+    shadow_file = tmp_path / "pydantic.py"
+    shadow_file.write_text("VALUE = 1\n")
+    fake_shadow = type(sys)("pydantic")
+    fake_shadow.__file__ = str(shadow_file)
+    orig_pydantic = sys.modules["pydantic"]
+    monkeypatch.setitem(sys.modules, "pydantic", fake_shadow)
+    with pytest.raises(ValueError, match="shadows an installed distribution"):
+        observed_definition_sources(
+            (), (LocalRunner,), application_modules=("pydantic",), allow_unpackaged=True
+        )
+    monkeypatch.setitem(sys.modules, "pydantic", orig_pydantic)
+
+    # __main__ and local/nested classes remain rejected even with allow_unpackaged=True.
+    class NestedLocalOp(OperationDefinition):
+        name = "nested_unpackaged_op"
+
+        def execute_function(self, inputs: object) -> None:
+            del inputs
+
+    try:
+        with pytest.raises(ValueError, match="importable"):
+            collect_definition_packages(
+                (NestedLocalOp,), (LocalRunner,), allow_unpackaged=True
+            )
+        main_mod = sys.modules["__main__"]
+        NestedLocalOp.__module__ = "__main__"
+        NestedLocalOp.__qualname__ = "NestedLocalOp"
+        main_mod.NestedLocalOp = NestedLocalOp
+        try:
+            with pytest.raises(ValueError, match="__main__"):
+                collect_definition_packages(
+                    (NestedLocalOp,), (LocalRunner,), allow_unpackaged=True
+                )
+        finally:
+            delattr(main_mod, "NestedLocalOp")
+    finally:
+        OperationDefinition._registry.pop("nested_unpackaged_op", None)

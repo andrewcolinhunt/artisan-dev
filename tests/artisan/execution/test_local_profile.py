@@ -193,3 +193,49 @@ def test_launcher_identity_caches_by_stat_and_validates_guards_outside_cache(
     )
     with pytest.raises(ValueError, match="require Linux"):
         LocalLauncherIdentity.capture(pixi, system_env)
+
+
+def test_observed_profile_round_trips_extra_sys_path_and_rejects_relative(
+    tmp_path: Path,
+) -> None:
+    import sys
+
+    from artisan.execution.environments.observed_worker import ObservedWorker
+    from artisan.schemas.execution.worker_transport import (
+        TRANSPORT_PACKAGES,
+        DistributionMetadata,
+        RuntimeCompatibility,
+    )
+
+    extra = (tmp_path / "proto_a", tmp_path / "proto_b")
+    compat = RuntimeCompatibility(
+        python_implementation="CPython",
+        python_version="3.12.12",
+        cache_tag="cpython-312",
+        packages=tuple(
+            DistributionMetadata(name=name, version="1.0")
+            for name in sorted(TRANSPORT_PACKAGES)
+        ),
+    )
+    observed = ObservedWorker(
+        Path(sys.executable).absolute(),
+        Path(sys.prefix),
+        Path(sys.base_prefix),
+        compat,
+        {"PATH": "/usr/bin"},
+        extra_sys_path=extra,
+    )
+    prof = LocalWorkerProfile(
+        observed,
+        tmp_path / "pixi",
+        tmp_path / "env",
+        None,
+    )
+    restored = LocalWorkerProfile.from_json(prof.to_json())
+    assert isinstance(restored.worker, ObservedWorker)
+    assert restored.worker.extra_sys_path == extra
+
+    payload = json.loads(prof.to_json())
+    payload["worker"]["extra_sys_path"] = ["relative/path"]
+    with pytest.raises(ValueError, match="must be absolute"):
+        LocalWorkerProfile.from_json(json.dumps(payload))

@@ -41,6 +41,7 @@ from artisan.execution.environments.native_gpu import (
 from artisan.execution.environments.native_target import verify_native_environment
 from artisan.execution.environments.observed_worker import (
     ObservedWorker,
+    capture_observed_sys_path,
     qualify_observed_worker,
 )
 from artisan.execution.environments.prepared_oci import (
@@ -59,7 +60,10 @@ from artisan.execution.executor import Executor
 from artisan.execution.external_access import freeze_external_files
 from artisan.execution.local_profile import LocalLauncherIdentity, LocalWorkerProfile
 from artisan.execution.local_software import LocalSoftware
-from artisan.execution.worker_requirements import observed_definition_sources
+from artisan.execution.worker_requirements import (
+    observed_definition_sources,
+    unpackaged_definition_search_roots,
+)
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.external_descriptor import PreparedExternalFiles
@@ -687,8 +691,23 @@ def _bind_isolated_local_callee(
             definitions,
             worker_code_roots,
             application_modules=application_modules,
+            allow_unpackaged=True,
         )
-        callee_worker = qualify_observed_worker(callee_names)
+        present = set(capture_observed_sys_path())
+        missing_roots = tuple(
+            root
+            for root in unpackaged_definition_search_roots(
+                definitions,
+                worker_code_roots,
+                application_modules=application_modules,
+            )
+            if root not in present
+        )
+        callee_worker = (
+            qualify_observed_worker(callee_names, extra_roots=missing_roots)
+            if missing_roots
+            else qualify_observed_worker(callee_names)
+        )
     elif (
         pre_resolved_callees is not None
         and captured.contract.key in pre_resolved_callees

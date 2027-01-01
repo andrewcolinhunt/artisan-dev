@@ -446,7 +446,9 @@ def test_resolver_uses_trusted_provider_roots(
     monkeypatch.setattr(f"{MODULE}.bind_local_software", lambda *a, **kw: worker)
     plan = compile_definition(Transform)
     assert runner.resolve(plan, _resources()) is worker
-    selected.assert_called_once_with(plan, (Provider, SDK), application_modules=())
+    selected.assert_called_once_with(
+        plan, (Provider, SDK), application_modules=(), allow_unpackaged=True
+    )
     assert LocalRunner(cache_root=tmp_path).worker_code_roots() == (LocalRunner,)
 
 
@@ -725,3 +727,55 @@ def test_prepare_forwards_pre_resolved_targets_and_callees_without_lookup(
     assert bind.call_args.kwargs["pre_resolved_callees"] == {
         "isolated_callee": qualified_callee
     }
+
+
+def test_bare_local_runner_prepare_allows_unpackaged_op_with_prepared_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib
+    import sys
+
+    from artisan.operations.base import OperationDefinition
+
+    tool_env = Environment.from_pixi(tmp_path / "pixi.toml", name="tool")
+    loose_dir = tmp_path / "loose_tool_caller"
+    loose_dir.mkdir()
+    (loose_dir / "loose_tool_op.py").write_text(
+        "from artisan.operations.base import OperationDefinition\n"
+        "from artisan.schemas.operation_config.tool_spec import ToolSpec\n"
+        "class LooseToolCallerOp(OperationDefinition):\n"
+        "    name = 'loose_tool_caller_op'\n"
+        "    tool: ToolSpec | None = ToolSpec(executable='python')\n"
+        "    def execute_command(self, inputs):\n"
+        "        return ['python', '-V']\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(loose_dir))
+    mod = importlib.import_module("loose_tool_op")
+    try:
+        mod.LooseToolCallerOp.model_fields["environment"].default = tool_env
+        mod.LooseToolCallerOp.model_rebuild(force=True)
+
+        # Bare LocalRunner() allows unpackaged op and prepares only the tool environment.
+        prepared_decls: list[Environment] = []
+        tool_target = object()
+        monkeypatch.setattr(
+            f"{MODULE}.prepare_native_environment",
+            lambda decl, **_kw: prepared_decls.append(decl) or tool_target,
+        )
+        monkeypatch.setattr(f"{MODULE}.remove_unused_environments", lambda *_: None)
+        monkeypatch.setattr(LocalRunner, "_resolve_prepared", Mock())
+
+        bare = LocalRunner(cache_root=tmp_path / "cache")
+        bare.prepare(mod.LooseToolCallerOp)
+        assert prepared_decls == [tool_env]
+
+        # Prepared LocalRunner(environment=...) rejects the unpackaged op before provisioning.
+        prepared_decls.clear()
+        prepared = _runner(tmp_path)
+        with pytest.raises(ValueError, match="no unique qualified distribution owner"):
+            prepared.prepare(mod.LooseToolCallerOp)
+        assert prepared_decls == []
+    finally:
+        sys.modules.pop("loose_tool_op", None)
+        OperationDefinition._registry.pop("loose_tool_caller_op", None)

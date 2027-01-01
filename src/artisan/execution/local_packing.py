@@ -24,6 +24,10 @@ from pydantic import BaseModel, ConfigDict
 
 from artisan.execution.assignment_reply import AssignmentReply
 from artisan.execution.compute.prepared import freeze_runtime_injections
+from artisan.execution.environments.observed_worker import (
+    apply_observed_worker_config,
+    write_observed_worker_config,
+)
 from artisan.execution.exceptions import WorkerExitError
 from artisan.execution.local_call import (
     CallCommandOwner,
@@ -519,17 +523,21 @@ class _LocalPack[ResultT]:
                 raise CancelledError()
             ctrl_sock, worker_sock = socket.socketpair()
             os.set_inheritable(worker_sock.fileno(), True)
-            command = environment.wrap_command(
-                [
-                    "python",
-                    "-I",
-                    "-m",
-                    __name__,
-                    str(index),
-                    "--control-fd",
-                    str(worker_sock.fileno()),
-                ]
+            observed_config = write_observed_worker_config(
+                self.directory, self.profile.worker
             )
+            raw_command = [
+                "python",
+                "-I",
+                "-m",
+                __name__,
+                str(index),
+                "--control-fd",
+                str(worker_sock.fileno()),
+            ]
+            if observed_config is not None:
+                raw_command.extend(["--observed-config", str(observed_config)])
+            command = environment.wrap_command(raw_command)
             variables = environment.prepare_env()
             if self._stop.is_set():
                 raise CancelledError()
@@ -788,7 +796,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("index", type=Path)
     parser.add_argument("--control-fd", type=int, required=True)
+    parser.add_argument("--observed-config", type=Path, default=None)
     args = parser.parse_args()
+    allow_unpackaged = apply_observed_worker_config(args.observed_config)
 
     entries = [
         _UnitEntry.model_validate(value)
@@ -870,7 +880,11 @@ def main() -> None:
             encoded: bytes | None = None
             unknown = False
             try:
-                encoded = execute_call_directory(entry.directory, scope=unit_scope)
+                encoded = execute_call_directory(
+                    entry.directory,
+                    scope=unit_scope,
+                    allow_unpackaged_applications=allow_unpackaged,
+                )
                 if _reply_is_ownership_error(encoded):
                     unknown = True
             except CancelledError:

@@ -85,6 +85,8 @@ def serialize_worker_call[ResultT](
 
 def execute_worker_call[ResultT](
     call: PreparedProcessCall[ResultT],
+    *,
+    allow_unpackaged_applications: bool = False,
 ) -> ResultT:
     """Check runtime metadata and payload bytes before unpickling.
 
@@ -104,13 +106,22 @@ def execute_worker_call[ResultT](
             bootstrap.application_modules,
             qualified_modules=bootstrap.application_modules,
             compatibility=call.header.compatibility,
+            allow_unpackaged=allow_unpackaged_applications,
         )
     else:
-        bootstrap_worker_applications(
-            bootstrap.application_modules,
-            qualified_modules=bootstrap.application_modules,
-            compatibility=call.header.compatibility,
-        )
+        if allow_unpackaged_applications:
+            bootstrap_worker_applications(
+                bootstrap.application_modules,
+                qualified_modules=bootstrap.application_modules,
+                compatibility=call.header.compatibility,
+                allow_unpackaged=True,
+            )
+        else:
+            bootstrap_worker_applications(
+                bootstrap.application_modules,
+                qualified_modules=bootstrap.application_modules,
+                compatibility=call.header.compatibility,
+            )
         verified = None
     import cloudpickle
 

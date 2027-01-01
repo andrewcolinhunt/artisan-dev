@@ -76,17 +76,21 @@ runner.prepare(MyOperation)
   `flit_core`, `uv_build`, etc.), with static `[project].name` and
   `[project].version`, no `[project.optional-dependencies]`, and all
   `[project].dependencies` already satisfied by the base `pixi.lock`.
-- Bare `PYTHONPATH` works for `artisan op list/describe` and standalone readers,
-  not for pipeline workers (which execute inside prepared environments and check
-  installed software coverage).
+- Bare `LocalRunner()` (non-cacheable) accepts unpackaged `.py` modules and
+  namespace packages on `sys.path` or `PYTHONPATH` as long as they do not shadow
+  installed distributions or live in `__main__`. Prepared
+  `LocalRunner(environment=...)`, `ModalRunner`, and `SlurmRunner` require
+  installed packages or `extra_packages`.
 
 ### Sliced hashing and preparation immutability
 
 - `EnvironmentSource` hashes only the selected environment and platform slices
   (`selected_manifest_sha256`, `selected_lock_sha256`), declared assets and
-  activation scripts, local package source fingerprints, and semantic wheel
-  digests (skipping `*.pyc`, `RECORD`, volatile `WHEEL` generator headers, and
-  `METADATA` long descriptions).
+  activation scripts, and each local package's canonical semantic wheel digest
+  (`wheel_sha256`, skipping `*.pyc`, `RECORD`, volatile `WHEEL` generator
+  headers, and `METADATA` long descriptions). Lookup validates local source
+  trees via host-local scoped stat snapshots (`package-stat/`) respecting
+  PEP 517 package roots and `.gitignore` without rebuilding wheels.
 - Editing an unpackaged `project.readme` does not invalidate prepared targets
   or cached steps unless the file is also packaged into the built wheel (for
   example as package data or a license file) or listed in

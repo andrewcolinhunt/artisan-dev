@@ -46,6 +46,7 @@ from artisan.execution.environments.native import (
 from artisan.execution.environments.native_gpu import capture_native_gpu
 from artisan.execution.environments.observed_worker import (
     ObservedWorker,
+    capture_observed_sys_path,
     qualify_observed_worker,
 )
 from artisan.execution.environments.prepared_oci import prepare_oci_environment
@@ -78,6 +79,8 @@ from artisan.execution.runtime_compatibility import (
 from artisan.execution.worker_requirements import (
     observed_controller_sources,
     observed_definition_sources,
+    unpackaged_controller_search_roots,
+    unpackaged_definition_search_roots,
 )
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.orchestration.runners.assignment import (
@@ -336,12 +339,14 @@ class LocalRunner:
     ) -> None:
         """Fail fast on unpackaged or __main__ definitions before provisioning."""
         trusted = self._trusted_code_roots()
+        allow_unpackaged = self.environment is None
         if plan is not None:
             observed_controller_sources(
                 plan,
                 trusted,
                 application_modules=application_modules,
                 worker_environment=self.environment,
+                allow_unpackaged=allow_unpackaged,
             )
         else:
             observed_definition_sources(
@@ -349,6 +354,7 @@ class LocalRunner:
                 trusted,
                 application_modules=application_modules,
                 worker_environment=self.environment,
+                allow_unpackaged=allow_unpackaged,
             )
         for item in classified:
             if item.route != "isolated":
@@ -358,6 +364,7 @@ class LocalRunner:
                 trusted,
                 application_modules=application_modules,
                 worker_environment=self.environment,
+                allow_unpackaged=allow_unpackaged,
             )
 
     def _verify_unparameterized(
@@ -380,8 +387,22 @@ class LocalRunner:
                 definitions,
                 self._trusted_code_roots(),
                 application_modules=application_modules,
+                allow_unpackaged=True,
             )
-            qualify_observed_worker(names)
+            present = set(capture_observed_sys_path())
+            missing_roots = tuple(
+                root
+                for root in unpackaged_definition_search_roots(
+                    definitions,
+                    self._trusted_code_roots(),
+                    application_modules=application_modules,
+                )
+                if root not in present
+            )
+            if missing_roots:
+                qualify_observed_worker(names, extra_roots=missing_roots)
+            else:
+                qualify_observed_worker(names)
         elif prepared_worker is None:
             worker = lookup_native_environment(
                 self.environment, cache_root=self.cache_root
@@ -482,8 +503,23 @@ class LocalRunner:
                 plan,
                 self._trusted_code_roots(),
                 application_modules=application_modules,
+                allow_unpackaged=True,
             )
-            worker = qualify_observed_worker(names)
+            present = set(capture_observed_sys_path())
+            missing_roots = tuple(
+                root
+                for root in unpackaged_controller_search_roots(
+                    plan,
+                    self._trusted_code_roots(),
+                    application_modules=application_modules,
+                )
+                if root not in present
+            )
+            worker = (
+                qualify_observed_worker(names, extra_roots=missing_roots)
+                if missing_roots
+                else qualify_observed_worker(names)
+            )
         elif prepared_worker is not None:
             worker = prepared_worker
         else:
