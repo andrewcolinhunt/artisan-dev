@@ -45,6 +45,7 @@ type _SourceKind = Literal["builtin", "manual", "application"]
 _BUILTIN_MODULES = ("artisan.operations.curator",)
 _OPERATIONS_ATTR = "__artisan_operations__"
 _bootstrapped_modules: list[str] = []
+_expanded_catalogs: set[str] = set()
 _failed_imports: dict[str, str] = {}
 _rolled_back_modules: set[str] = set()
 _import_collisions: dict[str, list[tuple[str, str, str]]] = {}
@@ -331,7 +332,75 @@ def _reset_bootstrapped_applications(
         previous = tuple(_bootstrapped_modules)
         _bootstrapped_modules.clear()
         _bootstrapped_modules.extend(validated)
+        _expanded_catalogs.clear()
         return previous
+
+
+def _ensure_discovered_catalogs(
+    load_modules: Sequence[str] | None = None,
+) -> None:
+    """Lazily expand declared operation catalogs for bootstrapped and explicit modules."""
+    explicit = (
+        validate_application_modules(load_modules) if load_modules is not None else ()
+    )
+    if explicit:
+        _check_discovery_state(explicit, purpose="operation discovery")
+    bootstrapped = bootstrapped_applications()
+    candidates = tuple(dict.fromkeys((*bootstrapped, *explicit)))
+    with _commit_lock:
+        to_expand = tuple(
+            module
+            for module in candidates
+            if module not in _expanded_catalogs or module not in sys.modules
+        )
+    if not to_expand:
+        return
+    report = _run_discovery(
+        builtins=_BUILTIN_MODULES,
+        manual=to_expand,
+        expand_operations=True,
+    )
+    root_error_modules = {
+        error.module for error in report.errors if error.module in to_expand
+    }
+    loaded_roots = {source.module for source in report.sources}
+    completed = tuple(
+        module
+        for module in to_expand
+        if module in loaded_roots and module not in root_error_modules
+    )
+    if completed:
+        with _commit_lock:
+            _expanded_catalogs.update(completed)
+    for error in report.errors:
+        if error.module in explicit and error.module in root_error_modules:
+            msg = (
+                f"Module {error.module!r} failed to load during operation "
+                f"discovery ({error.error_type})"
+            )
+            raise ApplicationRegistrationError(msg) from None
+
+
+def _check_discovery_state(selected: Sequence[str], purpose: str) -> None:
+    """Check pending registrations and failed/rolled-back root or ancestor modules."""
+    pending = concurrent_registration_modules()
+    for name in selected:
+        if any(
+            module_is_within(module, name) or module_is_within(name, module)
+            for module in pending
+        ):
+            msg = f"Application {name} still has pending registrations for {purpose}"
+            error = ApplicationRegistrationError(msg)
+            error.envelope.hint = "Retry after the other application import finishes."
+            raise error
+    for failed in _failed_imports.copy():
+        if any(module_is_within(name, failed) for name in selected):
+            msg = f"Application {failed} previously failed during import; restart the interpreter before {purpose}"
+            raise ApplicationRegistrationError(msg)
+    for affected in sorted(_rolled_back_modules.copy()):
+        if any(module_is_within(name, affected) for name in selected):
+            msg = f"Application {affected} had registrations rolled back; restart the interpreter before {purpose}"
+            raise ApplicationRegistrationError(msg)
 
 
 def _check_startup_state(selected: Sequence[str], purpose: str) -> None:

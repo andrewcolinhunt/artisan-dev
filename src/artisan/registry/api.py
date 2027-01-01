@@ -19,6 +19,7 @@ from artisan.composites.base.composite_definition import CompositeDefinition
 from artisan.errors import ArtisanError, ErrorCode, suggest
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.operations.base.operation_example import OperationExample
+from artisan.registry.discovery import _ensure_discovered_catalogs
 from artisan.registry.models import (
     DefinitionKind,
     OperationMetadata,
@@ -68,11 +69,12 @@ _EXAMPLE_OPERATION_NAMES = frozenset(
 
 _LOAD_MODULE_HINT = (
     "If this operation lives in an unloaded module, pass --load-module <module> "
-    "(or call artisan.registry.discover([<module>]))."
+    "or load_modules=[<module>] (or call artisan.registry.discover([<module>]))."
 )
 _LOAD_MODULE_EXAMPLES_HINT = (
     "If this operation lives in an unloaded module, pass --load-module <module> "
-    "(e.g. --load-module artisan.operations.examples for built-in examples)."
+    "or load_modules=[<module>] (e.g. --load-module artisan.operations.examples "
+    "for built-in examples)."
 )
 
 
@@ -82,9 +84,12 @@ def list_operations(
     tag: str | None = None,
     *,
     include_internal: bool = False,
+    load_modules: Sequence[str] | None = None,
 ) -> list[OperationSummary]:
     """Return summaries of registered operations and composites, sorted by name.
 
+    Automatically expands declared operation catalogs (``__artisan_operations__``)
+    for already-bootstrapped applications and any supplied ``load_modules``.
     Filters AND together: a definition must match every provided filter.
 
     Args:
@@ -95,10 +100,18 @@ def list_operations(
             their ``tags``.
         include_internal: When False (default), omit definitions marked
             ``internal = True``.
+        load_modules: Optional dotted module paths to import and expand for
+            this discovery query without adding them to
+            ``bootstrapped_applications()``.
 
     Returns:
         Sorted list of ``OperationSummary``.
+
+    Raises:
+        ApplicationRegistrationError: If ``load_modules`` is malformed or an
+            explicitly requested root module fails to load.
     """
+    _ensure_discovered_catalogs(load_modules)
     definitions: list[RegisteredDefinition] = [
         *OperationDefinition.get_all().values(),
         *CompositeDefinition.get_all().values(),
@@ -125,26 +138,36 @@ def describe(
     name: str,
     *,
     params: BaseModel | Mapping[str, object] | None = None,
+    load_modules: Sequence[str] | None = None,
 ) -> OperationMetadata:
     """Return full metadata for one registered operation or composite.
+
+    Automatically expands declared operation catalogs for already-bootstrapped
+    applications and any supplied ``load_modules``.
 
     Args:
         name: The operation or composite's registry name, or its unique Python
             class name (e.g. ``"DataGenerator"``).
         params: Optional parameters used to compile a composite's internal
             structure. Rejected for non-composite operations.
+        load_modules: Optional dotted module paths to import and expand for
+            this discovery query without adding them to
+            ``bootstrapped_applications()``.
 
     Returns:
         ``OperationMetadata`` with inputs, outputs, params_schema, examples,
         class metadata, and (for composites) compiled ``composition``.
 
     Raises:
+        ApplicationRegistrationError: If ``load_modules`` is malformed or an
+            explicitly requested root module fails to load.
         ArtisanError: With ``code=UNKNOWN_OPERATION`` and ``suggestions``
             populated from the combined registry name set when ``name`` is not
             registered (or matches multiple classes), or
             ``code=PARAM_TYPE_MISMATCH`` when ``params`` is supplied for a
             non-composite operation.
     """
+    _ensure_discovered_catalogs(load_modules)
     cls = _lookup_definition(name)
     if params is not None:
         if not issubclass(cls, CompositeDefinition):
@@ -164,20 +187,33 @@ def describe(
     return metadata.model_copy(update=_definition_metadata_extras(cls))
 
 
-def examples(name: str) -> list[OperationExample]:
+def examples(
+    name: str,
+    *,
+    load_modules: Sequence[str] | None = None,
+) -> list[OperationExample]:
     """Return declared examples for an operation or composite.
+
+    Automatically expands declared operation catalogs for already-bootstrapped
+    applications and any supplied ``load_modules``.
 
     Args:
         name: The operation or composite's registry name, or its unique Python
             class name.
+        load_modules: Optional dotted module paths to import and expand for
+            this discovery query without adding them to
+            ``bootstrapped_applications()``.
 
     Returns:
         The definition's ``examples`` ClassVar as a new list.
 
     Raises:
+        ApplicationRegistrationError: If ``load_modules`` is malformed or an
+            explicitly requested root module fails to load.
         ArtisanError: With ``code=UNKNOWN_OPERATION`` when ``name`` is not
             registered.
     """
+    _ensure_discovered_catalogs(load_modules)
     return _lookup_definition(name)._copy_examples()
 
 

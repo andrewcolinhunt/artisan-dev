@@ -50,7 +50,7 @@ def test_pending_future_exposes_output_and_timeout_before_completion(
     )
     assert isinstance(future, StepFuture)
     assert runner.entered.wait(5)
-    assert not future.done
+    assert not future.done()
     assert future.status == StepStatus.PENDING
     reference = future.output("structure")
     assert reference == manager.output(Transform.name, "structure")
@@ -59,10 +59,10 @@ def test_pending_future_exposes_output_and_timeout_before_completion(
     assert reference.role == "structure"
     with pytest.raises(TimeoutError):
         future.result(timeout=0.01)
-    assert not future.done
+    assert not future.done()
     runner.release.set()
     result = future.result()
-    assert future.done
+    assert future.done()
     assert future.status == result.status == StepStatus.SUCCEEDED
     assert future.result() == result
     assert reference.source.step_run_id == result.step_run_id
@@ -82,8 +82,8 @@ def test_downstream_submit_waits_without_blocking_the_caller(
     second = manager.submit(
         Transform, inputs={"structure": first.output("structure")}, step_runner=runner
     )
-    assert not first.done
-    assert not second.done
+    assert not first.done()
+    assert not second.done()
     assert manager.current_step == 2
     runner.release.set()
     result = second.result()
@@ -146,7 +146,7 @@ def test_submitted_cache_hit_preserves_original_outputs_without_launch(
     assert reused.status == StepStatus.SUCCEEDED
     assert reused.disposition == StepDisposition.CACHE_HIT
     assert reused.step_run_id != original.step_run_id
-    assert future.done
+    assert future.done()
     assert len(runner.packs) == launches
     store = pipeline_store(manager)
     original_outputs = read_current_step_outputs(store, original.step_run_id)

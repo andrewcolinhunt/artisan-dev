@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
@@ -9,6 +10,7 @@ import polars as pl
 
 from artisan.errors import StoreIntegrityError
 from artisan.execution.inputs._validation import is_hex_id
+from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.orchestration.engine.current_outputs import (
     StepAttemptOutputs,
     read_exact_step_outputs,
@@ -41,16 +43,41 @@ from artisan.storage.core.step_history import current_step_state, read_step_atte
 from artisan.storage.io.input_registration import register_raw_inputs
 from artisan.storage.io.retained_commit import RetainedCommitter
 
-type InputMember = OutputReference | str | Artifact | AcceptedArtifact
+type InputMember = (
+    OutputReference | str | os.PathLike[str] | Artifact | AcceptedArtifact
+)
 type PipelineInputs = (
     Mapping[str, OutputReference | Sequence[InputMember]]
     | Sequence[OutputReference]
-    | Sequence[str]
+    | Sequence[str | os.PathLike[str]]
     | None
 )
 
 type FrozenMember = OutputReference | str | Artifact | AcceptedArtifact
 type ResolvedMember = str | Artifact | AcceptedArtifact
+
+
+def raw_path_input_role(definition: object) -> str | None:
+    """Return the single FILE_REF input role of an ingestion curator, or None."""
+    if not (
+        isinstance(definition, type)
+        and issubclass(definition, OperationDefinition)
+        and definition._kind() == "curator"
+        and not getattr(definition, "runtime_defined_inputs", False)
+        and len(definition.inputs) == 1
+    ):
+        return None
+    ((role, spec),) = definition.inputs.items()
+    return role if spec.artifact_type == ArtifactTypes.FILE_REF else None
+
+
+def _raw_path_string(value: object) -> str | None:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, os.PathLike):
+        fspath = os.fspath(value)
+        return fspath if isinstance(fspath, str) else None
+    return None
 
 
 @dataclass(frozen=True)
@@ -77,6 +104,7 @@ class FrozenPipelineInputs:
 
     roles: tuple[FrozenInputRole, ...] = ()
     raw_paths: tuple[str, ...] | None = None
+    raw_path_role: str = "file"
 
     @property
     def dependency_step_run_ids(self) -> tuple[str, ...]:
@@ -99,12 +127,76 @@ class FrozenPipelineInputs:
 
 
 def normalize_pipeline_inputs(
-    inputs: PipelineInputs, *, store_identity: StoreIdentity
+    inputs: PipelineInputs,
+    *,
+    store_identity: StoreIdentity,
+    raw_path_role: str | None = None,
 ) -> FrozenPipelineInputs:
     """Copy input containers and preserve exact sources within the receiving store."""
     if inputs is None:
         return FrozenPipelineInputs()
     if isinstance(inputs, Mapping):
+        if raw_path_role is not None and list(inputs) == [raw_path_role]:
+            value = inputs[raw_path_role]
+            if not isinstance(value, OutputReference):
+                if isinstance(value, (str, os.PathLike)):
+                    msg = (
+                        f"Wrap single file paths in a list: "
+                        f"inputs={{{raw_path_role!r}: [path]}}"
+                    )
+                    raise TypeError(msg)
+                values = _sequence(value)
+                if not values:
+                    return FrozenPipelineInputs(
+                        raw_paths=(), raw_path_role=raw_path_role
+                    )
+                if all(isinstance(v, str) and is_hex_id(v) for v in values):
+                    return FrozenPipelineInputs(
+                        (
+                            FrozenInputRole(
+                                raw_path_role,
+                                tuple(str(v) for v in values),
+                            ),
+                        )
+                    )
+                raw_paths: list[str] = []
+                has_raw_path = False
+                has_non_raw = False
+                for item in values:
+                    if isinstance(
+                        item, (OutputReference, Artifact, AcceptedArtifact)
+                    ) or (isinstance(item, str) and is_hex_id(item)):
+                        has_non_raw = True
+                    else:
+                        path_str = _raw_path_string(item)
+                        if path_str is not None:
+                            has_raw_path = True
+                            raw_paths.append(path_str)
+                        else:
+                            msg = (
+                                f"Role {raw_path_role!r} inputs must be string paths, "
+                                "os.PathLike[str] paths, output references, registered "
+                                "IDs, or typed artifacts"
+                            )
+                            raise TypeError(msg)
+                if has_raw_path and has_non_raw:
+                    msg = (
+                        "Role inputs cannot mix raw file paths with output references, "
+                        "artifact IDs, or artifacts"
+                    )
+                    raise TypeError(msg)
+                if has_raw_path:
+                    return FrozenPipelineInputs(
+                        raw_paths=tuple(raw_paths), raw_path_role=raw_path_role
+                    )
+                return FrozenPipelineInputs(
+                    (
+                        FrozenInputRole(
+                            raw_path_role,
+                            tuple(_freeze(item, store_identity) for item in values),
+                        ),
+                    )
+                )
         roles = []
         for role, value in inputs.items():
             if not role:
@@ -119,11 +211,16 @@ def normalize_pipeline_inputs(
                 )
             )
         return FrozenPipelineInputs(tuple(roles))
+    effective_raw_role = raw_path_role or "file"
     values = _sequence(inputs)
     if not values:
-        return FrozenPipelineInputs(raw_paths=())
-    if all(isinstance(value, str) for value in values):
-        return FrozenPipelineInputs(raw_paths=tuple(str(v) for v in values))
+        return FrozenPipelineInputs(raw_paths=(), raw_path_role=effective_raw_role)
+    converted = [_raw_path_string(value) for value in values]
+    if all(path is not None for path in converted):
+        return FrozenPipelineInputs(
+            raw_paths=tuple(path for path in converted if path is not None),
+            raw_path_role=effective_raw_role,
+        )
     if not all(isinstance(value, OutputReference) for value in values):
         msg = "Top-level inputs must contain only raw paths or only output references"
         raise TypeError(msg)
@@ -148,13 +245,22 @@ def validate_pipeline_input_contract(
         return
     roles = {group.role for group in inputs.roles}
     if inputs.raw_paths is not None:
-        roles.add("file")
-    if not runtime_defined_inputs and (
-        roles - specs.keys()
-        or {role for role, spec in specs.items() if spec.required} - roles
-    ):
-        msg = "Pipeline inputs have missing required or undeclared roles"
-        raise ValueError(msg)
+        roles.add(inputs.raw_path_role)
+    if not runtime_defined_inputs:
+        if (
+            roles - specs.keys()
+            or {role for role, spec in specs.items() if spec.required} - roles
+        ):
+            msg = "Pipeline inputs have missing required or undeclared roles"
+            raise ValueError(msg)
+        if inputs.raw_paths is not None:
+            spec = specs.get(inputs.raw_path_role)
+            if spec is None or not spec.accepts_type(ArtifactTypes.FILE_REF):
+                msg = (
+                    f"Raw file paths are not accepted for input role "
+                    f"{inputs.raw_path_role!r}"
+                )
+                raise ValueError(msg)
     for group in inputs.roles:
         spec = specs.get(group.role)
         if spec is None:
@@ -183,13 +289,15 @@ def complete_pipeline_inputs(
         return inputs
     present = {group.role for group in inputs.roles}
     if inputs.raw_paths is not None:
-        present.add("file")
+        present.add(inputs.raw_path_role)
     roles = list(inputs.roles)
     roles.extend(
         FrozenInputRole(role, artifacts)
         for role, artifacts in capture_input_defaults(specs, present).items()
     )
-    return FrozenPipelineInputs(tuple(roles), inputs.raw_paths)
+    return FrozenPipelineInputs(
+        tuple(roles), inputs.raw_paths, raw_path_role=inputs.raw_path_role
+    )
 
 
 def resolve_step_inputs(
@@ -366,7 +474,7 @@ def _resolve(
     if inputs.raw_paths is not None:
         _require_pending(current_step_state(committer, record.step_run_id), record)
         if not inputs.raw_paths:
-            return {"file": ()}, {}
+            return {inputs.raw_path_role: ()}, {}
         registered = register_raw_inputs(
             committer,
             inputs.raw_paths,
@@ -377,7 +485,9 @@ def _resolve(
             check_cancelled=check_cancelled,
         )
         check_cancelled()
-        roles["file"] = tuple(item.artifact_id for item in registered.inputs)
+        roles[inputs.raw_path_role] = tuple(
+            item.artifact_id for item in registered.inputs
+        )
         raw_artifacts.update(registered.artifacts)
         if not inputs.roles:
             return roles, raw_artifacts

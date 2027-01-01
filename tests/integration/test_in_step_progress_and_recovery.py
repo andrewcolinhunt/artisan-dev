@@ -227,7 +227,7 @@ def test_local_python_and_command_ops_mirror_progress_without_affecting_outputs(
             params={"seconds": 1},
         )
         deadline = time.monotonic() + 15.0
-        while not fut.done and time.monotonic() < deadline:
+        while not fut.done() and time.monotonic() < deadline:
             try:
                 st = run_status(str(delta_real), run_id)
                 if len(st.steps) >= 2 and st.steps[1].active_progress:

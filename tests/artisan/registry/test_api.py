@@ -174,6 +174,7 @@ class TestDescribe:
         assert exc_info.value.envelope.field == "name"
         assert exc_info.value.envelope.hint is not None
         assert "--load-module" in exc_info.value.envelope.hint
+        assert "load_modules=" in exc_info.value.envelope.hint
 
     def test_unknown_operation_suggests_close_match(self) -> None:
         with pytest.raises(ArtisanError) as exc_info:

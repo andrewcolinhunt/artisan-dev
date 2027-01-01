@@ -613,6 +613,153 @@ class TestDeclaredOperations:
         """)
         _run_fresh(script, tmp_path)
 
+    def test_lazy_catalog_expansion_for_bootstrapped_and_load_modules_in_fresh_process(
+        self, tmp_path: Path
+    ) -> None:
+        _write_demo_app(tmp_path)
+        script = dedent("""
+            import sys
+            from artisan.errors import ApplicationRegistrationError
+            from artisan.execution.application_bootstrap import worker_application_scope
+            from artisan.operations.base import OperationDefinition
+            from artisan.registry import (
+                bootstrap_applications,
+                bootstrapped_applications,
+                describe,
+                examples,
+                list_operations,
+            )
+
+            sys.path.insert(0, sys.argv[1])
+            # 1. bootstrap_applications stays lazy
+            bootstrap_applications(("demo_app",))
+            assert "demo_app.ops.alpha" not in sys.modules
+            assert "demo_alpha" not in OperationDefinition.get_all()
+
+            # 2. Inside empty worker_application_scope, demo_app is NOT expanded
+            with worker_application_scope(()):
+                assert "demo_alpha" not in {s.name for s in list_operations()}
+                assert "demo_app.ops.alpha" not in sys.modules
+
+            # 3. Outside worker scope, list_operations() / describe() / examples() auto-expand
+            names = {s.name for s in list_operations()}
+            assert {"demo_alpha", "demo_beta", "demo_gamma"} <= names
+            assert describe("demo_alpha").name == "demo_alpha"
+            assert examples("demo_alpha") == []
+        """)
+        _run_fresh(script, tmp_path)
+
+        # Separate fresh process: load_modules discovers without mutating bootstrapped_applications()
+        script_explicit = dedent("""
+            import sys
+            from artisan.errors import ApplicationRegistrationError
+            from artisan.registry import (
+                bootstrapped_applications,
+                describe,
+                examples,
+                list_operations,
+            )
+
+            sys.path.insert(0, sys.argv[1])
+            assert bootstrapped_applications() == ()
+            names = {s.name for s in list_operations(load_modules=["demo_app"])}
+            assert {"demo_alpha", "demo_beta", "demo_gamma"} <= names
+            assert bootstrapped_applications() == ()
+            assert describe("demo_beta", load_modules=["demo_app"]).name == "demo_beta"
+            assert examples("demo_gamma", load_modules=["demo_app"]) == []
+            assert bootstrapped_applications() == ()
+
+            # Typo / missing module and bare str fail fast with ApplicationRegistrationError
+            for bad in (["missing_pkg_xyz"], "demo_app"):
+                try:
+                    list_operations(load_modules=bad)
+                except ApplicationRegistrationError:
+                    pass
+                else:
+                    raise AssertionError(f"Expected ApplicationRegistrationError for {bad!r}")
+        """)
+        _run_fresh(script_explicit, tmp_path)
+
+    @pytest.mark.parametrize("via_bootstrap", [False, True])
+    def test_partial_app_repeated_discovery_succeeds_while_strict_bootstrap_stays_blocked(
+        self, tmp_path: Path, via_bootstrap: bool
+    ) -> None:
+        pkg = tmp_path / "partial_app"
+        pkg.mkdir()
+        (pkg / "__init__.py").write_text(
+            '__artisan_operations__ = ("partial_app.broken", "partial_app.working")\n'
+        )
+        (pkg / "broken.py").write_text(
+            dedent("""
+            from pathlib import Path
+            from artisan.operations.base import OperationDefinition
+
+            counter = Path(__file__).with_name("broken_imports.txt")
+            counter.write_text(str(int(counter.read_text()) + 1 if counter.exists() else 1))
+
+            class HalfOp(OperationDefinition):
+                name = "partial_half"
+                description = "Rolls back."
+                def execute_function(self, inputs):
+                    return None
+
+            raise RuntimeError("missing optional dependency")
+            """)
+        )
+        (pkg / "working.py").write_text(
+            dedent("""
+            from artisan.operations.base import OperationDefinition
+
+            class WorkingOp(OperationDefinition):
+                name = "partial_working"
+                description = "Loads cleanly."
+                def execute_function(self, inputs):
+                    return None
+            """)
+        )
+        script = dedent("""
+            import sys
+            from pathlib import Path
+            from artisan.errors import ApplicationRegistrationError
+            from artisan.registry import (
+                bootstrap_applications,
+                describe,
+                examples,
+                list_operations,
+            )
+
+            sys.path.insert(0, sys.argv[1])
+            via_bootstrap = sys.argv[2] == "True"
+            if via_bootstrap:
+                bootstrap_applications(("partial_app",))
+                kw = {}
+            else:
+                kw = {"load_modules": ["partial_app"]}
+
+            # Call 1 expands and isolates broken optional child
+            names1 = {s.name for s in list_operations(**kw)}
+            assert "partial_working" in names1
+            assert "partial_half" not in names1
+
+            # Call 2 must NOT crash or re-import broken optional child
+            names2 = {s.name for s in list_operations(**kw)}
+            assert "partial_working" in names2
+            assert describe("partial_working", **kw).name == "partial_working"
+            assert examples("partial_working", **kw) == []
+
+            counter = Path(sys.argv[1]) / "partial_app" / "broken_imports.txt"
+            assert int(counter.read_text()) == 1
+
+            # Strict bootstrap_applications remains blocked by isolated broken child
+            try:
+                bootstrap_applications(("partial_app",), purpose="worker startup")
+            except ApplicationRegistrationError as exc:
+                assert "restart" in str(exc)
+            else:
+                raise AssertionError("Strict bootstrap should remain blocked")
+        """)
+        _run_fresh(script, tmp_path, str(via_bootstrap))
+
 
 class TestCompositeDiscoveryAndCrossRegistryCollisions:
     @pytest.mark.parametrize("op_first", [True, False])

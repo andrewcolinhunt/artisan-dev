@@ -34,10 +34,12 @@ from artisan.orchestration._run_display import StepProgress, run_footer
 from artisan.orchestration._run_output import RunOutput
 from artisan.orchestration._step_queue import RunSteps
 from artisan.orchestration._unit_step import UnitStep
+from artisan.orchestration.engine.current_outputs import read_exact_step_outputs
 from artisan.orchestration.engine.pipeline_inputs import (
     FrozenPipelineInputs,
     PipelineInputs,
     normalize_pipeline_inputs,
+    raw_path_input_role,
     validate_pipeline_input_contract,
 )
 from artisan.orchestration.engine.pipeline_recovery import recover_pipeline_results
@@ -86,9 +88,12 @@ from artisan.schemas.orchestration.step_lifecycle import (
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.orchestration.step_state import StepState
+from artisan.storage.core.fixed_store_view import FixedStoreView
+from artisan.storage.core.retained_reader import StoredArtifact
 from artisan.storage.core.step_history import (
     decode_step_state,
     dynamic_output_roles,
+    find_step_attempt,
     latest_steps_by_position,
     read_step_history,
     select_current_steps,
@@ -296,7 +301,9 @@ class PipelineManager:
             request = freeze_submission(
                 definition,
                 inputs=normalize_pipeline_inputs(
-                    inputs, store_identity=self._committer.store_identity
+                    inputs,
+                    store_identity=self._committer.store_identity,
+                    raw_path_role=raw_path_input_role(definition),
                 ),
                 params=params,
                 called_operations=called_operations,
@@ -945,6 +952,208 @@ class PipelineManager:
             artifact_type=selected.output_types.get(role) or ArtifactTypes.ANY,
         )
 
+    @overload
+    def artifact_ids(self, step_or_ref: OutputReference) -> list[str]: ...
+
+    @overload
+    def artifact_ids(
+        self,
+        step_or_ref: StepResult | StepFuture | str | int,
+        role: str,
+        *,
+        step_number: int | None = None,
+    ) -> list[str]: ...
+
+    def artifact_ids(
+        self,
+        step_or_ref: OutputReference | StepResult | StepFuture | str | int,
+        role: str | None = None,
+        *,
+        step_number: int | None = None,
+    ) -> list[str]:
+        """Return committed accepted artifact IDs for one step output without hydrating payloads.
+
+        Accepts an ``OutputReference``, ``StepResult``, ``StepFuture``, step name
+        (``str``), or logical step number (``int``). Pending futures owned by this
+        manager are awaited before reading IDs. IDs are returned in deduplicated
+        unit/emission order. Usable both while the pipeline is open and after
+        ``finalize()`` or ``close()``.
+
+        Args:
+            step_or_ref: Target output reference, step result/future, step name,
+                or logical step number.
+            role: Required output role name unless ``step_or_ref`` is an
+                ``OutputReference``.
+            step_number: Optional step number to disambiguate repeated step names
+                when ``step_or_ref`` is a ``str``.
+
+        Returns:
+            Deduplicated committed artifact IDs in deterministic emission order.
+            Returns ``[]`` for ``SKIPPED`` steps or ``SUCCEEDED``/``PARTIAL`` steps
+            with zero accepted outputs for the declared role.
+
+        Raises:
+            TypeError: If ``step_or_ref`` is not a supported type (including ``bool``).
+            ValueError: If arguments are contradictory, the step belongs to another
+                store, the step is unknown, nonterminal, ``FAILED``, or ``CANCELLED``,
+                or the requested output role is unavailable.
+        """
+        step_run_id, target_role, role_validated = self._resolve_artifact_id_target(
+            step_or_ref, role, step_number=step_number
+        )
+        view = FixedStoreView(self._committer, self._committer.capture_snapshot())
+        attempt = find_step_attempt(view, step_run_id)
+        if attempt is None:
+            msg = f"Unknown step attempt {step_run_id!r}"
+            raise ValueError(msg)
+        if attempt.state.status not in TERMINAL_STEP_STATUSES:
+            msg = (
+                f"Step {attempt.state.step_number} ({attempt.state.step_name}) "
+                "is not ready; wait for its result"
+            )
+            raise ValueError(msg)
+        if attempt.state.status in {StepStatus.FAILED, StepStatus.CANCELLED}:
+            msg = (
+                f"Step {attempt.state.step_number} ({attempt.state.step_name}) ended with "
+                f"status {attempt.state.status.value!r} and produced no accepted outputs"
+            )
+            raise ValueError(msg)
+        if attempt.state.status == StepStatus.SKIPPED:
+            if not role_validated and not dynamic_output_roles(
+                attempt.state.compute_options_json
+            ):
+                wirable = _wirable_state(attempt.rows, attempt.state)
+                if target_role not in wirable.output_roles:
+                    msg = (
+                        f"Output role {target_role!r} not available for skipped step "
+                        f"{attempt.state.step_number} ({attempt.state.step_name})"
+                    )
+                    raise ValueError(msg)
+            return []
+        outputs = read_exact_step_outputs(
+            self._committer, step_run_id, view=view, recorded=True
+        )
+        group = next((g for g in outputs.outputs if g.role == target_role), None)
+        if group is None:
+            if target_role in outputs.state.output_roles:
+                return []
+            msg = (
+                f"Step {attempt.state.step_number} ({attempt.state.step_name}) "
+                f"has no output role {target_role!r}"
+            )
+            raise ValueError(msg)
+        ids: list[str] = []
+        for item in group.occurrences:
+            aid = (
+                item.identity[0]
+                if isinstance(item, StoredArtifact)
+                else item.artifact.artifact_id
+            )
+            if aid is not None:
+                ids.append(aid)
+        return list(dict.fromkeys(ids))
+
+    def _resolve_artifact_id_target(
+        self,
+        step_or_ref: OutputReference | StepResult | StepFuture | str | int,
+        role: str | None,
+        *,
+        step_number: int | None,
+    ) -> tuple[str, str, bool]:
+        if isinstance(step_or_ref, OutputReference):
+            if role is not None or step_number is not None:
+                msg = "role and step_number cannot be combined with an OutputReference"
+                raise ValueError(msg)
+            if step_or_ref.source.store != self._committer.store_identity:
+                msg = "Output reference belongs to a different store"
+                raise ValueError(msg)
+            with self._steps.lock:
+                future = self._steps.futures.get(step_or_ref.source.step_run_id)
+            if future is not None:
+                future.result()
+            return step_or_ref.source.step_run_id, step_or_ref.role, False
+        if isinstance(step_or_ref, StepFuture):
+            target_role = _require_nonempty_role(role)
+            if step_number is not None:
+                msg = "step_number cannot be combined with a StepFuture"
+                raise ValueError(msg)
+            return self._resolve_step_result_target(step_or_ref.result(), target_role)
+        if isinstance(step_or_ref, StepResult):
+            target_role = _require_nonempty_role(role)
+            if step_number is not None:
+                msg = "step_number cannot be combined with a StepResult"
+                raise ValueError(msg)
+            return self._resolve_step_result_target(step_or_ref, target_role)
+        if isinstance(step_or_ref, str):
+            target_role = _require_nonempty_role(role)
+            rows, states = self._snapshot()
+            selected = select_named_step(states, step_or_ref, step_number=step_number)
+            if selected is None:
+                msg = (
+                    f"No current step named {step_or_ref!r} "
+                    f"with step_number={step_number!r}"
+                )
+                raise ValueError(msg)
+            with self._steps.lock:
+                future = self._steps.futures.get(selected.step_run_id)
+            if future is not None:
+                return self._resolve_step_result_target(future.result(), target_role)
+            if selected.status not in TERMINAL_STEP_STATUSES:
+                msg = (
+                    f"Step {selected.step_number} ({selected.step_name}) "
+                    "is not ready; wait for its result"
+                )
+                raise ValueError(msg)
+            return self._resolve_step_result_target(
+                self._bound_result(rows, selected), target_role
+            )
+        if type(step_or_ref) is int:
+            if step_or_ref < 0:
+                msg = "step_number must be a nonnegative integer"
+                raise ValueError(msg)
+            target_role = _require_nonempty_role(role)
+            if step_number is not None:
+                msg = "step_number cannot be passed alongside an integer step selector"
+                raise ValueError(msg)
+            with self._steps.lock:
+                owned_id = self._step_run_ids.get(step_or_ref)
+                future = (
+                    self._steps.futures.get(owned_id) if owned_id is not None else None
+                )
+            result = (
+                future.result() if future is not None else self.get_step(step_or_ref)
+            )
+            return self._resolve_step_result_target(result, target_role)
+        msg = (
+            "Expected OutputReference, StepResult, StepFuture, str, or int; "
+            f"got {type(step_or_ref).__name__}"
+        )
+        raise TypeError(msg)
+
+    def _resolve_step_result_target(
+        self, result: StepResult, target_role: str
+    ) -> tuple[str, str, bool]:
+        if result._source is None:
+            msg = (
+                "StepResult is not bound to a source store; "
+                "load it with pipeline.get_step()"
+            )
+            raise ValueError(msg)
+        if result._source.store != self._committer.store_identity:
+            msg = "StepResult belongs to a different store"
+            raise ValueError(msg)
+        if result.step_run_id != result._source.step_run_id:
+            msg = "StepResult does not match its bound source attempt"
+            raise ValueError(msg)
+        if result.status in {StepStatus.FAILED, StepStatus.CANCELLED}:
+            msg = (
+                f"Step {result.step_number} ({result.step_name}) ended with "
+                f"status {result.status.value!r} and produced no accepted outputs"
+            )
+            raise ValueError(msg)
+        ref = result.output(target_role)
+        return ref.source.step_run_id, ref.role, True
+
     def cancel_unit(self, attempt: AssignmentAttempt) -> CancellationAcknowledgement:
         """Cancel one dispatched unit by its exact admitted identity."""
         if self._committer.closed:
@@ -1025,7 +1234,7 @@ class PipelineManager:
         with self._steps.lock:
             self._closed = True
             futures = tuple(self._steps.futures.values())
-        while not all(future.done for future in futures):
+        while not all(future.done() for future in futures):
             if self._signals is not None:
                 self._signals.check_pending(waiting=True)
             time.sleep(0.02)
@@ -1149,6 +1358,13 @@ class PipelineManager:
             raise BaseExceptionGroup(
                 msg, errors if exc_value is None else [exc_value, *errors]
             )
+
+
+def _require_nonempty_role(role: str | None) -> str:
+    if not isinstance(role, str) or not role.strip():
+        msg = "role must be a nonempty string"
+        raise ValueError(msg)
+    return role
 
 
 def _writer_name(pipeline_run_id: str) -> str:

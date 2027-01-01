@@ -502,3 +502,167 @@ def test_repeated_attempt_references_each_check_their_declared_type(
             storage=StorageConfig(),
             check_cancelled=_check,
         )
+
+
+def test_ingest_dict_raw_paths_and_pathlike_normalize_equivalently(
+    tmp_path: Path,
+) -> None:
+    from typing import ClassVar
+
+    from artisan.operations.base import OperationDefinition
+    from artisan.operations.curator import IngestCSV, IngestFiles, Merge
+    from artisan.orchestration.engine.pipeline_inputs import (
+        complete_pipeline_inputs,
+        raw_path_input_role,
+        validate_pipeline_input_contract,
+    )
+    from artisan.schemas import ArtifactTypes, InputSpec
+
+    class _CustomFileRefCurator(OperationDefinition):
+        name: ClassVar[str] = "_test_custom_file_ref_curator"
+        inputs: ClassVar[dict[str, InputSpec]] = {
+            "source": InputSpec(artifact_type=ArtifactTypes.FILE_REF, required=True)
+        }
+        outputs: ClassVar[dict] = {}
+
+        def execute_curator(self, inputs, step_number, artifact_store):
+            raise NotImplementedError
+
+    class _SubIngest(IngestFiles):
+        name: ClassVar[str] = "_test_sub_ingest"
+        outputs: ClassVar[dict] = {}
+
+        def execute_curator(self, inputs, step_number, artifact_store):
+            raise NotImplementedError
+
+    class _BytesPath:
+        def __fspath__(self) -> bytes:
+            return b"/tmp/bad.csv"
+
+    try:
+        assert raw_path_input_role(IngestCSV) == "file"
+        assert raw_path_input_role(_SubIngest) == "file"
+        assert raw_path_input_role(_CustomFileRefCurator) == "source"
+        assert raw_path_input_role(Merge) is None
+
+        p1 = tmp_path / "a.csv"
+        p2 = tmp_path / "b.csv"
+        seq_frozen = normalize_pipeline_inputs(
+            [str(p1), p2], store_identity=SYNTHETIC_STORE, raw_path_role="file"
+        )
+        dict_frozen = normalize_pipeline_inputs(
+            {"file": [str(p1), p2]},
+            store_identity=SYNTHETIC_STORE,
+            raw_path_role="file",
+        )
+        assert dict_frozen == seq_frozen
+        assert dict_frozen.raw_paths == (str(p1), str(p2))
+        assert dict_frozen.raw_path_role == "file"
+        assert dict_frozen.diagnostic_data() == {"raw_paths": [str(p1), str(p2)]}
+
+        # Custom role preserved through complete_pipeline_inputs and top-level sequences
+        custom_dict = normalize_pipeline_inputs(
+            {"source": [p1]},
+            store_identity=SYNTHETIC_STORE,
+            raw_path_role="source",
+        )
+        custom_seq = normalize_pipeline_inputs(
+            [p1],
+            store_identity=SYNTHETIC_STORE,
+            raw_path_role="source",
+        )
+        assert custom_dict == custom_seq
+        assert custom_dict.raw_path_role == "source"
+        completed = complete_pipeline_inputs(
+            custom_dict,
+            {"source": InputSpec(artifact_type=ArtifactTypes.FILE_REF, required=True)},
+        )
+        assert completed.raw_path_role == "source"
+        assert completed.raw_paths == (str(p1),)
+
+        # Empty list under dict role produces empty raw_paths (skip intent)
+        empty_dict = normalize_pipeline_inputs(
+            {"file": []}, store_identity=SYNTHETIC_STORE, raw_path_role="file"
+        )
+        assert empty_dict.raw_paths == ()
+        assert empty_dict.raw_path_role == "file"
+
+        # Registered hex IDs and OutputReference remain role inputs (not raw paths)
+        hex_id = "a" * 32
+        hex_frozen = normalize_pipeline_inputs(
+            {"file": [hex_id]}, store_identity=SYNTHETIC_STORE, raw_path_role="file"
+        )
+        assert hex_frozen.raw_paths is None
+        assert hex_frozen.roles[0].members == (hex_id,)
+
+        ref = output_reference("b" * 32, role="files", artifact_type="file_ref")
+        ref_frozen = normalize_pipeline_inputs(
+            {"file": ref}, store_identity=SYNTHETIC_STORE, raw_path_role="file"
+        )
+        assert ref_frozen.raw_paths is None
+        assert ref_frozen.roles[0].members == (ref,)
+
+        # Reject bare string/Path, PathLike[bytes], mixed raw+ref/id, wrong role
+        with pytest.raises(TypeError, match="Wrap single file paths in a list"):
+            normalize_pipeline_inputs(
+                {"file": str(p1)}, store_identity=SYNTHETIC_STORE, raw_path_role="file"
+            )
+        with pytest.raises(TypeError, match="Wrap single file paths in a list"):
+            normalize_pipeline_inputs(
+                {"file": p1}, store_identity=SYNTHETIC_STORE, raw_path_role="file"
+            )
+        with pytest.raises(TypeError):
+            normalize_pipeline_inputs(
+                p1,
+                store_identity=SYNTHETIC_STORE,
+                raw_path_role="file",  # type: ignore[arg-type]
+            )
+        with pytest.raises(TypeError):
+            normalize_pipeline_inputs(
+                {"file": [_BytesPath()]},  # type: ignore[list-item]
+                store_identity=SYNTHETIC_STORE,
+                raw_path_role="file",
+            )
+        with pytest.raises(TypeError):
+            normalize_pipeline_inputs(
+                [_BytesPath()],  # type: ignore[list-item]
+                store_identity=SYNTHETIC_STORE,
+                raw_path_role="file",
+            )
+        with pytest.raises(TypeError, match="cannot mix raw file paths"):
+            normalize_pipeline_inputs(
+                {"file": [str(p1), ref]},
+                store_identity=SYNTHETIC_STORE,
+                raw_path_role="file",
+            )
+        with pytest.raises(TypeError, match="cannot mix raw file paths"):
+            normalize_pipeline_inputs(
+                {"file": [str(p1), hex_id]},
+                store_identity=SYNTHETIC_STORE,
+                raw_path_role="file",
+            )
+        with pytest.raises(TypeError):
+            normalize_pipeline_inputs(
+                {"wrong": [str(p1)]},
+                store_identity=SYNTHETIC_STORE,
+                raw_path_role="file",
+            )
+
+        # Dynamic-input curators (Merge) never raise KeyError on raw-path contracts
+        # and reject dict raw-path inputs; non-FILE_REF declared roles reject raw paths
+        validate_pipeline_input_contract(seq_frozen, {}, runtime_defined_inputs=True)
+        with pytest.raises(TypeError):
+            normalize_pipeline_inputs(
+                {"file": [str(p1)]},
+                store_identity=SYNTHETIC_STORE,
+                raw_path_role=raw_path_input_role(Merge),
+            )
+        with pytest.raises(ValueError, match="Raw file paths are not accepted"):
+            validate_pipeline_input_contract(
+                seq_frozen,
+                {"file": InputSpec(artifact_type=ArtifactTypes.CSV)},
+                runtime_defined_inputs=False,
+            )
+    finally:
+        OperationDefinition._registry.pop("_test_custom_file_ref_curator", None)
+        OperationDefinition._registry.pop("_test_sub_ingest", None)
