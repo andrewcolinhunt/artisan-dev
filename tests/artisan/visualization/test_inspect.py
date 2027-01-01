@@ -536,7 +536,10 @@ def test_inspect_pipeline_forwards_exact_storage_binding(empty_root: Path) -> No
             empty_root, files_root=committer.files_root, fs=fs, storage_options=options
         )
     opener.assert_called_once_with(
-        empty_root, files_root=committer.files_root, fs=fs, storage_options=options
+        str(empty_root),
+        files_root=committer.files_root,
+        fs=fs,
+        storage_options=options,
     )
 
 
@@ -696,6 +699,7 @@ def test_build_details_array_and_inspect_arrays(root: Path) -> None:
         "shape",
         "value_shape",
         "axis_types",
+        "axis_names",
         "units",
         "symmetry",
         "missing_semantics",
@@ -703,6 +707,7 @@ def test_build_details_array_and_inspect_arrays(root: Path) -> None:
         "artifact_id",
     ]
     assert empty.schema["shape"] == pl.List(pl.Int64)
+    assert empty.schema["axis_names"] == pl.List(pl.String)
     assert empty.schema["categories"] == pl.List(pl.String)
 
     with pytest.raises(ValueError, match="not an ArrayArtifact"):
@@ -713,7 +718,7 @@ def test_build_details_array_and_inspect_arrays(root: Path) -> None:
     arr = ArrayArtifact.draft_dense(
         "dssp",
         ["helix", "loop"],
-        [ArrayAxis(entity_type="residue", length=2)],
+        [ArrayAxis(entity_type="residue", length=2, name="seq")],
         dtype="category",
         categories=["helix", "sheet", "loop"],
         units="state",
@@ -725,7 +730,7 @@ def test_build_details_array_and_inspect_arrays(root: Path) -> None:
         [(0, 1)],
         [0.9],
         [
-            ArrayAxis(entity_type="residue", length=2),
+            ArrayAxis(entity_type="residue", length=2, name="query"),
             ArrayAxis(entity_type="residue", length=2),
         ],
         dtype="float32",
@@ -733,13 +738,15 @@ def test_build_details_array_and_inspect_arrays(root: Path) -> None:
         original_name="contacts.arrow",
         step_number=1,
     ).finalize()
-    commit_inspection_attempt(root, number=0, outputs={"arr": [arr]})
-    commit_inspection_attempt(root, number=1, outputs={"arr": [arr2]})
+    commit_inspection_attempt(root, number=0, name="pred_dssp", outputs={"arr": [arr]})
+    commit_inspection_attempt(
+        root, number=1, name="pred_contacts", outputs={"arr": [arr2]}
+    )
 
     step_rows = inspect_step(root, 0, pipeline_run_id="source-run")
     assert step_rows["details"].to_list() == ["dssp category [2] dense"]
 
-    # Verify payload is excluded from registered_rows column projection
+    # Verify axes is projected while binary payload is excluded
     with patch(
         "artisan.visualization.inspect.registered_rows",
         wraps=__import__(
@@ -751,10 +758,12 @@ def test_build_details_array_and_inspect_arrays(root: Path) -> None:
     for call in spy.call_args_list:
         cols = call.kwargs.get("columns")
         assert cols is not None
+        assert "axes" in cols
         assert "payload" not in cols
 
     assert df.height == 2
     assert df["array_name"].to_list() == ["dssp", "contacts"]
+    assert df["axis_names"].to_list() == [["seq"], ["query", None]]
     assert df["categories"].to_list() == [["helix", "sheet", "loop"], None]
     assert inspect_arrays(root, array_name="contacts")["artifact_id"].to_list() == [
         arr2.artifact_id
@@ -911,3 +920,275 @@ def test_inspect_metrics_rejects_reserved_column_collision(
         ValueError, match=r"read_metric_observations\(\.\.\., layout='tidy'\)"
     ):
         inspect_metrics(root, pipeline_run_id="source-run")
+
+
+def test_inspect_metrics_reads_publication_export_bundles(
+    root: Path, tmp_path: Path
+) -> None:
+    from artisan.errors import OutcomeSelectionError
+    from artisan.storage import ArtifactStore, export_publication
+
+    m1 = _metric({"score": 0.912345}, step=0, name="alpha_metrics.json")
+    m2 = _metric({"score": 0.456789}, step=1, name="beta_metrics.json")
+    old_attempt, _ = commit_inspection_attempt(
+        root,
+        run_id="run-1",
+        number=0,
+        name="first_eval",
+        outputs={"primary": [_metric({"score": 0.1}, step=0, name="old.json")]},
+    )
+    curr_attempt, _ = commit_inspection_attempt(
+        root,
+        run_id="run-1",
+        number=0,
+        name="first_eval",
+        outputs={"primary": [m1]},
+    )
+    commit_inspection_attempt(
+        root,
+        run_id="run-1",
+        number=1,
+        name="second_eval",
+        outputs={"aux": [m2]},
+    )
+
+    store = ArtifactStore(root)
+    publication = export_publication(store, tmp_path / "pub-metrics", redact=())
+
+    expected_scoped = inspect_metrics(root, pipeline_run_id="run-1")
+    for source in (
+        store,
+        publication,
+        publication.directory,
+        str(publication.directory),
+        f"file://{publication.directory}",
+        publication.open_store(),
+    ):
+        assert inspect_metrics(source, pipeline_run_id="run-1").equals(expected_scoped)
+
+    assert inspect_metrics(
+        publication, pipeline_run_id="run-1", step_name="second_eval"
+    )["artifact_id"].to_list() == [m2.artifact_id]
+    assert inspect_metrics(publication, pipeline_run_id="run-1", role="primary")[
+        "artifact_id"
+    ].to_list() == [m1.artifact_id]
+    assert inspect_metrics(publication, step_run_id=curr_attempt)[
+        "artifact_id"
+    ].to_list() == [m1.artifact_id]
+    assert inspect_metrics(publication, pipeline_run_id="run-1", round_digits=2)[
+        "score"
+    ].to_list() == [0.91, 0.46]
+    unscoped_pub = inspect_metrics(publication)
+    assert unscoped_pub.equals(inspect_metrics(root))
+    assert unscoped_pub["role"].null_count() == unscoped_pub.height
+    assert inspect_metrics(publication, pipeline_run_id="missing").is_empty()
+
+    with pytest.raises(OutcomeSelectionError, match="Historical step attempt"):
+        inspect_metrics(publication, step_run_id=old_attempt)
+    with pytest.raises(ValueError, match="pipeline_run_id or step_run_id"):
+        inspect_metrics(publication, step_name="first_eval")
+    with pytest.raises(ValueError, match="cannot be combined"):
+        inspect_metrics(store, files_root=tmp_path / "files")
+
+
+def test_inspect_arrays_and_csv_step_name_and_role_filters(root: Path) -> None:
+    c1 = _data(10, step=0, name="a.csv")
+    c2 = _data(20, step=1, name="b.csv")
+    arr1 = ArrayArtifact.draft_dense(
+        "scores",
+        [1.0, 2.0],
+        [ArrayAxis(entity_type="residue", length=2, name="chain_a")],
+        dtype="float32",
+        original_name="a.arrow",
+        step_number=0,
+    ).finalize()
+    arr2 = ArrayArtifact.draft_dense(
+        "weights",
+        [3.0, 4.0],
+        [ArrayAxis(entity_type="residue", length=2, name="chain_b")],
+        dtype="float32",
+        original_name="b.arrow",
+        step_number=1,
+    ).finalize()
+
+    attempt0, _ = commit_inspection_attempt(
+        root,
+        run_id="run-1",
+        number=0,
+        name="stage_a",
+        outputs={"primary": [c1, arr1], "secondary": [arr2]},
+    )
+    commit_inspection_attempt(
+        root,
+        run_id="run-1",
+        number=1,
+        name="stage_b",
+        outputs={"primary": [c2, arr2]},
+    )
+
+    with pytest.raises(ValueError, match="pipeline_run_id or step_run_id"):
+        inspect_csv(root, step_name="stage_a")
+    with pytest.raises(ValueError, match="pipeline_run_id or step_run_id"):
+        inspect_arrays(root, step_name="stage_a")
+    with pytest.raises(ValueError, match="pipeline_run_id or step_run_id"):
+        inspect_arrays(root, role="primary")
+
+    assert inspect_csv(root, pipeline_run_id="run-1", step_name="stage_a")[
+        "value"
+    ].to_list() == [10]
+    assert inspect_csv(root, pipeline_run_id="run-1", step_name="stage_b")[
+        "value"
+    ].to_list() == [20]
+    assert inspect_csv(root, step_run_id=attempt0, step_name="stage_a")[
+        "value"
+    ].to_list() == [10]
+    with pytest.raises(ValueError, match="step name"):
+        inspect_csv(root, step_run_id=attempt0, step_name="wrong")
+
+    assert inspect_arrays(
+        root, pipeline_run_id="run-1", step_name="stage_a", role="primary"
+    )["artifact_id"].to_list() == [arr1.artifact_id]
+    assert inspect_arrays(
+        root, pipeline_run_id="run-1", step_name="stage_a", role="secondary"
+    )["artifact_id"].to_list() == [arr2.artifact_id]
+    assert inspect_arrays(
+        root, pipeline_run_id="run-1", step_name="stage_b", role="primary"
+    )["artifact_id"].to_list() == [arr2.artifact_id]
+    assert inspect_arrays(
+        root, step_run_id=attempt0, step_name="stage_a", role="primary"
+    )["axis_names"].to_list() == [["chain_a"]]
+    with pytest.raises(ValueError, match="step name"):
+        inspect_arrays(root, step_run_id=attempt0, step_name="wrong")
+
+
+def test_inspect_failures_includes_pipeline_run_id_and_step_name(root: Path) -> None:
+    exec_one = commit_observed_execution(
+        root, run_id="run-alpha", number=1, name="alpha_step", error="alpha boom"
+    )
+    commit_inspection_attempt(
+        root,
+        run_id="run-beta",
+        number=2,
+        name="beta_step",
+        status="failed",
+        failed_delivery=False,
+        error="beta crash",
+    )
+    tracker = RetainedStepTracker(inspection_store(root), "run-gamma")
+    record = StepStartRecord(
+        step_run_id="f" * 32,
+        step_number=3,
+        step_name="gamma_step",
+        operation_class="synthetic.Gamma",
+        params_json="{}",
+        input_refs_json="{}",
+        compute_backend="local",
+        compute_options_json="{}",
+        output_roles_json="[]",
+        output_types_json="{}",
+    )
+    tracker.create_attempt(record)
+    tracker.transition(record.step_run_id, StepStatus.PENDING, StepStatus.RUNNING)
+    tracker.transition(
+        record.step_run_id,
+        StepStatus.RUNNING,
+        StepStatus.FAILED,
+        result=StepResult(
+            step_run_id=record.step_run_id,
+            step_number=3,
+            step_name="gamma_step",
+            status=StepStatus.FAILED,
+            error="gamma input error",
+        ),
+    )
+
+    unscoped = inspect_failures(root)
+    assert "pipeline_run_id" in unscoped.columns
+    assert "step_name" in unscoped.columns
+    assert set(
+        unscoped.select("pipeline_run_id", "step", "step_name", "scope").rows()
+    ) == {
+        ("run-alpha", 1, "alpha_step", "execution"),
+        ("run-beta", 2, "beta_step", "unit"),
+        ("run-gamma", 3, "gamma_step", "step"),
+    }
+
+    # Scoped run query returns only that run's failure with run/step identity intact.
+    scoped = inspect_failures(root, pipeline_run_id="run-alpha")
+    assert scoped.select(
+        "pipeline_run_id", "step", "step_name", "execution_run_id"
+    ).rows() == [("run-alpha", 1, "alpha_step", exec_one)]
+
+    # Cross-run reuse of a partial failure attributes unscoped rows to origin and
+    # run-scoped rows to the current run's logical step and step_name.
+    reused_root = root.parent / "reused_delta"
+    committer = inspection_store(reused_root)
+    case = retained_case(root.parent / "reused_case", kind="alias")
+    src_res, src_adm, src_rec = prepare_scientific(
+        committer,
+        case,
+        pipeline_run_id="run-origin",
+        step_run_id="1" * 32,
+        step_number=2,
+        step_name="origin_step",
+        count=2,
+    )
+    commit_receipt(committer, src_rec[0])
+    failed_del = DeliveryIdentity.new(src_adm.assignments[1].attempt)
+    publish_prepared_step(
+        src_res,
+        src_adm,
+        failures={1: StepUnitFailure(error="origin boom", failed_delivery=failed_del)},
+    )
+    cur_res, cur_adm, _ = prepare_scientific(
+        committer,
+        case,
+        pipeline_run_id="run-reused",
+        step_run_id="2" * 32,
+        step_number=2,
+        step_name="reused_step",
+        count=2,
+    )
+    hit = lookup_prepared_step_hit(cur_res, cur_adm, CachePolicy.STEP_COMPLETED)
+    assert hit is not None
+    reuse_prepared_step(cur_res, cur_adm, hit)
+
+    assert inspect_failures(reused_root).select(
+        "pipeline_run_id", "step", "step_name", "execution_run_id"
+    ).rows() == [("run-origin", 2, "origin_step", failed_del.delivery_id)]
+    assert inspect_failures(reused_root, pipeline_run_id="run-reused").select(
+        "pipeline_run_id", "step", "step_name", "execution_run_id"
+    ).rows() == [("run-reused", 2, "reused_step", failed_del.delivery_id)]
+
+
+def test_inspect_readers_accept_pathlike_delta_and_files_root(
+    root: Path,
+) -> None:
+    from artisan.visualization import inspect_membership
+
+    files_root = root.parent / "files"
+    csv_art = _data(7, step=0, name="item.csv")
+    metric_art = _metric({"score": 0.5}, step=0, name="item_metrics.json")
+    arr_art = ArrayArtifact.draft_dense(
+        "vals",
+        [1.0],
+        [ArrayAxis(entity_type="residue", length=1, name="x")],
+        dtype="float32",
+        original_name="arr.arrow",
+        step_number=0,
+    ).finalize()
+    commit_inspection_attempt(
+        root,
+        run_id="path-run",
+        number=0,
+        name="step0",
+        outputs={"csv": [csv_art], "metric": [metric_art], "arr": [arr_art]},
+    )
+
+    assert inspect_pipeline(root, files_root=files_root).height == 1
+    assert inspect_failures(root, files_root=files_root).is_empty()
+    assert inspect_step(root, 0, files_root=files_root).height == 3
+    assert inspect_metrics(root, files_root=files_root).height == 1
+    assert inspect_csv(root, files_root=files_root)["value"].to_list() == [7]
+    assert inspect_arrays(root, files_root=files_root).height == 1
+    assert inspect_membership(root, files_root=files_root).height == 3

@@ -232,3 +232,101 @@ def test_explain_reuse_notes_and_selection_errors(tmp_path: Path) -> None:
         explain_reuse(root, "")
     with pytest.raises(OutcomeSelectionError, match="No step of this run"):
         explain_reuse(root, "run-1", step_name="missing")
+
+
+def test_explain_reuse_distinguishes_whole_step_cache_hit_from_stopped_step(
+    tmp_path: Path,
+) -> None:
+    from fixtures.candidate_outputs import (
+        lookup_prepared_step_hit,
+        prepare_scientific,
+        publish_prepared_step,
+        reuse_prepared_step,
+    )
+    from fixtures.retained_results import retained_case
+
+    from artisan.orchestration.engine.retained_step_results import StepUnitFailure
+    from artisan.schemas.enums import CachePolicy
+    from artisan.schemas.orchestration.step_lifecycle import StepStatus
+
+    root = tmp_path / "delta"
+    committer = inspection_store(root)
+    case = retained_case(tmp_path, kind="alias")
+
+    # 1. Origin step (succeeded) in run-origin.
+    source, admission, receipts = prepare_scientific(
+        committer, case, pipeline_run_id="run-origin", step_run_id="a" * 32, count=1
+    )
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(source, admission)
+
+    # 2. Whole-step cache hit in run-cached (no per-unit cache_reuse breakdown).
+    current, selected, _ = prepare_scientific(
+        committer, case, pipeline_run_id="run-cached", step_run_id="b" * 32, count=1
+    )
+    hit = lookup_prepared_step_hit(current, selected, CachePolicy.STEP_COMPLETED)
+    assert hit is not None
+    reuse_prepared_step(current, selected, hit)
+
+    cached_explanation = explain_reuse(root, "run-cached", step_name="produce")
+    assert cached_explanation.cache_reuse is None
+    assert cached_explanation.note == "Step reused as a whole from cache."
+    assert cached_explanation.compared_pipeline_run_id == "run-origin"
+    assert cached_explanation.compared_step_run_id == "a" * 32
+
+    # 3. Whole-step cache hit of a PARTIAL step also reports origin clearly.
+    p_src, p_adm, p_rec = prepare_scientific(
+        committer,
+        case,
+        pipeline_run_id="run-partial-src",
+        step_run_id="c" * 32,
+        step_number=8,
+        count=2,
+    )
+    commit_receipt(committer, p_rec[0])
+    publish_prepared_step(
+        p_src, p_adm, failures={1: StepUnitFailure(error="unit 1 failed")}
+    )
+    p_cur, p_sel, _ = prepare_scientific(
+        committer,
+        case,
+        pipeline_run_id="run-partial-hit",
+        step_run_id="d" * 32,
+        step_number=8,
+        count=2,
+    )
+    p_hit = lookup_prepared_step_hit(p_cur, p_sel, CachePolicy.STEP_COMPLETED)
+    assert p_hit is not None
+    reuse_prepared_step(p_cur, p_sel, p_hit)
+
+    partial_explanation = explain_reuse(root, "run-partial-hit", step_number=8)
+    assert partial_explanation.note == "Step reused as a whole from cache."
+    assert partial_explanation.compared_pipeline_run_id == "run-partial-src"
+    assert partial_explanation.compared_step_run_id == "c" * 32
+
+    # 4. A failed/stopped step without cache_reuse is NOT called a cache hit.
+    tracker = RetainedStepTracker(committer, "run-stopped")
+    tracker.create_attempt(
+        StepStartRecord(
+            step_run_id="e" * 32,
+            step_number=0,
+            step_name="stopped_step",
+            operation_class="synthetic.ops.SyntheticOp",
+            params_json="{}",
+            input_refs_json="{}",
+            compute_backend="local",
+            compute_options_json="{}",
+            output_roles_json="[]",
+            output_types_json="{}",
+        )
+    )
+    tracker.transition("e" * 32, StepStatus.PENDING, StepStatus.RUNNING)
+    tracker.transition("e" * 32, StepStatus.RUNNING, StepStatus.FAILED)
+
+    stopped = explain_reuse(root, "run-stopped", step_name="stopped_step")
+    assert stopped.cache_reuse is None
+    assert stopped.compared_pipeline_run_id is None
+    assert stopped.compared_step_run_id is None
+    assert stopped.note is not None
+    assert "reused as a whole" not in stopped.note
+    assert "No reuse counts" in stopped.note

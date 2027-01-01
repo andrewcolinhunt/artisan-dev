@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import polars as pl
@@ -15,6 +16,7 @@ from artisan.schemas.composites.plan import ExecutionRecipe
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.cache_reuse import CACHE_REUSE_KEY, CacheReuse
 from artisan.schemas.execution.storage_config import StorageConfig
+from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 
 if TYPE_CHECKING:
     from artisan.schemas.orchestration.step_state import StepState
@@ -56,7 +58,7 @@ def explain_reuse(
     step_name: str | None = None,
     step_number: int | None = None,
     step_run_id: str | None = None,
-    files_root: str | None = None,
+    files_root: str | os.PathLike[str] | None = None,
     storage: StorageConfig | None = None,
 ) -> ReuseExplanation:
     """Explain why a step's units did not reuse an earlier attempt."""
@@ -72,7 +74,9 @@ def explain_reuse(
         raise OutcomeSelectionError(msg, field="pipeline_run_id")
 
     committer = open_configured_store(
-        os.fspath(delta_root), files_root=files_root, storage=storage
+        os.fspath(delta_root),
+        files_root=None if files_root is None else os.fspath(files_root),
+        storage=storage,
     )
     view = FixedStoreView(committer, committer.capture_snapshot())
     rows, attempts = read_step_history(view)
@@ -113,9 +117,20 @@ def _comparison(
 ) -> dict[str, Any]:
     recorded = state.metadata.get(CACHE_REUSE_KEY)
     if recorded is None:
+        if state.status in {StepStatus.SUCCEEDED, StepStatus.PARTIAL} and (
+            state.disposition == StepDisposition.CACHE_HIT
+            or (state.reused_count is not None and state.reused_count > 0)
+        ):
+            origin = _reused_origin_attempt(view, state, started)
+            result: dict[str, Any] = {"note": "Step reused as a whole from cache."}
+            if origin is not None:
+                result["compared_pipeline_run_id"], result["compared_step_run_id"] = (
+                    origin
+                )
+            return result
         return {
-            "note": "No reuse counts are stored: the step was reused as a whole, "
-            "or stopped before it looked for earlier results."
+            "note": "No reuse counts are stored: the step stopped before it "
+            "looked for earlier results, or did not record per-unit reuse counts."
         }
     counts = CacheReuse.model_validate(recorded)
     if counts.searched_store:
@@ -160,6 +175,45 @@ def _comparison(
         "inputs_changed": inputs,
         "note": note,
     }
+
+
+def _reused_origin_attempt(
+    view: FixedStoreView,
+    state: StepState,
+    started: dict[str, Any],
+) -> tuple[str, str] | None:
+    """Resolve the origin (pipeline_run_id, step_run_id) for reused units."""
+    reused_ids = (
+        view.scan_raw(TablePath.UNITS)
+        .filter(
+            (pl.col("step_run_id") == state.step_run_id)
+            & pl.col("reused_from_unit_id").is_not_null()
+        )
+        .select("reused_from_unit_id")
+        .unique()
+        .collect()["reused_from_unit_id"]
+        .to_list()
+    )
+    if not reused_ids:
+        return None
+    origins = (
+        view.scan_raw(TablePath.UNITS)
+        .filter(pl.col("unit_id").is_in(reused_ids))
+        .select("pipeline_run_id", "step_run_id")
+        .unique()
+        .collect()
+        .rows()
+    )
+    if not origins:
+        return None
+    if len(origins) == 1:
+        return str(origins[0][0]), str(origins[0][1])
+    epoch = datetime.min.replace(tzinfo=UTC)
+    latest = max(
+        origins,
+        key=lambda pair: (started.get(pair[1], epoch), pair[1]),
+    )
+    return str(latest[0]), str(latest[1])
 
 
 def _attempt(view: FixedStoreView, state: StepState) -> _Attempt:

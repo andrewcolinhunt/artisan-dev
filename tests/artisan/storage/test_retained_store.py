@@ -32,6 +32,7 @@ from artisan.storage.io.retained_store import (
     create_retained_store,
     open_configured_store,
     open_retained_store,
+    resolve_store_files_root,
 )
 from artisan.utils.path import uri_join
 
@@ -442,3 +443,14 @@ def test_open_leaves_incomplete_and_orphan_staged_evidence_unchanged(
         case.projection,
     )
     assert fs.exists(orphan.done_uri)
+
+
+def test_resolve_store_files_root_accepts_pathlike(tmp_path: Path) -> None:
+    delta_root = tmp_path / "delta"
+    custom_files = tmp_path / "custom-files"
+    assert resolve_store_files_root(delta_root, None, protocols="file") == str(
+        tmp_path / "files"
+    )
+    assert resolve_store_files_root(delta_root, custom_files, protocols="file") == str(
+        custom_files
+    )

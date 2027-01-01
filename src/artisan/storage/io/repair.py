@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from contextlib import closing
 
 from fsspec import AbstractFileSystem
@@ -109,15 +110,18 @@ def inspect_retained_store(
 
 def repair_store(
     *,
-    delta_root: str,
-    staging_root: str,
+    delta_root: str | os.PathLike[str],
+    staging_root: str | os.PathLike[str],
     fs: AbstractFileSystem,
     storage_options: dict[str, str] | None = None,
     apply: bool = False,
     preserve_staging: bool = False,
-    files_root: str | None = None,
+    files_root: str | os.PathLike[str] | None = None,
 ) -> RepairReport:
     """Report store state or adopt complete staged done.json units for interrupted runs."""
+    delta_root = os.fspath(delta_root)
+    staging_root = os.fspath(staging_root)
+    files_root = None if files_root is None else os.fspath(files_root)
     validate_persistable_uri(staging_root)
     protocols = fs.protocol
     protocols = (protocols,) if isinstance(protocols, str) else protocols
@@ -163,19 +167,34 @@ def repair_store(
 
 def gc_store(
     *,
-    delta_root: str,
+    delta_root: str | os.PathLike[str],
     fs: AbstractFileSystem,
     storage_options: dict[str, str] | None = None,
-    files_root: str | None = None,
+    files_root: str | os.PathLike[str] | None = None,
     vacuum: bool = False,
+    dry_run: bool = False,
 ) -> GCReport:
-    """Garbage-collect orphaned provenance rows, artifact rows, and carrier files."""
+    """Garbage-collect orphaned provenance rows, artifact rows, and carrier files.
+
+    Args:
+        delta_root: Root URI/path of the store's Delta tables.
+        fs: Filesystem implementation for the store.
+        storage_options: Optional Delta-rs storage options.
+        files_root: Optional managed carrier root.
+        vacuum: When True and ``dry_run`` is False, vacuum Delta tables after
+            rewriting them.
+        dry_run: When True, preview exact ``GCReport`` counts without acquiring
+            a writer lock, modifying Delta tables, or deleting files.
+
+    Returns:
+        ``GCReport`` detailing removed (or eligible) rows and files.
+    """
     committer = open_configured_store(
-        delta_root,
-        files_root=files_root,
+        os.fspath(delta_root),
+        files_root=None if files_root is None else os.fspath(files_root),
         fs=fs,
         storage_options=storage_options,
-        writer="store garbage collection",
+        writer=None if dry_run else "store garbage collection",
     )
     with closing(committer):
-        return committer.gc(vacuum=vacuum)
+        return committer.gc(vacuum=vacuum, dry_run=dry_run)

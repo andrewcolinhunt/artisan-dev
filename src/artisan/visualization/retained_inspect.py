@@ -429,7 +429,9 @@ def _failures_without_execution(
         failures.append(("step", None, step_error))
     return [
         FailureRow(
+            pipeline_run_id=state.pipeline_run_id,
             step=state.step_number,
+            step_name=state.step_name,
             operation=operation,
             scope=scope,
             execution_run_id=None,
@@ -470,7 +472,7 @@ def _execution_failures(
 ) -> list[FailureRow]:
     """Project failed execution sources into FailureRows."""
     rows: list[FailureRow] = []
-    origins: dict[str | None, int] = {}
+    origins: dict[str | None, tuple[str, int, str]] = {}
     for member in members:
         source = member.source
         if source.is_failed:
@@ -492,7 +494,9 @@ def _execution_failures(
                     log = relative
             rows.append(
                 FailureRow(
+                    pipeline_run_id=member.state.pipeline_run_id,
                     step=member.state.step_number,
+                    step_name=member.state.step_name,
                     operation=source.recipe.definition.name,
                     scope="execution",
                     execution_run_id=source.unit_id,
@@ -507,12 +511,20 @@ def _execution_failures(
                     log=log,
                 )
             )
-            origins[rows[-1].execution_run_id] = source.step_number
+            origins[rows[-1].execution_run_id] = (
+                source.pipeline_run_id,
+                source.step_number,
+                source.step_state.step_name,
+            )
     if original_origins:
         rows = list(
             {
                 row.execution_run_id: row.model_copy(
-                    update={"step": origins[row.execution_run_id]}
+                    update={
+                        "pipeline_run_id": origins[row.execution_run_id][0],
+                        "step": origins[row.execution_run_id][1],
+                        "step_name": origins[row.execution_run_id][2],
+                    }
                 )
                 for row in rows
             }.values()

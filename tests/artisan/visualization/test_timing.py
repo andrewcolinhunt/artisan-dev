@@ -169,6 +169,18 @@ class TestExecutionTimings:
         with pytest.raises(ValueError, match="Step 99 not found"):
             timings.execution_timings(step_number=99)
 
+    def test_omitting_step_number_returns_all_steps(self, sample_timing_data):
+        timings = PipelineTimings(sample_timing_data)
+        result = timings.execution_timings()
+        assert result.height == 3
+        assert result["step_number"].to_list() == [0, 0, 1]
+        assert result["execution_run_id"].to_list() == [
+            "exec-aaaa-1111-2222-333344445555",
+            "exec-bbbb-1111-2222-333344445555",
+            "exec-cccc-1111-2222-333344445555",
+        ]
+        assert result["preprocess"].to_list() == [0.01, 0.01, None]
+
 
 class TestExecutionStats:
     """Tests for execution_stats()."""
@@ -236,6 +248,61 @@ class TestExecutionStats:
         timings = PipelineTimings(sample_timing_data)
         with pytest.raises(ValueError, match="Step 99 not found"):
             timings.execution_stats(step_number=99)
+
+    def test_omitting_step_number_returns_all_steps(self, sample_timing_data):
+        timings = PipelineTimings(sample_timing_data)
+        result = timings.execution_stats()
+        assert result.columns == [
+            "step_number",
+            "phase",
+            "mean",
+            "std",
+            "min",
+            "max",
+            "observed_count",
+            "total_count",
+        ]
+        step0 = result.filter(result["step_number"] == 0).drop("step_number")
+        step1 = result.filter(result["step_number"] == 1).drop("step_number")
+        assert step0.equals(timings.execution_stats(0))
+        assert step1.equals(timings.execution_stats(1))
+
+    def test_omitting_step_number_skips_empty_steps_and_raises_if_none(self):
+        data = {
+            "pipeline_run_id": "test",
+            "steps": [
+                {
+                    "step_number": 0,
+                    "step_name": "cached_step",
+                    "duration_seconds": 0.0,
+                    "timings": {},
+                    "executions": [],
+                },
+                {
+                    "step_number": 1,
+                    "step_name": "ran_step",
+                    "duration_seconds": 0.2,
+                    "timings": {"execute": 0.2},
+                    "executions": [
+                        {
+                            "execution_run_id": "exec-1",
+                            "operation_name": "ran_step",
+                            "timings": {"execute": 0.2},
+                        }
+                    ],
+                },
+            ],
+        }
+        result = PipelineTimings(data).execution_stats()
+        assert result["step_number"].to_list() == [1]
+        assert result["phase"].to_list() == ["execute"]
+
+        empty_only = {
+            "pipeline_run_id": "test",
+            "steps": [data["steps"][0]],
+        }
+        with pytest.raises(ValueError, match="No executions"):
+            PipelineTimings(empty_only).execution_stats()
 
 
 class TestPipelineTimingsPlot:

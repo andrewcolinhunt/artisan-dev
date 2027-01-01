@@ -140,6 +140,7 @@ class _ResolvedHop:
     join_col: str
     pairs: pl.DataFrame  # columns: [join_key, matched_id, min_hops]
     step_lookup: pl.DataFrame | None = None
+    flatten_metrics: bool = False
 
 
 @dataclass
@@ -148,6 +149,7 @@ class _ProjectionContext:
     anchor: AnchorSpec
     _run_membership: pl.DataFrame | None = None
     _index_df: pl.DataFrame | None = None
+    _type_by_id: dict[str, str] | None = None
     _metadata_by_id: dict[str, dict[str, Any]] | None = None
     _ancestor_traces: dict[tuple[tuple[str, ...], int | None], pl.DataFrame] = field(
         default_factory=dict
@@ -173,6 +175,18 @@ class _ProjectionContext:
                 .collect()
             )
         return self._index_df
+
+    def type_map(self) -> dict[str, str]:
+        if self._type_by_id is None:
+            index = self.index_df()
+            self._type_by_id = dict(
+                zip(
+                    index["artifact_id"].to_list(),
+                    index["artifact_type"].to_list(),
+                    strict=True,
+                )
+            )
+        return self._type_by_id
 
     def metadata_map(self) -> dict[str, dict[str, Any]]:
         if self._metadata_by_id is None:
@@ -327,6 +341,8 @@ def project_lineage(
             resolved_descendants[alias] = resolved
 
         all_hops = [*resolved_ancestors.values(), *resolved_descendants.values()]
+        for hop in all_hops:
+            hop.flatten_metrics = _should_flatten_metrics(ctx, hop)
         names_map = _bulk_load_names(store, anchor, anchor_ids, all_hops)
         metric_payloads = _bulk_load_metrics(store, all_hops)
 
@@ -436,8 +452,9 @@ def _empty_projection_frame(
         for key in _unique_ordered(spec.metadata_keys):
             schema[f"{alias}{separator}meta{separator}{key}"] = str_dtype
         if (
-            spec.artifact_type == "metric"
+            spec.artifact_type in (None, "metric")
             and spec.flatten_metrics
+            and spec.multi != "list"
             and spec.metric_names is not None
         ):
             for metric_name in _unique_ordered(spec.metric_names):
@@ -830,7 +847,8 @@ def _assert_scalar_cardinality(
                 )
             else:
                 locs = (
-                    f"(step_number={origin_by_id.get(mid)}, step_name=None, role=None)"
+                    f"(origin_step_number={origin_by_id.get(mid)}, "
+                    "step_name=None, role=None)"
                 )
             formatted.append(f"{mid!r} {locs}")
         lines.append(f"  anchor {anchor_id!r}: [{', '.join(formatted)}]")
@@ -864,16 +882,28 @@ def _bulk_load_names(
     return store.load_original_names(sorted(needed))
 
 
+def _should_flatten_metrics(ctx: _ProjectionContext, hop: _ResolvedHop) -> bool:
+    """Flatten metric values for explicit metric specs or metric-only matched hops."""
+    spec = hop.spec
+    if not spec.flatten_metrics or spec.multi == "list":
+        return False
+    if spec.artifact_type == "metric":
+        return True
+    if spec.artifact_type is not None or hop.pairs.is_empty():
+        return False
+    type_map = ctx.type_map()
+    matched_ids = set(hop.pairs["matched_id"].to_list())
+    return bool(matched_ids) and all(
+        type_map.get(mid) == "metric" for mid in matched_ids
+    )
+
+
 def _bulk_load_metrics(
     store: ArtifactStore, hops: list[_ResolvedHop]
 ) -> dict[str, dict[str, Any]]:
     needed: set[str] = set()
     for hop in hops:
-        if (
-            hop.spec.artifact_type == "metric"
-            and hop.spec.flatten_metrics
-            and not hop.pairs.is_empty()
-        ):
+        if hop.flatten_metrics and not hop.pairs.is_empty():
             needed.update(hop.pairs["matched_id"].to_list())
     if not needed:
         return {}
@@ -979,7 +1009,7 @@ def _join_hop(
         ]
         proj = proj.with_columns(meta_series)
 
-    if spec.artifact_type == "metric" and spec.flatten_metrics:
+    if hop.flatten_metrics:
         metric_series = _build_metric_series(
             matched_ids,
             metric_payloads=metric_payloads,
@@ -1094,7 +1124,7 @@ def _attach_empty_hop_columns(
             )
         )
     if (
-        spec.artifact_type == "metric"
+        spec.artifact_type in (None, "metric")
         and spec.flatten_metrics
         and spec.metric_names is not None
     ):

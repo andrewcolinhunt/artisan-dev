@@ -16,6 +16,7 @@ Usage:
 from __future__ import annotations
 
 import math
+import os
 from typing import TYPE_CHECKING, Any
 
 import polars as pl
@@ -65,12 +66,12 @@ class PipelineTimings:
     @classmethod
     def from_delta(
         cls,
-        delta_root: str,
+        delta_root: str | os.PathLike[str],
         pipeline_run_id: str | None = None,
         storage_options: dict[str, str] | None = None,
         fs: AbstractFileSystem | None = None,
         *,
-        files_root: str | None = None,
+        files_root: str | os.PathLike[str] | None = None,
     ) -> PipelineTimings:
         """Load timing data from steps and executions delta tables.
 
@@ -94,8 +95,8 @@ class PipelineTimings:
 
         return read_retained_timings(
             open_configured_store(
-                delta_root,
-                files_root=files_root,
+                os.fspath(delta_root),
+                files_root=None if files_root is None else os.fspath(files_root),
                 fs=fs,
                 storage_options=storage_options,
             ),
@@ -122,11 +123,12 @@ class PipelineTimings:
             rows.append(row)
         return pl.DataFrame(rows, infer_schema_length=None)
 
-    def execution_timings(self, step_number: int) -> pl.DataFrame:
-        """Execution-level timings for a single step.
+    def execution_timings(self, step_number: int | None = None) -> pl.DataFrame:
+        """Execution-level timings for one step or across all steps.
 
         Args:
-            step_number: The step to get execution timings for.
+            step_number: The step to get execution timings for. When None,
+                returns execution timings across all steps in order.
 
         Returns:
             One row per outer execution with its identity, nullable observed
@@ -135,25 +137,30 @@ class PipelineTimings:
             invocations of the execution, and null where none recorded it.
 
         Raises:
-            ValueError: If step_number not found.
+            ValueError: If ``step_number`` is provided and not found.
         """
-        step = self._find_step(step_number)
+        steps = (
+            self._data["steps"]
+            if step_number is None
+            else [self._find_step(step_number)]
+        )
         rows = []
-        for ex in step["executions"]:
-            row: dict[str, Any] = {
-                "step_number": step["step_number"],
-                "execution_run_id": ex["execution_run_id"],
-                "operation_name": ex["operation_name"],
-                "unit_index": ex.get("unit_index"),
-                "duration_seconds": ex.get("duration_seconds"),
-                "diagnostics_status": ex.get("diagnostics_status"),
-                "omitted_invocations": ex.get("omitted_invocations"),
-                "invocations": ex.get("invocations", []),
-            }
-            for phase, value in ex["timings"].items():
-                if isinstance(value, float):
-                    row[phase] = value
-            rows.append(row)
+        for step in steps:
+            for ex in step["executions"]:
+                row: dict[str, Any] = {
+                    "step_number": step["step_number"],
+                    "execution_run_id": ex["execution_run_id"],
+                    "operation_name": ex["operation_name"],
+                    "unit_index": ex.get("unit_index"),
+                    "duration_seconds": ex.get("duration_seconds"),
+                    "diagnostics_status": ex.get("diagnostics_status"),
+                    "omitted_invocations": ex.get("omitted_invocations"),
+                    "invocations": ex.get("invocations", []),
+                }
+                for phase, value in ex["timings"].items():
+                    if isinstance(value, float):
+                        row[phase] = value
+                rows.append(row)
         return pl.DataFrame(
             rows,
             infer_schema_length=None,
@@ -191,20 +198,38 @@ class PipelineTimings:
             )
         return pl.DataFrame(rows, schema=_COMMAND_TIMINGS_SCHEMA)
 
-    def execution_stats(self, step_number: int) -> pl.DataFrame:
-        """Summary statistics for execution-level phase timings of a step.
+    def execution_stats(self, step_number: int | None = None) -> pl.DataFrame:
+        """Summary statistics for execution-level phase timings of one or all steps.
 
         Args:
-            step_number: The step to compute stats for.
+            step_number: The step to compute stats for. When None, computes
+                per-step summary statistics across all steps that have
+                executions and prepends a ``step_number`` column.
 
         Returns:
-            Phase, mean, std, min, max, observed_count and total_count columns.
+            Phase, mean, std, min, max, observed_count and total_count columns
+            (prefixed with ``step_number`` when ``step_number`` is None).
             Missing phases are excluded from numeric samples; no observations
             produce a typed empty frame. Outer durations are not phase samples.
 
         Raises:
-            ValueError: If step_number not found or has no executions.
+            ValueError: If ``step_number`` is not found, has no executions, or
+                no steps have executions when ``step_number`` is None.
         """
+        if step_number is None:
+            steps_with_execs = [s for s in self._data["steps"] if s["executions"]]
+            if not steps_with_execs:
+                msg = "No executions found in timing data"
+                raise ValueError(msg)
+            frames = [
+                self.execution_stats(step["step_number"]).select(
+                    pl.lit(step["step_number"], dtype=pl.Int32).alias("step_number"),
+                    pl.all(),
+                )
+                for step in steps_with_execs
+            ]
+            return pl.concat(frames)
+
         exec_df = self.execution_timings(step_number)
         if exec_df.is_empty():
             msg = f"Step {step_number} has no executions"

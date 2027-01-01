@@ -42,6 +42,7 @@ def _execution_rows(
     committer: RetainedCommitter, view: FixedStoreView, pipeline_run_id: str | None
 ) -> pl.DataFrame:
     _, attempts = read_step_history(view)
+    step_names_by_attempt = {state.step_run_id: state.step_name for state in attempts}
     states = (
         select_current_steps(attempts, pipeline_run_id)
         if pipeline_run_id is not None
@@ -51,6 +52,11 @@ def _execution_rows(
     for member in _execution_membership(committer, view, states):
         source = member.source
         execution_id = source.unit_id
+        step_name = (
+            member.state.step_name
+            if pipeline_run_id is not None
+            else step_names_by_attempt.get(source.step_run_id, member.state.step_name)
+        )
         rows.append(
             {
                 "actual_execution_run_id": execution_id,
@@ -58,6 +64,7 @@ def _execution_rows(
                 if pipeline_run_id is not None
                 else execution_id,
                 "operation_name": source.recipe.definition.name,
+                "step_name": step_name,
                 "origin_step_number": member.state.step_number
                 if pipeline_run_id is not None
                 else source.step_number,
@@ -69,6 +76,7 @@ def _execution_rows(
             "actual_execution_run_id": pl.String,
             "execution_run_id": pl.String,
             "operation_name": pl.String,
+            "step_name": pl.String,
             "origin_step_number": pl.Int32,
         },
     ).unique(maintain_order=True)
@@ -113,13 +121,13 @@ def _build_artifact_labels(
 
 
 def build_micro_graph(
-    delta_root: str,
+    delta_root: str | os.PathLike[str],
     max_step: int | None = None,
     storage_options: dict[str, str] | None = None,
     fs: AbstractFileSystem | None = None,
     *,
     pipeline_run_id: str | None = None,
-    files_root: str | None = None,
+    files_root: str | os.PathLike[str] | None = None,
 ) -> graphviz.Digraph:
     """Build a Graphviz Digraph from Delta Lake provenance tables.
 
@@ -163,19 +171,22 @@ class _GraphData:
 
 
 def _read_graph_data(
-    delta_root: str,
+    delta_root: str | os.PathLike[str],
     storage_options: dict[str, str] | None,
     fs: AbstractFileSystem | None,
     pipeline_run_id: str | None,
-    files_root: str | None,
+    files_root: str | os.PathLike[str] | None,
 ) -> _GraphData:
     committer = open_configured_store(
-        delta_root, files_root=files_root, fs=fs, storage_options=storage_options
+        os.fspath(delta_root),
+        files_root=None if files_root is None else os.fspath(files_root),
+        fs=fs,
+        storage_options=storage_options,
     )
     with read_view(committer) as view:
         participation = _execution_rows(committer, view, pipeline_run_id)
         executions = participation.select(
-            "execution_run_id", "operation_name", "origin_step_number"
+            "execution_run_id", "operation_name", "step_name", "origin_step_number"
         )
         artifact_index = view.scan(TablePath.ARTIFACT_INDEX).collect()
         exec_edges = view.execution_edges().collect()
@@ -278,12 +289,13 @@ def _build_graph(data: _GraphData, max_step: int | None) -> graphviz.Digraph:
     for row in executions.iter_rows(named=True):
         exec_id = row["execution_run_id"]
         op_name = row["operation_name"]
+        step_name = row.get("step_name")
         step = row["origin_step_number"]
 
         shape, color = EXECUTION_STYLE
         graph.node(
             f"exec_{exec_id}",
-            label=f"({step}) {op_name}",
+            label=f"({step}) {step_name or op_name}",
             shape=shape,
             fillcolor=color,
         )
@@ -414,15 +426,15 @@ def _build_graph(data: _GraphData, max_step: int | None) -> graphviz.Digraph:
 
 
 def render_micro_graph(
-    delta_root: str,
-    output_path: str,
+    delta_root: str | os.PathLike[str],
+    output_path: str | os.PathLike[str],
     format: Literal["svg", "png"] = "svg",
     max_step: int | None = None,
     storage_options: dict[str, str] | None = None,
     fs: AbstractFileSystem | None = None,
     *,
     pipeline_run_id: str | None = None,
-    files_root: str | None = None,
+    files_root: str | os.PathLike[str] | None = None,
 ) -> str:
     """Build and render the micro (artifact-level) provenance graph to a file.
 
@@ -447,16 +459,16 @@ def render_micro_graph(
         pipeline_run_id=pipeline_run_id,
         files_root=files_root,
     )
-    return render_graph(graph, output_path, format)
+    return render_graph(graph, os.fspath(output_path), format)
 
 
 def get_max_step_number(
-    delta_root: str,
+    delta_root: str | os.PathLike[str],
     storage_options: dict[str, str] | None = None,
     fs: AbstractFileSystem | None = None,
     *,
     pipeline_run_id: str | None = None,
-    files_root: str | None = None,
+    files_root: str | os.PathLike[str] | None = None,
 ) -> int | None:
     """Return the highest origin or run-scoped logical execution step.
 
@@ -472,7 +484,10 @@ def get_max_step_number(
         Maximum step number, or None if the selected scope has no executions.
     """
     committer = open_configured_store(
-        delta_root, files_root=files_root, fs=fs, storage_options=storage_options
+        os.fspath(delta_root),
+        files_root=None if files_root is None else os.fspath(files_root),
+        fs=fs,
+        storage_options=storage_options,
     )
     with read_view(committer) as view:
         executions = _execution_rows(committer, view, pipeline_run_id)
@@ -484,13 +499,14 @@ def _max_execution_step(executions: pl.DataFrame) -> int | None:
 
 
 def render_micro_graph_steps(
-    delta_root: str,
-    output_dir: str,
+    delta_root: str | os.PathLike[str],
+    output_dir: str | os.PathLike[str],
     format: Literal["svg", "png"] = "svg",
     storage_options: dict[str, str] | None = None,
     fs: AbstractFileSystem | None = None,
     *,
-    files_root: str | None = None,
+    pipeline_run_id: str | None = None,
+    files_root: str | os.PathLike[str] | None = None,
 ) -> list[str]:
     """Render provenance graphs for each step (cumulative).
 
@@ -503,15 +519,19 @@ def render_micro_graph_steps(
         format: Output format ("svg" or "png").
         storage_options: Delta-rs storage options for cloud backends.
         fs: Filesystem for existence checks.
+        pipeline_run_id: Optional exact run to project. None projects origin
+            steps across all executions.
         files_root: Managed carrier root; required for nonlocal/custom storage.
 
     Returns:
         List of paths to rendered files, in step order.
     """
-    output_dir = str(output_dir)
-    os.makedirs(output_dir, exist_ok=True)
+    resolved_output_dir = os.fspath(output_dir)
+    os.makedirs(resolved_output_dir, exist_ok=True)
 
-    data = _read_graph_data(delta_root, storage_options, fs, None, files_root)
+    data = _read_graph_data(
+        delta_root, storage_options, fs, pipeline_run_id, files_root
+    )
     max_step = _max_execution_step(data.executions)
     if max_step is None:
         return []
@@ -519,7 +539,7 @@ def render_micro_graph_steps(
     rendered_paths: list[str] = []
     for step in range(max_step + 1):
         filename = f"step_{step:02d}"
-        output_path = os.path.join(output_dir, filename)
+        output_path = os.path.join(resolved_output_dir, filename)
         rendered_paths.append(
             render_graph(_build_graph(data, step), output_path, format)
         )

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import math
-from typing import Annotated, Any, Literal, Self, cast
+import os
+from typing import Annotated, Any, Literal, Self, cast, overload
 
 import polars as pl
 from pydantic import (
@@ -228,28 +229,59 @@ class MetricSchema(StrictModel):
     metadata_keys_present: list[str]
 
 
+@overload
 def read_metric_schema(
-    delta_root: str,
-    pipeline_run_id: str,
+    delta_root: str | os.PathLike[str],
+    selection_or_run_id: OutcomeSelection,
+    *,
+    storage: StorageConfig | None = None,
+    files_root: str | os.PathLike[str] | None = None,
+) -> MetricSchema: ...
+
+
+@overload
+def read_metric_schema(
+    delta_root: str | os.PathLike[str],
+    selection_or_run_id: str,
     *,
     step_name: str | None = None,
     step_number: int | None = None,
     step_run_id: str | None = None,
     role: str | None = None,
     storage: StorageConfig | None = None,
-    files_root: str | None = None,
+    files_root: str | os.PathLike[str] | None = None,
+) -> MetricSchema: ...
+
+
+def read_metric_schema(
+    delta_root: str | os.PathLike[str],
+    selection_or_run_id: OutcomeSelection | str,
+    *,
+    step_name: str | None = None,
+    step_number: int | None = None,
+    step_run_id: str | None = None,
+    role: str | None = None,
+    storage: StorageConfig | None = None,
+    files_root: str | os.PathLike[str] | None = None,
 ) -> MetricSchema:
     """Discover exact metric JSON paths, types, unrounded min/max, and metadata keys.
 
+    Accepts either an ``OutcomeSelection`` (matching
+    :func:`read_metric_observations`) or a ``pipeline_run_id`` string with
+    optional ``step_name``/``step_number``/``step_run_id``/``role`` selectors
+    for role discovery.
+
     Args:
         delta_root: Store containing Artisan's committed tables.
-        pipeline_run_id: Required pipeline run identifier.
+        selection_or_run_id: ``OutcomeSelection`` or pipeline run identifier.
         step_name: Optional step name (highest current position when alone).
-        step_number: Optional current step position.
-        step_run_id: Optional exact current or historical attempt ID.
+            Only used when ``selection_or_run_id`` is a run ID string.
+        step_number: Optional current step position. Only used with a run ID.
+        step_run_id: Optional exact current or historical attempt ID. Only used
+            with a run ID.
         role: Optional metric output role. Auto-selected when the resolved step
             emits exactly one metric role; fails fast listing ``available_roles``
-            when multiple or zero metric roles exist.
+            when multiple or zero metric roles exist. Only used with a run ID.
         storage: Filesystem and storage options; local by default.
         files_root: Managed carrier root; required for nonlocal/custom storage.
 
@@ -258,14 +290,45 @@ def read_metric_schema(
         sorted ``metadata_keys_present``.
 
     Raises:
+        TypeError: ``selection_or_run_id`` is neither an ``OutcomeSelection``
+            nor a ``str``, or an ``OutcomeSelection`` is combined with keyword
+            step/role selectors.
         OutcomeSelectionError: Selectors are invalid, ambiguous, or match no metric role.
         ArtifactIntegrityError: Persisted metric rows are malformed or inconsistent.
     """
+    if isinstance(selection_or_run_id, OutcomeSelection):
+        if any(
+            selector is not None
+            for selector in (step_name, step_number, step_run_id, role)
+        ):
+            msg = (
+                "Cannot combine OutcomeSelection with step_name, step_number, "
+                "step_run_id, or role keyword arguments"
+            )
+            raise TypeError(msg)
+        pipeline_run_id = selection_or_run_id.pipeline_run_id
+        step_name = selection_or_run_id.step_name
+        step_number = selection_or_run_id.step_number
+        step_run_id = selection_or_run_id.step_run_id
+        role = selection_or_run_id.role
+    elif isinstance(cast("object", selection_or_run_id), str):
+        pipeline_run_id = selection_or_run_id
+    else:
+        msg = (
+            "Expected OutcomeSelection or str pipeline_run_id, "
+            f"got {type(selection_or_run_id).__name__}"
+        )
+        raise TypeError(msg)
+
     from artisan.storage.io.retained_store import open_configured_store
     from artisan.visualization.retained_outcomes import read_retained_metric_schema
 
     return read_retained_metric_schema(
-        open_configured_store(delta_root, files_root=files_root, storage=storage),
+        open_configured_store(
+            os.fspath(delta_root),
+            files_root=None if files_root is None else os.fspath(files_root),
+            storage=storage,
+        ),
         pipeline_run_id=pipeline_run_id,
         step_name=step_name,
         step_number=step_number,
@@ -275,13 +338,13 @@ def read_metric_schema(
 
 
 def read_metric_observations(
-    delta_root: str,
+    delta_root: str | os.PathLike[str],
     selection: OutcomeSelection,
     metric_paths: list[list[str]],
     *,
     metadata_keys: list[str] | None = None,
     storage: StorageConfig | None = None,
-    files_root: str | None = None,
+    files_root: str | os.PathLike[str] | None = None,
 ) -> MetricObservationSet:
     """Read precise accepted metric evidence from one exact step attempt.
 
@@ -315,7 +378,11 @@ def read_metric_observations(
     )
 
     return read_retained_metric_observations(
-        open_configured_store(delta_root, files_root=files_root, storage=storage),
+        open_configured_store(
+            os.fspath(delta_root),
+            files_root=None if files_root is None else os.fspath(files_root),
+            storage=storage,
+        ),
         selection,
         projection.metric_paths,
         metadata_keys=projection.metadata_keys,

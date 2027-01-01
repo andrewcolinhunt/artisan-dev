@@ -19,7 +19,7 @@ from artisan.storage import (
     is_publication_export,
 )
 from artisan.storage.core.artifact_query import query_artifacts
-from artisan.visualization import inspect_metrics
+from artisan.visualization import inspect_metrics, inspect_pipeline
 
 _V1_FIXTURE = Path(__file__).resolve().parents[2] / "fixtures" / "publication_v1.tar.gz"
 
@@ -66,9 +66,14 @@ def test_publication_v1_fixture_opens_and_inspects_cleanly(tmp_path: Path) -> No
     )
     assert projected.height >= 1
 
-    # Read-only publication bundles refuse live-store mutation/inspection openers.
+    # inspect_metrics reads portable publication bundles directly.
+    metrics_df = inspect_metrics(export_dir)
+    assert metrics_df.equals(inspect_metrics(publication))
+    assert metrics_df.equals(inspect_metrics(str(export_dir)))
+
+    # Read-only publication bundles still refuse live-store-only openers.
     with pytest.raises(IncompatibleStoreError):
-        inspect_metrics(str(export_dir))
+        inspect_pipeline(str(export_dir))
 
 
 def test_publication_v2_export_and_reopen_roundtrip(tmp_path: Path) -> None:
@@ -120,8 +125,12 @@ def test_publication_v2_export_and_reopen_roundtrip(tmp_path: Path) -> None:
         pub_store, anchor=AnchorSpec(pipeline_run_id=run_id, step_number=1)
     )
     assert projected.height == 2
+    expected_metrics = inspect_metrics(delta_root, pipeline_run_id=run_id)
+    assert inspect_metrics(dest, pipeline_run_id=run_id).equals(expected_metrics)
+    assert inspect_metrics(reopened, pipeline_run_id=run_id).equals(expected_metrics)
+    assert inspect_metrics(str(dest)).equals(inspect_metrics(str(delta_root)))
     with pytest.raises(IncompatibleStoreError):
-        inspect_metrics(str(dest))
+        inspect_pipeline(str(dest))
 
 
 def test_publication_v1_legacy_curator_bundle_decodes_cleanly(tmp_path: Path) -> None:

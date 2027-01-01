@@ -116,7 +116,7 @@ class TestBuildMicroGraph:
         ).source
 
         assert "(0) current_data" in source
-        assert "(5) source_metric" in source
+        assert "(5) current_metric_cached" in source
         assert "other_data" not in source
         assert "other_metric" not in source
         participation = (
@@ -389,7 +389,7 @@ class TestMaxStepFiltering:
         ).source
 
         participation = f"exec_{current_step_id}_{store.source_metric_execution}"
-        assert "(0) source_metric" in source
+        assert "(0) current_data" in source
         assert participation in source
         assert f"art_{store.metric_id}" in source
 
@@ -528,3 +528,49 @@ def test_graph_sequence_keeps_evidence_from_before_first_render(
     assert "last" in rendered[-1]
     assert all("late_arrival" not in frame for frame in rendered)
     assert "late_arrival" in micro.build_micro_graph(str(root)).source
+
+
+def test_build_micro_graph_labels_execution_nodes_with_custom_step_name(
+    tmp_path: Path,
+) -> None:
+    from artisan.operations.examples import DataGenerator, DataTransformer
+    from artisan.orchestration import PipelineManager
+
+    delta_root = tmp_path / "delta"
+    with PipelineManager.create(
+        "named_steps",
+        str(delta_root),
+        str(tmp_path / "staging"),
+        working_root=str(tmp_path / "work"),
+        display=False,
+    ) as pipeline:
+        gen = pipeline.run(
+            DataGenerator, params={"count": 1, "seed": 1}, name="seed_data"
+        )
+        pipeline.run(
+            DataTransformer,
+            inputs={"dataset": gen.output("datasets")},
+            name="scale_inputs",
+        )
+        run_id = pipeline.config.pipeline_run_id
+
+    for scoped_run in (None, run_id):
+        source = build_micro_graph(delta_root, pipeline_run_id=scoped_run).source
+        assert "(0) seed_data" in source
+        assert "(1) scale_inputs" in source
+
+
+def test_render_micro_graph_steps_respects_pipeline_run_id(tmp_path: Path) -> None:
+    store = build_cache_isolation_store(tmp_path)
+    paths = render_micro_graph_steps(
+        store.root,
+        tmp_path / "run_steps",
+        format="svg",
+        pipeline_run_id=store.current_run,
+    )
+    assert len(paths) == 6
+    final_svg = Path(paths[-1]).read_text(encoding="utf-8")
+    assert "current_data" in final_svg
+    assert "current_metric_cached" in final_svg
+    assert "other_data" not in final_svg
+    assert "other_metric" not in final_svg

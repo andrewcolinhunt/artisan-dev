@@ -223,3 +223,21 @@ def test_source_bound_references_connect_by_attempt_without_step_numbers() -> No
     assert "data_0_file -> exec_1" in graph
     assert '"external_foreign-attempt_data" -> exec_2' in graph
     assert "data_1_data -> exec_2" not in graph
+
+
+def test_render_macro_graph_respects_pipeline_run_id_and_pathlike(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "delta"
+    commit_inspection_attempt(root, run_id="run-first", number=0, name="first_only")
+    commit_inspection_attempt(root, run_id="run-second", number=0, name="second_only")
+
+    rendered = render_macro_graph(
+        root,
+        tmp_path / "out" / "macro",
+        format="svg",
+        pipeline_run_id="run-first",
+    )
+    svg = Path(rendered).read_text(encoding="utf-8")
+    assert "first_only" in svg
+    assert "second_only" not in svg

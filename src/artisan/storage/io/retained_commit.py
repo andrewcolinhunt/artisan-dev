@@ -916,14 +916,28 @@ class RetainedCommitter:
                 deduplicate_on=("artifact_id",),
             )
 
-    def gc(self, *, vacuum: bool = False) -> GCReport:
+    def gc(self, *, vacuum: bool = False, dry_run: bool = False) -> GCReport:
         """Sweep unreferenced provenance, artifact rows, carriers, and temp files.
 
         Protects artifacts referenced by completed, reused, AND failed units so
         failed units remain replayable. Refuses to run while any step is pending
         or running.
+
+        Args:
+            vacuum: When True and ``dry_run`` is False, vacuum Delta tables
+                after rewriting them.
+            dry_run: When True, compute exact removal counts without mutating
+                Delta tables, deleting files, or requiring a writer lock.
+
+        Returns:
+            ``GCReport`` detailing rows and files removed (or eligible for
+            removal when ``dry_run=True``).
+
+        Raises:
+            StoreIntegrityError: When ``dry_run`` is False without an active
+                writer lock, or when pending or running steps exist.
         """
-        if not self.holds_writer_lock:
+        if not dry_run and not self.holds_writer_lock:
             msg = "Store garbage collection requires an active writer lock"
             raise StoreIntegrityError(msg)
         with self._lock:
@@ -950,6 +964,7 @@ class RetainedCommitter:
             )
 
             removed_prov = 0
+            kept_occurrences: pl.DataFrame | None = None
             for table, schema in (
                 (TablePath.PROVENANCE_EDGES, PROVENANCE_EDGES_SCHEMA),
                 (TablePath.PROVENANCE_OCCURRENCES, PROVENANCE_OCCURRENCES_SCHEMA),
@@ -959,15 +974,22 @@ class RetainedCommitter:
                 if df.is_empty():
                     continue
                 kept = df.filter(pl.col("unit_id").is_in(list(protected_unit_ids)))
+                if table == TablePath.PROVENANCE_OCCURRENCES:
+                    kept_occurrences = kept
                 dropped = df.height - kept.height
                 if dropped > 0:
-                    self._overwrite_table(table.value, kept, schema)
+                    if not dry_run:
+                        self._overwrite_table(table.value, kept, schema)
                     removed_prov += dropped
 
-            occ_df = self.scan_table(TablePath.PROVENANCE_OCCURRENCES).collect()
-            protected_artifact_ids = set(occ_df["artifact_id"].to_list())
+            protected_artifact_ids = (
+                set(kept_occurrences["artifact_id"].to_list())
+                if kept_occurrences is not None
+                else set()
+            )
 
             removed_art = 0
+            kept_locations: pl.DataFrame | None = None
             artifact_tables: list[tuple[str, dict[str, Any]]] = [
                 (TablePath.ARTIFACT_INDEX.value, ARTIFACT_INDEX_SCHEMA),
                 (TablePath.ARTIFACT_LOCATIONS.value, ARTIFACT_LOCATIONS_SCHEMA),
@@ -982,17 +1004,23 @@ class RetainedCommitter:
                 kept = df.filter(
                     pl.col("artifact_id").is_in(list(protected_artifact_ids))
                 )
+                if path == TablePath.ARTIFACT_LOCATIONS.value:
+                    kept_locations = kept
                 dropped = df.height - kept.height
                 if dropped > 0:
-                    self._overwrite_table(path, kept, schema)
+                    if not dry_run:
+                        self._overwrite_table(path, kept, schema)
                     removed_art += dropped
 
             # Sweep unreferenced carrier files under files_root/carriers and stray .tmp-* files.
-            locs_df = self.scan_table(TablePath.ARTIFACT_LOCATIONS).collect()
-            kept_uris = {
-                os.path.realpath(str(self.fs._strip_protocol(u)))
-                for u in locs_df["uri"].to_list()
-            }
+            kept_uris = (
+                {
+                    os.path.realpath(str(self.fs._strip_protocol(u)))
+                    for u in kept_locations["uri"].to_list()
+                }
+                if kept_locations is not None
+                else set()
+            )
             removed_carriers = 0
             removed_temps = 0
             files_dir = Path(str(self.fs._strip_protocol(self.files_root)))
@@ -1002,18 +1030,20 @@ class RetainedCommitter:
                     if not fpath.is_file():
                         continue
                     if is_publication_temporary(fpath.name):
-                        fpath.unlink(missing_ok=True)
+                        if not dry_run:
+                            fpath.unlink(missing_ok=True)
                         removed_temps += 1
             if carriers_dir.is_dir():
                 for fpath in list(carriers_dir.rglob("*")):
-                    if not fpath.is_file():
+                    if not fpath.is_file() or is_publication_temporary(fpath.name):
                         continue
                     if os.path.realpath(str(fpath)) not in kept_uris:
-                        fpath.unlink(missing_ok=True)
+                        if not dry_run:
+                            fpath.unlink(missing_ok=True)
                         removed_carriers += 1
 
             vacuumed: list[str] = []
-            if vacuum:
+            if vacuum and not dry_run:
                 all_tables = [
                     t.value for t in FRAMEWORK_SCHEMAS
                 ] + self._discover_content_tables()

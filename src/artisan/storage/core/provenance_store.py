@@ -6,8 +6,9 @@ loading, step/type maps, and ancestor/descendant lookups.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Collection, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import polars as pl
 from fsspec import AbstractFileSystem
@@ -38,11 +39,11 @@ class ProvenanceStore:
 
     def __init__(
         self,
-        base_path: str,
+        base_path: str | os.PathLike[str],
         *,
         fs: AbstractFileSystem,
         storage_options: dict[str, str] | None = None,
-        files_root: str | None = None,
+        files_root: str | os.PathLike[str] | None = None,
         _view: QueryView | None = None,
         _read_scope: QueryScope | None = None,
     ) -> None:
@@ -55,14 +56,16 @@ class ProvenanceStore:
             files_root: Managed carrier root. Local stores default to the sibling
                 ``files`` directory; nonlocal stores require an explicit root.
         """
-        self._base_path = base_path
+        resolved_base = os.fspath(base_path)
+        resolved_files = None if files_root is None else os.fspath(files_root)
+        self._base_path = resolved_base
         self._fs = fs
         self._storage_options = storage_options or {}
         self._read_scope, self._files_root = bind_store_reads(
-            base_path,
+            resolved_base,
             fs,
             self._storage_options,
-            files_root=files_root,
+            files_root=resolved_files,
             view=_view,
             scope=_read_scope,
             reader="provenance",
@@ -288,7 +291,17 @@ class ProvenanceStore:
         Returns:
             Mapping of source ID to its descendant target IDs. Sources
             with no descendants are omitted.
+
+        Raises:
+            TypeError: If ``source_artifact_ids`` is a single ``str`` or ``bytes``
+                instead of a collection of artifact IDs.
         """
+        if isinstance(cast("object", source_artifact_ids), (str, bytes)):
+            msg = (
+                "source_artifact_ids must be a collection of artifact IDs, "
+                "not a single string; pass {artifact_id}"
+            )
+            raise TypeError(msg)
         if not source_artifact_ids:
             return {}
 
